@@ -1,0 +1,12 @@
+#!/bin/sh
+# Auto-format and lint staged Python files with ruff before each commit.
+# Enabled via `git config core.hooksPath .githooks` (committed, so it is shared);
+# ruff comes from the project's dev dependency group, run through uv.
+set -e
+
+files=$(git diff --cached --name-only --diff-filter=ACM -- '*.py')
+[ -z "$files" ] && exit 0
+
+uv run ruff format $files
+uv run ruff check --fix $files
+git add $files

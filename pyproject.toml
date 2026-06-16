@@ -1,0 +1,32 @@
+[project]
+name = "spooky"
+version = "0.1.0"
+description = "Machine learning solvers for forward-looking economic models with inductive-bias / transversality constraints"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "flax>=0.12.7",
+    "jax>=0.10.1",
+    "jsonargparse[all]>=4.49.0",
+    "nlls-gram>=0.1.0",
+    "numpy>=2.4.6",
+    "optax>=0.2.8",
+    "pandas>=3.0.3",
+    "scipy>=1.17.1",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+# Ruff defaults (E4/E7/E9 + F) plus import sorting. The example scripts use a
+# few intentional patterns the opinionated rules fight: dataclass instances as
+# jsonargparse CLI argument defaults (B008) and the verbatim MATLAB
+# transition-matrix data table (E501), so those rule groups are left off.
+select = ["E4", "E7", "E9", "F", "I"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.15.17",
+]
