@@ -267,6 +267,7 @@ class PolicyMLP(nnx.Module):
         b_scale,
         lambda_scale,
         exo_scale,
+        param_dtype,
         rngs: nnx.Rngs,
     ):
         self.k_scale = k_scale
@@ -276,14 +277,19 @@ class PolicyMLP(nnx.Module):
         # Static tuple (like the other scales) so nnx does not track it as
         # state; converted to an array at call time.
         self.exo_scale = tuple(float(s) for s in exo_scale)
-        self.layers = nnx.List([nnx.Linear(5, width, rngs=rngs)])
+        self.layers = nnx.List(
+            [nnx.Linear(5, width, param_dtype=param_dtype, rngs=rngs)]
+        )
         for _ in range(depth - 1):
-            self.layers.append(nnx.Linear(width, width, rngs=rngs))
+            self.layers.append(
+                nnx.Linear(width, width, param_dtype=param_dtype, rngs=rngs)
+            )
         self.head = nnx.Linear(
             width,
             2,
             kernel_init=nnx.initializers.normal(1e-4),
             bias_init=nnx.initializers.zeros_init(),
+            param_dtype=param_dtype,
             rngs=rngs,
         )
 
@@ -442,6 +448,11 @@ def mv_red_2020_rbc(
     # a passed-in argument (default: y_0 = output at the default IC).
     k_scale = k_0 if k_scale is None else k_scale
     b_center = b_0 if b_center is None else b_center
+    # Params take jax's canonical float dtype under the active x64 setting (float64
+    # with --use_float64, else float32) so the whole solve stays one precision;
+    # nnx.Linear would otherwise default params to float32 even under x64, mixing
+    # float32 params with float64 residuals (capping accuracy / forcing casts).
+    param_dtype = jnp.zeros(()).dtype
     rngs = nnx.Rngs(seed)
 
     # Initial conditions as fixed arrays, set up once here so the hot path never
@@ -583,6 +594,7 @@ def mv_red_2020_rbc(
             b_scale=b_scale,
             lambda_scale=lambda_scale,
             exo_scale=exo_scale,
+            param_dtype=param_dtype,
             rngs=rngs,
         )
         optimizer = nnx.Optimizer(model, optax.identity(), wrt=nnx.Param)
