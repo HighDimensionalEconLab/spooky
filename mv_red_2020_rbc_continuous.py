@@ -397,6 +397,12 @@ class OptimizerSettings:
     num_attempts: int = 3
     tvc_penalty: float = 2.0  # weight on both discounted TVC rows
     init_damping: float = 5.0e-5
+    damping_decrease: float = 0.5  # LM: scale damping by this on an accepted step
+    damping_increase: float = 4.0  # LM: scale damping by this on a rejected step
+    geodesic_acceleration: bool = True  # 2nd-order correction; ~2x per-step cost
+    geodesic_acceptance_ratio: float = (
+        0.75  # take geodesic step only when accel/velocity <= this
+    )
     # End-of-attempt acceptance thresholds on fresh test data (retry with a
     # reseeded model on failure); distinct from the loop-control thresholds above.
     # Sized to the float32 default so early-stop reliably implies acceptance
@@ -592,7 +598,14 @@ def mv_red_2020_rbc_continuous(
     # and a step is accepted iff the SSQ decreases. nlls_gram.GramLevenbergMarquardt
     # operates on the flat Param pytree directly (returning updated params); one
     # architecture across attempts, so train_step compiles once.
-    solver = GramLevenbergMarquardt(residual_fn, init_damping=opt_set.init_damping)
+    solver = GramLevenbergMarquardt(
+        residual_fn,
+        init_damping=opt_set.init_damping,
+        damping_decrease=opt_set.damping_decrease,
+        damping_increase=opt_set.damping_increase,
+        geodesic_acceleration=opt_set.geodesic_acceleration,
+        geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
+    )
 
     @jax.jit
     def train_step(params, lm_state, batch):
@@ -661,7 +674,6 @@ def mv_red_2020_rbc_continuous(
         )
 
     accepted = False
-    total_train_time = 0.0  # training wall time summed over attempts
     # With num_val_trajectories == 0 the per-epoch Euler/transversality validation
     # and early stopping are skipped: each attempt just resamples shocks and trains
     # the full max_epochs, then runs the same end-of-attempt acceptance/retry.
@@ -677,9 +689,9 @@ def mv_red_2020_rbc_continuous(
             simulate_exo(exo_0_train_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs),
         )
 
-        # Warm up the jitted loop functions so elapsed_time excludes compilation.
+        # Warm up the jitted loop functions so train_time excludes compilation.
         # Without validation only train_step runs in the loop; euler_metrics /
-        # tvc_residual then compile at the acceptance test, outside elapsed_time.
+        # tvc_residual then compile at the acceptance test, outside train_time.
         compile_start = time.time()
         warmup = [train_step(params, lm_state, batch)]
         if validate:
@@ -718,6 +730,9 @@ def mv_red_2020_rbc_continuous(
                     record_frame(attempt, epoch, step, params, batch[0])
                 params, lm_state, info = train_step(params, lm_state, batch)
             train_loss = float(info.loss)
+            if not np.isfinite(train_loss):
+                # Candidate overflowed to nan; report the kept (prior finite) iterate.
+                train_loss = float(info.loss_old)
 
             if validate:
                 model = nnx.merge(graphdef, params)
@@ -739,22 +754,24 @@ def mv_red_2020_rbc_continuous(
                     f"attempt {attempt}, epoch {epoch}: train_ssq={train_loss:.3e} "
                     f"{val_str}damping={float(lm_state.damping):.1e}"
                 )
-            # Divergence guard: a float32 rollout can overflow to nan/inf (and the
-            # damping then explodes); bail the attempt so the retry restarts fresh.
-            diverged = not np.isfinite(train_loss)
-            if validate:
-                diverged = diverged or not (
-                    np.isfinite(val_metrics["euler_mse"]) and np.isfinite(val_tvc)
-                )
-            if diverged:
-                stopping_reason = "loss_divergence"
-                break
             if (
                 validate
                 and val_metrics["euler_mse"] < opt_set.val_loss_threshold
                 and val_tvc < opt_set.val_tvc_threshold
             ):
                 stopping_reason = "early_stopping_met"
+                break
+            # Divergence guard: bail the attempt when the candidate step overflows to
+            # nan/inf so the retry restarts fresh. Keys on the candidate, not info.loss,
+            # so the finite kept iterate still gets credited by the post-loop test/tvc
+            # acceptance check.
+            diverged = not np.isfinite(float(info.loss_candidate))
+            if validate:
+                diverged = diverged or not (
+                    np.isfinite(val_metrics["euler_mse"]) and np.isfinite(val_tvc)
+                )
+            if diverged:
+                stopping_reason = "loss_divergence"
                 break
             if time.time() - start_time > opt_set.max_train_time:
                 stopping_reason = "max_time_reached"
@@ -766,8 +783,7 @@ def mv_red_2020_rbc_continuous(
                 ),
             )
             lm_state = solver.init()
-        elapsed_time = time.time() - start_time
-        total_train_time += elapsed_time
+        train_time = time.time() - start_time
         model = nnx.merge(graphdef, params)
 
         if record_trajectories:
@@ -791,10 +807,6 @@ def mv_red_2020_rbc_continuous(
         if accepted:
             break
 
-    # Success for the HPO objective: accepted, and the run finished on its own terms
-    # -- early stop or the max_epochs cap -- rather than being cut off by the
-    # max_train_time wall clock (or diverging).
-    success = accepted and stopping_reason in ("early_stopping_met", "max_epochs")
     results = {
         "k_0": k_0,
         "b_0": b_0,
@@ -808,12 +820,11 @@ def mv_red_2020_rbc_continuous(
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
-        "elapsed_time": elapsed_time,
-        "total_train_time": total_train_time,
-        # HPO objective: total training wall time across attempts, NaN unless the
-        # run succeeded (accepted and finished on its own terms), so a multi-seed
+        "train_time": train_time,
+        # HPO objective: per-attempt training time (excludes compile) of the final
+        # attempt, reported only when accepted, NaN otherwise, so a multi-seed
         # wrapper drops failed seeds from its median instead of flooring them.
-        "total_train_time_success": total_train_time if success else np.nan,
+        "train_time_success": train_time if accepted else np.nan,
         "compile_time": compile_time,
         "total_params": int(ravel_pytree(nnx.state(model, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
