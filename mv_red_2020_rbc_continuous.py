@@ -5,7 +5,6 @@ import jax
 import jax.numpy as jnp
 import jsonargparse
 import numpy as np
-import optax
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
@@ -543,11 +542,30 @@ def mv_red_2020_rbc_continuous(
     exo_0_val_tvc = repeat_initial(p.exo_0, data_set.num_val_tvc_trajectories)
     exo_0_test = repeat_initial(p.exo_0, data_set.num_test_trajectories)
 
+    def make_model(rngs):
+        return PolicyMLP(
+            width=mlp_width,
+            depth=mlp_depth,
+            k_scale=k_scale,
+            b_center=b_center,
+            b_scale=b_scale,
+            lambda_scale=lambda_scale,
+            exo_scale=exo_scale,
+            param_dtype=param_dtype,
+            rngs=rngs,
+        )
+
+    # Fixed policy architecture as a graphdef; the trained values live in the
+    # threaded Param pytree. A throwaway rng is used so the solve's rngs stream
+    # (and reproducibility) is unchanged.
+    graphdef = nnx.split(make_model(nnx.Rngs(0)), nnx.Param)[0]
+
     # Euler rows at the states of the policy's own rollout (/sqrt(n)), plus
     # both discounted transversality rows on the auxiliary rollouts: bond
     # b_T / (R_bar^T b_scale) and capital beta^T lambda_T k'_T /
     # (lambda_scale k_scale), each weighted by sqrt(tvc_penalty).
-    def residual_fn(m, batch):
+    def residual_fn(params, batch):
+        m = nnx.merge(graphdef, params)
         exo, exo_tvc = batch
         # Euler rows at the states of the policy's own rollout, scaled by 1/sqrt(n).
         euler = euler_residuals_on_rollout(state_0_train, exo, m, p)
@@ -570,16 +588,13 @@ def mv_red_2020_rbc_continuous(
     # parameters than residual rows, the damped step -J'(JJ' + damping I)^{-1} r
     # factors the small n x n dual system instead of the p x p normal equations,
     # and a step is accepted iff the SSQ decreases. nlls_gram.GramLevenbergMarquardt
-    # is that step behind the optax/nnx protocol; one model per attempt shares the
-    # architecture, so train_step compiles once across attempts.
+    # operates on the flat Param pytree directly (returning updated params); one
+    # architecture across attempts, so train_step compiles once.
     solver = GramLevenbergMarquardt(residual_fn, init_damping=opt_set.init_damping)
 
     @jax.jit
-    def train_step(graphdef, state, lm_state, batch):
-        m, opt = nnx.merge(graphdef, state)
-        updates, lm_state, info = solver.update(m, lm_state, batch)
-        opt.update(m, updates)
-        return lm_state, info, nnx.state((m, opt))
+    def train_step(params, lm_state, batch):
+        return solver.update(params, lm_state, batch)
 
     # Euler MSE / mean-abs over the policy's own rollout. The jitted core returns
     # device arrays; the wrapper syncs them to host scalars so call sites are plain.
@@ -607,8 +622,8 @@ def mv_red_2020_rbc_continuous(
     # one DataFrame frame per LM step for plotting.
     frames = []  # one DataFrame per recorded frame, concatenated at the end
 
-    def record_frame(attempt, epoch, step, graphdef, state, exo):
-        m_r, _ = nnx.merge(graphdef, state)
+    def record_frame(attempt, epoch, step, params, exo):
+        m_r = nnx.merge(graphdef, params)
         traj, _ = simulate(state_0_train, exo[:, 1:], m_r, p)
         policy = jax.vmap(jax.vmap(m_r))(traj)
         alloc = jax.vmap(
@@ -650,19 +665,8 @@ def mv_red_2020_rbc_continuous(
     # the full max_epochs, then runs the same end-of-attempt acceptance/retry.
     validate = data_set.num_val_trajectories > 0
     for attempt in range(1, opt_set.num_attempts + 1):
-        model = PolicyMLP(
-            width=mlp_width,
-            depth=mlp_depth,
-            k_scale=k_scale,
-            b_center=b_center,
-            b_scale=b_scale,
-            lambda_scale=lambda_scale,
-            exo_scale=exo_scale,
-            param_dtype=param_dtype,
-            rngs=rngs,
-        )
-        optimizer = nnx.Optimizer(model, optax.identity(), wrt=nnx.Param)
-        graphdef, state = nnx.split((model, optimizer))
+        model = make_model(rngs)
+        _, params = nnx.split(model, nnx.Param)
         lm_state = solver.init()
         # One training data lifetime: fresh exogenous trajectories for the Euler rows
         # and for the longer transversality rollouts. Resampled at each epoch boundary.
@@ -675,7 +679,7 @@ def mv_red_2020_rbc_continuous(
         # Without validation only train_step runs in the loop; euler_metrics /
         # tvc_residual then compile at the acceptance test, outside elapsed_time.
         compile_start = time.time()
-        warmup = [train_step(graphdef, state, lm_state, batch)]
+        warmup = [train_step(params, lm_state, batch)]
         if validate:
             warmup.append(
                 euler_metrics(
@@ -709,12 +713,12 @@ def mv_red_2020_rbc_continuous(
         for epoch in range(opt_set.max_epochs):
             for step in range(opt_set.train_steps_per_epoch):
                 if record_trajectories:
-                    record_frame(attempt, epoch, step, graphdef, state, batch[0])
-                lm_state, info, state = train_step(graphdef, state, lm_state, batch)
+                    record_frame(attempt, epoch, step, params, batch[0])
+                params, lm_state, info = train_step(params, lm_state, batch)
             train_loss = float(info.loss)
 
             if validate:
-                model, _ = nnx.merge(graphdef, state)
+                model = nnx.merge(graphdef, params)
                 val_exo = simulate_exo(
                     exo_0_val, p.rho, L_shock, data_set.train_T, rngs
                 )
@@ -762,10 +766,10 @@ def mv_red_2020_rbc_continuous(
             lm_state = solver.init()
         elapsed_time = time.time() - start_time
         total_train_time += elapsed_time
-        model, _ = nnx.merge(graphdef, state)
+        model = nnx.merge(graphdef, params)
 
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, graphdef, state, batch[0])
+            record_frame(attempt, epoch + 1, 0, params, batch[0])
         test_metrics = euler_metrics(
             state_0_test,
             simulate_exo(exo_0_test, p.rho, L_shock, data_set.test_T, rngs),

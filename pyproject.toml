@@ -8,9 +8,8 @@ dependencies = [
     "flax>=0.12.7",
     "jax>=0.10.1",
     "jsonargparse[all]>=4.49.0",
-    "nlls-gram>=0.1.0",
+    "nlls-gram>=0.2.0",
     "numpy>=2.4.6",
-    "optax>=0.2.8",
     "pandas>=3.0.3",
     "scipy>=1.17.1",
 ]

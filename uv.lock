@@ -447,16 +447,14 @@ wheels = [
 
 [[package]]
 name = "nlls-gram"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "flax" },
     { name = "jax" },
-    { name = "optax" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/49/56/c87766a06063c25d833fadd79a2ca8ac5cc8fc440d29ba5c3c66343ad0ac/nlls_gram-0.1.0.tar.gz", hash = "sha256:3ad9966a526cb249755e54dc4be14b1437e4f487dbf42e1b6f78b71a78303097", size = 81479, upload-time = "2026-06-15T17:03:20.562Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/f7/eeea7167cb32588e12eac5284967a379bfd1a362bf2916b562cef3c413cc/nlls_gram-0.2.0.tar.gz", hash = "sha256:e95eac429faa1366eb516ac8788364e6520de26a316a8352d3ed227d87877605", size = 59275, upload-time = "2026-06-17T05:51:37.899Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/02/cc/f405f71cdd3a7b1647df53723e94a1bfc98562b38aa6927d46faf91932af/nlls_gram-0.1.0-py3-none-any.whl", hash = "sha256:d43e9462f4605834ca00709aadf73993a8b53dc03feec876ca1ba1ae074df3cd", size = 5153, upload-time = "2026-06-15T17:03:19.374Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/20/80718707a6650e651f173078d9002bc21d878e88e4f6305d5765be02360e/nlls_gram-0.2.0-py3-none-any.whl", hash = "sha256:19a89e63c2bd04fdb6e74120b3280520fcf69672b499ea92013e70e9b5cc3696", size = 5732, upload-time = "2026-06-17T05:51:36.82Z" },
 ]
 
 [[package]]
@@ -1074,7 +1072,6 @@ dependencies = [
     { name = "jsonargparse", extra = ["all"] },
     { name = "nlls-gram" },
     { name = "numpy" },
-    { name = "optax" },
     { name = "pandas" },
     { name = "scipy" },
 ]
@@ -1089,9 +1086,8 @@ requires-dist = [
     { name = "flax", specifier = ">=0.12.7" },
     { name = "jax", specifier = ">=0.10.1" },
     { name = "jsonargparse", extras = ["all"], specifier = ">=4.49.0" },
-    { name = "nlls-gram", specifier = ">=0.1.0" },
+    { name = "nlls-gram", specifier = ">=0.2.0" },
     { name = "numpy", specifier = ">=2.4.6" },
-    { name = "optax", specifier = ">=0.2.8" },
     { name = "pandas", specifier = ">=3.0.3" },
     { name = "scipy", specifier = ">=1.17.1" },
 ]
