@@ -307,7 +307,7 @@ class PolicyMLP(nnx.Module):
         b_scale,
         lambda_scale,
         exo_scale,
-        param_dtype,
+        dtype,
         rngs: nnx.Rngs,
     ):
         self.k_scale = k_scale
@@ -317,19 +317,22 @@ class PolicyMLP(nnx.Module):
         # Static tuple (like the other scales) so nnx does not track it as
         # state; converted to an array at call time.
         self.exo_scale = tuple(float(s) for s in exo_scale)
+        # dtype is set on BOTH the params and the compute path: nnx.Linear hardcodes
+        # float32 for each unless told otherwise (jax's x64 default does not reach it).
         self.layers = nnx.List(
-            [nnx.Linear(5, width, param_dtype=param_dtype, rngs=rngs)]
+            [nnx.Linear(5, width, dtype=dtype, param_dtype=dtype, rngs=rngs)]
         )
         for _ in range(depth - 1):
             self.layers.append(
-                nnx.Linear(width, width, param_dtype=param_dtype, rngs=rngs)
+                nnx.Linear(width, width, dtype=dtype, param_dtype=dtype, rngs=rngs)
             )
         self.head = nnx.Linear(
             width,
             2,
             kernel_init=nnx.initializers.normal(1e-4),
             bias_init=nnx.initializers.zeros_init(),
-            param_dtype=param_dtype,
+            dtype=dtype,
+            param_dtype=dtype,
             rngs=rngs,
         )
 
@@ -517,11 +520,10 @@ def mv_red_2020_rbc_continuous(
     sigma_vec = np.array([sigma_A, sigma_R, sigma_p])
     exo_scale = np.sqrt(1.0 - rho_vec**2) / sigma_vec
 
-    # Params take jax's canonical float dtype under the active x64 setting (float64
-    # with --use_float64, else float32) so the whole solve stays one precision;
-    # nnx.Linear would otherwise default params to float32 even under x64, mixing
-    # float32 params with float64 residuals (capping accuracy / forcing casts).
-    param_dtype = jnp.zeros(()).dtype
+    # Network precision follows --use_float64. jax's own arrays already do (x64 is
+    # global), but nnx.Linear is the exception -- it hardcodes float32 for both params
+    # and compute unless given a dtype -- so this is passed to both there.
+    dtype = jnp.float64 if use_float64 else jnp.float32
     rngs = nnx.Rngs(seed)
 
     # Initial conditions as fixed arrays, set up once here so the hot path never
@@ -551,7 +553,7 @@ def mv_red_2020_rbc_continuous(
             b_scale=b_scale,
             lambda_scale=lambda_scale,
             exo_scale=exo_scale,
-            param_dtype=param_dtype,
+            dtype=dtype,
             rngs=rngs,
         )
 
