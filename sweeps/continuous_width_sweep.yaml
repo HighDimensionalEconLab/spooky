@@ -3,6 +3,7 @@
 # tvc trajectory counts. 11 seeds/trial, 5 retries, 90s/attempt, high max_epochs
 # (runtime-killed). CPU (float32).  36 grid points.
 program: wandb_sweep_wrapper.py
+project: spooky
 method: grid
 metric:
   name: test_euler_mean_abs   # median seed's value (plain key); smaller = better

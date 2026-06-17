@@ -8,7 +8,7 @@ dependencies = [
     "flax>=0.12.7",
     "jax>=0.10.1",
     "jsonargparse[all]>=4.49.0",
-    "nlls-gram>=0.3.0",
+    "nlls-gram>=0.3.2",
     "numpy>=2.4.6",
     "pandas>=3.0.3",
     "scipy>=1.17.1",
@@ -28,4 +28,7 @@ select = ["E4", "E7", "E9", "F", "I"]
 [dependency-groups]
 dev = [
     "ruff>=0.15.17",
+]
+sweep = [
+    "wandb>=0.27.2",
 ]
