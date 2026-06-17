@@ -27,7 +27,7 @@ parameters:
   use_float64:                               {value: true}
   opt_set.num_attempts:                      {value: 3}
   opt_set.max_epochs:                        {value: 50}      # loose ceiling; max_train_time binds
-  opt_set.max_train_time:                    {value: 15.0}    # per-attempt cap (s)
+  opt_set.max_train_time:                    {value: 25.0}    # per-attempt cap (s); f64 needs ~15-19s, give early-stop room
   opt_set.val_loss_threshold:                {value: 1.0e-9}  # float64 early-stop floor
   opt_set.val_tvc_threshold:                 {value: 1.0e-6}
   opt_set.test_euler_mean_abs_threshold:     {value: 1.0e-4}  # float64 acceptance bar (calibrated: f64 reaches ~4-8e-5)
