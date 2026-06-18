@@ -512,11 +512,18 @@ def growth_recursive(
     # Euler rows on the policy's own rollout (/sqrt(n)), plus one discounted,
     # detrended capital TVC row per IC. The drawn ICs flow through `batch` so the
     # jitted closure never recompiles when they change at a Mode-B epoch boundary.
+    # Setting num_train_tvc_trajectories=0 (n_tvc_ic=0) drops the TVC row from the
+    # loss entirely -- the policy is then fit to the Euler residuals on the single
+    # trajectory alone; the transversality condition is still MONITORED on the
+    # validation rollouts (early stop) and the test rollout (acceptance), just not
+    # used as an inductive bias.
     def residual_fn(params, batch):
         m = nnx.merge(graphdef, params)
         euler_ics, tvc_ics = batch
         euler = euler_residuals_on_rollout(euler_ics, train_T, m, p)
         resid = euler / jnp.sqrt(euler.size)
+        if n_tvc_ic == 0:
+            return resid  # Euler-only loss; TVC still checked in validation/test
         # Discounted detrended capital TVC row. The level transversality condition
         # is lim beta^T u'(c_T) k_{T+1} = 0. Under balanced growth u'(c_T) = c_T^{-σ}
         # ~ (1+g)^{-σT} (the MUC decays as consumption grows) while k_{T+1} ~
