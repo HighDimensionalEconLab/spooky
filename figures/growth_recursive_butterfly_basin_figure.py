@@ -1,10 +1,10 @@
 import argparse
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 import matplotlib
 import numpy as np
+import pandas as pd
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -12,20 +12,45 @@ import matplotlib.pyplot as plt  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # import the root-level helpers
 
-from common import save_results_json  # noqa: E402
-
 NAME = "growth_recursive_butterfly_basin"
 
 
-# Butterfly basin outcomes vs k_0, read entirely from the production wandb sweep
-# `growth_butterfly_grid` (no local solving). That sweep is a grid over k_0 x seed;
-# each run logged the three mutually-exclusive outcomes for one (k_0, seed):
-# correct / false_positive (residual-accepted but wrong basin) / failed (no
-# convergence after retries). Here we pull every run, aggregate the outcome
-# probabilities per k_0, and plot them -- the false-positive curve spikes near the
-# unstable kink k_thr (where the basin is genuinely delicate) and falls to ~0 in the
-# basin interiors, while failures show where even retries do not converge. Filling
-# the grid is parallelized across cluster agents; this figure just reads the result.
+# Butterfly basin outcomes vs k_0, read from the production wandb sweep
+# `growth_butterfly_grid` (a grid over k_0 x seed; each run logged one of the three
+# mutually-exclusive outcomes correct / false_positive / failed). The slow part is
+# pulling ~2500 runs from the wandb API, so the raw per-run rows are cached to a
+# local CSV (--out dir); plot tweaks then re-read that cache instantly (pass
+# --refresh to re-pull). We aggregate the outcome probabilities per k_0 and draw
+# them as STACKED BARS (correct + false positive + failed = 1 in every k_0 slice),
+# so the figure shows how the outcome distribution shifts across k_0 -- the
+# false-positive slice swells near the unstable kink k_thr and vanishes in the basin
+# interiors.
+def pull_runs(sweep_path):
+    import wandb
+
+    api = wandb.Api()
+    sweep = api.sweep(sweep_path)
+    rows = []
+    for i, r in enumerate(sweep.runs):
+        s = r.summary._json_dict  # raw scalar dict; avoids lazy wandb.Table loads
+        if s.get("k_0") is None or s.get("correct") is None:
+            continue  # in-flight / crashed run
+        rows.append(
+            {
+                "k_0": round(float(s["k_0"]), 4),
+                "correct": float(s["correct"]),
+                "false_positive": float(s["false_positive"]),
+                "failed": float(s["failed"]),
+                "k_thr": float(s.get("k_thr", np.nan)),
+                "k_ss_low": float(s.get("k_ss_low", np.nan)),
+                "k_ss_high": float(s.get("k_ss_high", np.nan)),
+            }
+        )
+        if (i + 1) % 200 == 0:
+            print(f"  pulled {i + 1} runs...", flush=True)
+    return pd.DataFrame(rows)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -33,66 +58,50 @@ def main():
         default="highdimensionaleconlab/spooky/odu8z3sx",
         help="wandb sweep path entity/project/sweep_id (growth_butterfly_grid)",
     )
+    parser.add_argument(
+        "--out", default=NAME, help="output subdir under .results/ (per-sweep)"
+    )
+    parser.add_argument(
+        "--refresh", action="store_true", help="re-pull from wandb (ignore the cache)"
+    )
     args = parser.parse_args()
 
-    import wandb
+    out_dir = ROOT / ".results" / args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache = out_dir / "basin_runs.csv"  # raw per-run rows (the slow wandb pull)
 
-    api = wandb.Api()
-    sweep = api.sweep(args.sweep)
-    by_k0_correct = defaultdict(list)
-    by_k0_fp = defaultdict(list)
-    by_k0_fail = defaultdict(list)
-    k_thr = k_low = k_high = None
-    n_runs = 0
-    for r in sweep.runs:
-        s = r.summary
-        if s.get("k_0") is None or s.get("correct") is None:
-            continue  # in-flight / crashed run
-        k0 = round(float(s["k_0"]), 4)
-        by_k0_correct[k0].append(float(s["correct"]))
-        by_k0_fp[k0].append(float(s["false_positive"]))
-        by_k0_fail[k0].append(float(s["failed"]))
-        if k_thr is None and s.get("k_thr") is not None:
-            k_thr, k_low, k_high = (
-                float(s["k_thr"]),
-                float(s["k_ss_low"]),
-                float(s["k_ss_high"]),
-            )
-        n_runs += 1
+    if cache.exists() and not args.refresh:
+        runs = pd.read_csv(cache)
+        print(f"loaded {len(runs)} runs from cache {cache}")
+    else:
+        print(f"pulling runs from wandb sweep {args.sweep} ...")
+        runs = pull_runs(args.sweep)
+        runs.to_csv(cache, index=False)
+        print(f"cached {len(runs)} runs -> {cache}")
 
-    grid = np.array(sorted(by_k0_correct))
-    p_correct = np.array([np.mean(by_k0_correct[k]) for k in grid])
-    p_fp = np.array([np.mean(by_k0_fp[k]) for k in grid])
-    p_fail = np.array([np.mean(by_k0_fail[k]) for k in grid])
-    counts = np.array([len(by_k0_correct[k]) for k in grid])
+    k_thr = (
+        float(runs["k_thr"].dropna().iloc[0]) if runs["k_thr"].notna().any() else None
+    )
+    k_low = float(runs["k_ss_low"].dropna().iloc[0]) if k_thr is not None else None
+    k_high = float(runs["k_ss_high"].dropna().iloc[0]) if k_thr is not None else None
+
+    agg = (
+        runs.groupby("k_0")[["correct", "false_positive", "failed"]].mean().sort_index()
+    )
+    counts = runs.groupby("k_0").size().reindex(agg.index)
+    grid = agg.index.to_numpy()
+    p_correct = agg["correct"].to_numpy()
+    p_fp = agg["false_positive"].to_numpy()
+    p_fail = agg["failed"].to_numpy()
+    seeds = int(counts.median()) if len(counts) else 0
     print(
-        f"sweep={args.sweep} runs={n_runs} k_0_points={len(grid)} "
-        f"seeds/point~{int(np.median(counts)) if len(counts) else 0} "
+        f"k_0 points={len(grid)} seeds/point~{seeds} "
         f"max P(FP)={p_fp.max() if len(p_fp) else float('nan'):.3f}"
     )
 
-    out_dir = ROOT / ".results" / NAME
-    out_dir.mkdir(parents=True, exist_ok=True)
-    np.savetxt(
-        out_dir / "basin_fp.csv",
-        np.column_stack([grid, p_correct, p_fp, p_fail, counts]),
-        delimiter=",",
-        header="k_0,p_correct,p_false_positive,p_failed,n_seeds",
-        comments="",
-    )
-    save_results_json(
-        {
-            "sweep": args.sweep,
-            "n_runs": n_runs,
-            "k_thr": k_thr,
-            "k_ss_low": k_low,
-            "k_ss_high": k_high,
-            "max_false_positive_rate": float(p_fp.max()) if len(p_fp) else None,
-        },
-        out_dir,
-    )
+    agg.assign(n_seeds=counts).to_csv(out_dir / "basin_fp.csv")
 
-    # Stacked bars: the three mutually-exclusive outcomes sum to 1 at each k_0
+    # Stacked bars: the three mutually-exclusive outcomes sum to 1 in each k_0 slice
     # (correct at the bottom, then false positive, then failed on top).
     fig, ax = plt.subplots(figsize=(9, 5))
     width = float(np.median(np.diff(grid))) * 0.9 if len(grid) > 1 else 0.05
@@ -128,10 +137,7 @@ def main():
     ax.set_ylim(0.0, 1.0)
     ax.set_xlim(grid.min() - width, grid.max() + width)
     ax.legend(fontsize=8, loc="lower center", ncol=2, framealpha=0.9)
-    ax.set_title(
-        f"butterfly basin outcomes vs k_0 "
-        f"(~{int(np.median(counts)) if len(counts) else 0} seeds/point)"
-    )
+    ax.set_title(f"butterfly basin outcomes vs k_0 (~{seeds} seeds/point)")
     fig.tight_layout()
     fig.savefig(out_dir / "basin_fp.png", dpi=140)
     plt.close(fig)

@@ -30,6 +30,7 @@ parameters:
   sweep_settings.sort_criteria: {value: correct}
   sweep_settings.num_seeds:     {value: 1}
   sweep_settings.wandb_mode:    {value: online}
+  sweep_settings.log_tables:    {value: false}   # lean runs (no seed_results table) -> fast API pull
   # --- fixed butterfly + best-known basin-robust hyperparameters (5 retries) ---
   a:           {value: 0.5}
   b_1:         {value: 3.0}

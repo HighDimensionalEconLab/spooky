@@ -33,6 +33,11 @@ def main():
         "seed_param": "seed",
         "starting_seed": 42,
         "wandb_mode": "online",  # "online" | "offline" | "disabled" (print only)
+        # Log the per-seed seed_results / extra_log_keys wandb.Tables (default true).
+        # Set false for large PRODUCTIVE grid sweeps where each run is one data point:
+        # the tables bloat every run's summary and make the bulk API pull slow, and a
+        # 1-seed run's table is redundant with its own scalar metrics.
+        "log_tables": "true",
         "extra_log_keys": "",  # comma-separated keys from the median run's extras
         # If set, and fewer than this many seeds produced a finite sort_criteria,
         # blank (NaN) the logged sort_criteria -- both the median value and its
@@ -179,13 +184,14 @@ def main():
             print(f"[wandb disabled] extra {key!r}: {type(value).__name__}")
         return
 
-    log["seed_results"] = wandb.Table(columns=columns, data=table_rows)
-    for key, value in extra_log.items():
-        # Duck-typed DataFrame check keeps pandas out of the dependencies.
-        if hasattr(value, "columns") and hasattr(value, "itertuples"):
-            log[key] = wandb.Table(dataframe=value)
-        else:
-            log[key] = value
+    if settings["log_tables"].lower() not in ("false", "0", "no"):
+        log["seed_results"] = wandb.Table(columns=columns, data=table_rows)
+        for key, value in extra_log.items():
+            # Duck-typed DataFrame check keeps pandas out of the dependencies.
+            if hasattr(value, "columns") and hasattr(value, "itertuples"):
+                log[key] = wandb.Table(dataframe=value)
+            else:
+                log[key] = value
     wandb.log(log)
     wandb.finish()
 
