@@ -224,9 +224,17 @@ class PolicyMLP(nnx.Module):
 @dataclass
 class DataSettings:
     train_T: int = 40  # Euler trajectory horizon (~60 for butterfly near the repeller)
-    train_tvc_T: int = 200  # auxiliary TVC horizon; too long is float32-unstable
+    train_tvc_T: int = (
+        200  # TVC monitoring horizon (val/test); too long is f32-unstable
+    )
     num_train_trajectories: int = 1  # Mode A: IC copies (deterministic -> keep 1)
-    num_train_tvc_trajectories: int = 1
+    # TVC rows in the TRAINING loss. Default 0: the standard concave-growth saddle
+    # path is already selected by the Euler residuals on the policy's own rollout, so
+    # the TVC inductive bias is unnecessary and ~15x slower (it adds a 200-step
+    # rollout + VJP per step); the transversality condition is still monitored on the
+    # validation (early-stop) and test (acceptance) rollouts. Set to 1 to add the TVC
+    # row back to the loss -- useful where the bias matters (e.g. butterfly basins).
+    num_train_tvc_trajectories: int = 0
     num_val_trajectories: int = 0  # 0 => Mode-A train-as-val (no separate validation)
     test_T: int = 50
     num_test_trajectories: int = 1

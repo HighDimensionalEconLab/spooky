@@ -92,24 +92,48 @@ def main():
         out_dir,
     )
 
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(grid, p_correct, "^-", color="C2", alpha=0.7, label="P(correct basin)")
-    ax.plot(grid, p_fp, "o-", color="C3", label="P(false positive: wrong basin)")
-    ax.plot(grid, p_fail, "s-", color="C1", label="P(failed: no convergence)")
+    # Stacked bars: the three mutually-exclusive outcomes sum to 1 at each k_0
+    # (correct at the bottom, then false positive, then failed on top).
+    fig, ax = plt.subplots(figsize=(9, 5))
+    width = float(np.median(np.diff(grid))) * 0.9 if len(grid) > 1 else 0.05
+    ax.bar(grid, p_correct, width=width, color="C2", label="correct basin")
+    ax.bar(
+        grid,
+        p_fp,
+        width=width,
+        bottom=p_correct,
+        color="C3",
+        label="false positive (wrong basin)",
+    )
+    ax.bar(
+        grid,
+        p_fail,
+        width=width,
+        bottom=p_correct + p_fp,
+        color="C1",
+        label="failed (no convergence)",
+    )
     if k_thr is not None:
-        ax.axvline(k_thr, color="k", linestyle=":", label=f"kink k_thr={k_thr:.3f}")
-        ax.axvline(k_low, color="C2", linestyle=":", alpha=0.4)
-        ax.axvline(k_high, color="C2", linestyle=":", alpha=0.4)
+        ax.axvline(
+            k_thr,
+            color="k",
+            linestyle="--",
+            linewidth=1.3,
+            label=f"kink k_thr={k_thr:.3f}",
+        )
+        for kk in (k_low, k_high):
+            ax.axvline(kk, color="0.25", linestyle=":", linewidth=1.0)
     ax.set_xlabel("k_0")
     ax.set_ylabel("probability")
-    ax.set_ylim(-0.02, 1.02)
-    ax.legend(fontsize=8)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_xlim(grid.min() - width, grid.max() + width)
+    ax.legend(fontsize=8, loc="lower center", ncol=2, framealpha=0.9)
     ax.set_title(
         f"butterfly basin outcomes vs k_0 "
         f"(~{int(np.median(counts)) if len(counts) else 0} seeds/point)"
     )
     fig.tight_layout()
-    fig.savefig(out_dir / "basin_fp.png", dpi=120)
+    fig.savefig(out_dir / "basin_fp.png", dpi=140)
     plt.close(fig)
     print(f"saved {out_dir / 'basin_fp.png'}")
 

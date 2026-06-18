@@ -37,6 +37,7 @@ parameters:
   mlp_depth:   {value: 4}
   data_set.train_T:                          {value: 30}
   data_set.train_tvc_T:                      {value: 200}
+  data_set.num_train_tvc_trajectories:       {value: 1}    # TVC row IN the loss
   opt_set.num_attempts:                      {value: 5}
   opt_set.tvc_penalty:                       {value: 4.0}
   opt_set.test_euler_mean_abs_threshold:     {value: 3.0e-5}
