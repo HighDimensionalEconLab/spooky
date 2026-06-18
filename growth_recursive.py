@@ -14,11 +14,14 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 # mv_red_2020_rbc_continuous.py for the deterministic optimal-growth model of the
 # transversality paper. The state is x = [z, k] (deterministic TFP level z and
 # capital k); a policy net maps that state -> next-period capital k'(z, k), the
-# allocation c = f(z,k) + (1-delta) k - k' is recovered in closed form, the
-# log-form capital Euler residual is enforced on the policy's own rollout, and one
-# discounted, *detrended* transversality (TVC) row on a longer auxiliary rollout
-# selects the saddle path. Each training step is a gram-form Levenberg-Marquardt
-# update; one epoch is train_steps_per_epoch LM steps.
+# allocation c = f(z,k) + (1-delta) k - k' is recovered in closed form, and the
+# log-form capital Euler residual is enforced on the policy's own rollout. For the
+# standard concave model the Euler residuals alone select the saddle path, so the
+# discounted *detrended* transversality (TVC) row is OFF by default
+# (num_train_tvc_trajectories=0) and the condition is only monitored on the
+# validation/test rollouts; set it to 1 to add the TVC row back to the loss as an
+# inductive bias (e.g. for the butterfly basins). Each training step is a gram-form
+# Levenberg-Marquardt update; one epoch is train_steps_per_epoch LM steps.
 #
 # The only conceptual change versus the stochastic spooky template: randomness
 # lives in the INITIAL CONDITIONS, not in shocks. There is no exogenous shock
@@ -45,7 +48,9 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 # above the kink. The standard case is the exact nesting a=1, b1=1, b2=0,
 # k_thr=+inf, so a single jnp.where code path covers both.
 #
-# Runs in float32 by default (--use_float64=true for high accuracy). On NVIDIA
+# Runs in float64 by default (the < 0.01% policy bar needs it; float32 floors the
+# Euler-MSE at ~2e-8). Pass --use_float64=false for float32/GPU throughput at lower
+# accuracy (see the float32 stopping-criteria note on OptimizerSettings). On NVIDIA
 # GPUs jax defaults float32 matmuls to TF32, which stalls the gram-LM, so float32
 # needs --matmul_highest (on by default; a no-op on CPU).
 
