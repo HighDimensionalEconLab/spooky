@@ -16,5 +16,9 @@ __pycache__/
 wandb/
 sweeps/logs/
 
+# Generated figures / results
+.results/*
+!.results/.gitkeep
+
 # OS
 .DS_Store

@@ -225,6 +225,46 @@ def simulate(state0s, exo_next, policy, p):
     return jax.vmap(one_trajectory)(state0s, exo_next)
 
 
+# Roll out `model` along the exo-state index path exo and return one labeled
+# DataFrame of the visited (k, b), the realized shocks, the policy, and the
+# recovered allocation -- the always-on summary used by the figure scripts
+# (distinct from the optional per-step training recorder below).
+def summary_rollout(label, state_0, exo, model, p):
+    traj, _ = simulate(state_0, p.states[exo[:, 1:]], model, p)
+    policy = jax.vmap(jax.vmap(model))(traj)
+    alloc = jax.vmap(
+        jax.vmap(calculate_allocations, in_axes=(0, 0, None)), in_axes=(0, 0, None)
+    )(traj, policy, p)
+    arrays, s_idx_np = jax.device_get(
+        (
+            {
+                "k": traj[..., 0],
+                "b": traj[..., 1],
+                "z_A": traj[..., 2],
+                "z_R": traj[..., 3],
+                "z_p": traj[..., 4],
+                "q": policy[..., 0],
+                "lam": policy[..., 1],
+                "c": alloc.c,
+                "mpk": p.gamma * alloc.y / traj[..., 0],
+                "k_next": alloc.x_next[..., 0],
+                "b_next": alloc.x_next[..., 1],
+            },
+            exo[:, :-1],
+        )
+    )
+    n_traj, T = arrays["k"].shape
+    return pd.DataFrame(
+        {
+            "label": label,
+            "trajectory": np.repeat(np.arange(n_traj), T),
+            "t": np.tile(np.arange(T), n_traj),
+            "s_idx": s_idx_np.reshape(-1),
+            **{name: arr.reshape(-1) for name, arr in arrays.items()},
+        }
+    )
+
+
 # Flat Euler residual vector over the policy's own rollout: roll out from state_0
 # along the exo-state index path exo, then evaluate the bond and capital Euler
 # residuals at every visited state. exo has shape (n_traj, T+1) of exo-state
@@ -464,6 +504,18 @@ def mv_red_2020_rbc(
     # a passed-in argument (default: y_0 = output at the default IC).
     k_scale = k_0 if k_scale is None else k_scale
     b_center = b_0 if b_center is None else b_center
+    # Deterministic steady-state capital (q=1, shocks at anchors; y is an exact power law in k)
+    unit = jnp.array([1.0, 0.0])
+    y1 = float(calculate_allocations(jnp.array([600.0, 0.0, 0.0, 0.0, 0.0]), unit, p).y)
+    y2 = float(calculate_allocations(jnp.array([900.0, 0.0, 0.0, 0.0, 0.0]), unit, p).y)
+    theta = np.log(y2 / y1) / np.log(900.0 / 600.0)
+    k_ss = float(
+        ((1.0 / beta - 1.0 + delta) / (gamma * (y1 / 600.0**theta)))
+        ** (1.0 / (theta - 1.0))
+    )
+    # Steady-state marginal product of capital: the capital Euler at q=1 gives
+    # MPK = gamma*y/k = 1/beta - 1 + delta (net of depreciation it equals R_bar - 1).
+    mpk_ss = float(1.0 / beta - 1.0 + delta)
     # Network precision follows --use_float64. jax's own arrays already do (x64 is
     # global), but nnx.Linear is the exception -- it hardcodes float32 for both params
     # and compute unless given a dtype -- so this is passed to both there.
@@ -595,9 +647,13 @@ def mv_red_2020_rbc(
                 {
                     "k": traj[..., 0],
                     "b": traj[..., 1],
+                    "z_A": traj[..., 2],
+                    "z_R": traj[..., 3],
+                    "z_p": traj[..., 4],
                     "q": policy[..., 0],
                     "lam": policy[..., 1],
                     "c": alloc.c,
+                    "mpk": p.gamma * alloc.y / traj[..., 0],
                     "k_next": alloc.x_next[..., 0],
                     "b_next": alloc.x_next[..., 1],
                 },
@@ -638,6 +694,9 @@ def mv_red_2020_rbc(
                 s_0_train_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
             ),
         )
+        # Summary rollout of the untrained policy on the first train batch (the
+        # survivor is the final attempt's); paired below with the trained ones.
+        epoch0_df = summary_rollout("epoch0", state_0_train, batch[0], model, p)
 
         # Warm up the jitted loop functions so train_time excludes compilation.
         # Without validation only train_step runs in the loop; euler_metrics /
@@ -735,10 +794,14 @@ def mv_red_2020_rbc(
             lm_state = solver.init()
         train_time = time.time() - start_time
         model = nnx.merge(graphdef, params)
+        final_train_df = summary_rollout(
+            "final_train", state_0_train, batch[0], model, p
+        )
 
         if record_trajectories:
             record_frame(attempt, epoch + 1, 0, params, batch[0])
         test_exo = simulate_markov_chain(s_0_test, p.P_cumsum, data_set.test_T, rngs)
+        test_df = summary_rollout("test", state_0_test, test_exo, model, p)
         test_metrics = euler_metrics(state_0_test, test_exo, model, p)
         transversality_residual = tvc_residual(
             state_0_val_tvc,
@@ -756,6 +819,8 @@ def mv_red_2020_rbc(
     results = {
         "k_0": k_0,
         "b_0": b_0,
+        "k_ss": k_ss,
+        "mpk_ss": mpk_ss,
         "seed": seed,
         "train_loss": train_loss,
         "val_loss": val_metrics["euler_mse"],
@@ -786,12 +851,19 @@ def mv_red_2020_rbc(
 
     # The per-frame DataFrames were built in record_frame; concatenate them.
     df_trajectories = pd.concat(frames, ignore_index=True) if frames else None
+    # Always-on summary rollouts (untrained, trained-on-train, trained-on-test) of
+    # the final attempt, one labeled DataFrame for the figure scripts.
+    df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
 
     if verbose:
         print("\nFinal results:")
         for name, value in results.items():
             print(f"  {name}: {value}")
-    return results, {"model": model, "trajectories": df_trajectories}
+    return results, {
+        "model": model,
+        "trajectories": df_trajectories,
+        "summary_trajectories": df_summary,
+    }
 
 
 # Comparison against the MATLAB FiPIT reference at the visited test states:

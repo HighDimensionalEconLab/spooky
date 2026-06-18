@@ -29,6 +29,28 @@ Reference MATLAB solutions live in `mv_red_2020_reference/` (the originals under
 `original_matlab_code/`); the discrete run compares against
 `param_sets/mv2020_rbc_default`.
 
+### Generating figures
+
+The scripts in `figures/` run a solver with default arguments, save a
+`results.json`, and produce comparable trajectory figures. With `--movie` they
+also render a training-step MP4 (a portable ffmpeg ships via the
+`imageio-ffmpeg` dependency, so no system install is needed).
+
+```
+uv run python figures/mv_red_2020_rbc_figures.py              # trajectories + shocks figures + results.json
+uv run python figures/mv_red_2020_rbc_figures.py --movie      # + training-step MP4
+uv run python figures/mv_red_2020_rbc_continuous_figures.py [--movie]
+uv run python figures/mv_red_2020_rbc_deterministic_figures.py [--movie]   # 3 cases; k/b/c/mpk.mp4
+```
+
+The stochastic scripts split the static figures into a square `trajectories.png`
+(the economic variables `k`, `b`, `c`, `MPK`, with `MPK` carrying a dashed
+reference at its steady state `1/β − 1 + δ`) and a square `shocks.png` (the three
+shocks); the training-step MP4 lays all of them out in one square grid. The
+deterministic script writes one figure/movie per variable (`k`, `b`, `c`, `mpk`)
+overlaying the three cases. Outputs land in `.results/<name>/`; `--movie` adds the
+videos.
+
 ## License
 
 MIT
