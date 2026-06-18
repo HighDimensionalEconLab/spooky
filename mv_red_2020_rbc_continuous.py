@@ -412,6 +412,17 @@ class OptimizerSettings:
     geodesic_acceptance_ratio: float = (
         0.897  # take geodesic step only when accel/velocity <= this
     )
+    # Linear solver for the damped LM step (nlls_gram >=0.4): "cholesky" (default,
+    # direct n x n gram factorization) or matrix-free "lsmr" / "cg". formulation
+    # "gram" solves the dual n x n system. iterative_tol/atol/maxiter drive the
+    # iterative solvers (tol=atol=0 + a fixed maxiter = a fixed inner budget);
+    # lsmr_conlim caps LSMR's condition-number estimate.
+    linear_solver: str = "cholesky"
+    formulation: str = "gram"
+    iterative_tol: float = 0.0
+    iterative_atol: float = 0.0
+    iterative_maxiter: int = 8
+    lsmr_conlim: float = float("inf")
     # End-of-attempt acceptance thresholds on fresh test data (retry with a
     # reseeded model on failure); distinct from the loop-control thresholds above.
     # Sized to the float32 default so early-stop reliably implies acceptance
@@ -612,6 +623,12 @@ def mv_red_2020_rbc_continuous(
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,
+        linear_solver=opt_set.linear_solver,
+        formulation=opt_set.formulation,
+        iterative_tol=opt_set.iterative_tol,
+        iterative_atol=opt_set.iterative_atol,
+        iterative_maxiter=opt_set.iterative_maxiter,
+        lsmr_conlim=opt_set.lsmr_conlim,
         geodesic_acceleration=opt_set.geodesic_acceleration,
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
