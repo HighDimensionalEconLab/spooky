@@ -255,10 +255,18 @@ class OptimizerSettings:
     train_steps_per_epoch: int = 16
     # Joint early stop: both the Euler MSE and the detrended transversality residual
     # must clear their thresholds (Euler residuals alone cannot rule out an
-    # unanchored explosive path).
-    val_loss_threshold: float = (
-        1e-9  # float64 Euler-MSE floor; gives policy err << 1e-4
-    )
+    # unanchored explosive path). These defaults are sized to the float64 floor.
+    #
+    # FLOAT32 (--use_float64=false, e.g. for GPU/TF32 throughput) needs looser bars:
+    # the float32 Euler-MSE floors around ~1.9e-8 (vs ~1e-10 in float64), so set
+    #   --opt_set.val_loss_threshold=3e-8   (a margin above the float32 floor; 1e-9
+    #                                         would never trigger -> runs to max_time)
+    #   --opt_set.test_euler_mean_abs_threshold=2e-4
+    # float32 then early-stops/accepts in ~1 s at a LOWER accuracy: policy error
+    # ~1e-4 to ~5e-4 (vs ~5e-5 in float64), and the butterfly is shakier near the
+    # kink (can hit loss_divergence yet still recover an accepted iterate). Keep
+    # --matmul_highest on (the default) so NVIDIA float32 matmuls are not TF32.
+    val_loss_threshold: float = 1e-9  # float64 Euler-MSE floor; policy err << 1e-4
     val_tvc_threshold: float = 1e-6
     num_attempts: int = 3  # butterfly needs >= 3
     tvc_penalty: float = 4.23  # weight on the discounted detrended TVC row
