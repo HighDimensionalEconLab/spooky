@@ -436,15 +436,15 @@ def growth_recursive(
         k_thr=jnp.asarray(k_thr),
     )
 
-    # Steady-state capital (q-free recursive model): the capital Euler at a
-    # stationary detrended path gives MPK_ss = 1/beta - 1 + delta. This reported
-    # scalar is the g=0 / sigma=1 expression (the general value is `growth_wedge`
-    # below); it is only a figure reference line, never used to solve the model.
-    mpk_ss = 1.0 / beta - 1.0 + delta
+    # Steady-state marginal product of capital. At a stationary detrended path the
+    # capital Euler beta(1-delta+f_k) = (1+g)^sigma gives MPK_ss = (1+g)^sigma/beta -
+    # (1-delta) (= 1/beta - 1 + delta only when g=0 or sigma=1). This is the BGP MPK
+    # the f_k trajectory converges to, used as the figure reference line.
+    growth_wedge = (1.0 + g) ** sigma / beta - (1.0 - delta)
+    mpk_ss = growth_wedge
     # Detrended steady-state capital kappa_ss solves (1+g)^sigma = beta(1-delta+
     # alpha a [b1] kappa^{alpha-1}); for g=0, sigma=1 it is the usual k_ss. The
     # butterfly branch factor (a, and a*b1 above the kink) gives the low/high SS.
-    growth_wedge = (1.0 + g) ** sigma / beta - (1.0 - delta)
 
     def kappa_star(branch_factor):
         return (growth_wedge / (alpha * branch_factor)) ** (1.0 / (alpha - 1.0))
