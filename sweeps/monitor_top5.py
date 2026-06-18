@@ -41,7 +41,7 @@ def top5(sweep_id):
         and r.summary.get(METRIC) == r.summary.get(METRIC)  # not NaN
     ]
     done.sort(key=lambda r: float(r.summary[METRIC]))
-    return runs, done[:5]
+    return runs, done
 
 
 def main():
@@ -56,13 +56,14 @@ def main():
             lines.append(f"(no {IDS_FILE.name} yet — write it after `wandb sweep`)")
         for name, sweep_id in ids.items():
             try:
-                runs, best = top5(sweep_id)
+                runs, done = top5(sweep_id)
             except Exception as e:
                 lines.append(f"\n## {name} [{sweep_id}] -- query error: {e!r}")
                 continue
+            best = done[:5]
             lines.append(
                 f"\n## {name} [{sweep_id}] -- {len(runs)} runs, "
-                f"{len(best)} finished with {METRIC}"
+                f"{len(done)} finished with {METRIC}"
             )
             if not best:
                 lines.append("   (no finished trials yet)")
