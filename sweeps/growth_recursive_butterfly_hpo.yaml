@@ -1,0 +1,59 @@
+# Bayesian HPO for the DETERMINISTIC recursive RBC solver, BUTTERFLY (multiple
+# steady state) production, g=0, single fixed initial condition (Mode A, shooting
+# baseline to the basin selected by hand from k_0 vs the kink). This variant is the
+# most demanding -- the net must bend around the production kink and the rollout
+# can flirt with the unstable middle steady state -- so the architecture axes run
+# wider/deeper, num_attempts is 3, and train_T is longer. Minimize the median (over
+# 11 seeds) per-attempt train_time conditional on acceptance (train_time_success);
+# precision is held fixed (val_loss_threshold pinned tight, acceptance gates on the
+# solver's own residuals -- Euler mean-abs < 1e-4 AND transversality residual < 1e-6,
+# never on the baseline policy error), so a config wins only by reaching that
+# precision faster. float64 CPU; support gated by min_successful_seeds=5 (accepting
+# that butterfly restarts often).
+program: wandb_sweep_wrapper.py
+project: spooky
+method: bayes
+metric:
+  name: train_time_success
+  goal: minimize
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
+parameters:
+  # --- wrapper config ---
+  sweep_settings.script:               {value: growth_recursive.py}
+  sweep_settings.sort_criteria:        {value: train_time_success}
+  sweep_settings.num_seeds:            {value: 11}
+  sweep_settings.starting_seed:        {value: 0}
+  sweep_settings.wandb_mode:           {value: online}
+  sweep_settings.min_successful_seeds: {value: 5}
+  # --- fixed experiment / solver settings (butterfly: a, b_1, b_2 set) ---
+  k_0:                                       {value: 1.0}
+  g:                                         {value: 0.0}
+  a:                                         {value: 0.5}
+  b_1:                                       {value: 3.0}
+  b_2:                                       {value: 2.5}
+  use_float64:                               {value: true}
+  opt_set.num_attempts:                      {value: 3}
+  opt_set.max_epochs:                        {value: 60}
+  opt_set.max_train_time:                    {value: 15.0}
+  opt_set.val_loss_threshold:                {value: 1.0e-9}
+  opt_set.val_tvc_threshold:                 {value: 1.0e-6}
+  opt_set.test_euler_mean_abs_threshold:     {value: 1.0e-4}
+  opt_set.transversality_residual_threshold: {value: 1.0e-6}
+  # --- wider/deeper architecture axes for the kink ---
+  mlp_width:  {values: [16, 32, 64]}
+  mlp_depth:  {values: [3, 4]}
+  # --- data-size axes (longer Euler horizon near the repeller) ---
+  data_set.train_T:              {values: [40, 60, 80]}
+  data_set.train_tvc_T:          {values: [150, 200]}
+  opt_set.train_steps_per_epoch: {values: [16, 24, 32]}
+  # --- LM damping + geodesic axes ---
+  opt_set.init_damping:              {distribution: log_uniform_values, min: 1.0e-7, max: 1.0e-2}
+  opt_set.damping_decrease:          {distribution: uniform,            min: 0.2,    max: 0.8}
+  opt_set.damping_increase:          {distribution: log_uniform_values, min: 2.0,    max: 10.0}
+  opt_set.geodesic_acceptance_ratio: {distribution: uniform,            min: 0.1,    max: 0.9}
+  # --- penalty axis ---
+  opt_set.tvc_penalty: {distribution: log_uniform_values, min: 1.0, max: 10.0}

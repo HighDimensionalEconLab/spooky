@@ -1,0 +1,63 @@
+# Butterfly BASIN-ROBUSTNESS sweep (distinct from the speed sweeps). The butterfly
+# model has two stable steady states; from a given k_0 only one is correct (low if
+# k_0 < k_thr else high). The solver may ONLY use its own residuals (Euler + TVC) to
+# accept, with retries. The danger is a FALSE POSITIVE: residuals pass but the policy
+# settles in the WRONG basin. growth_recursive_butterfly_grid.py measures that rate
+# directly over a k_0 grid (ground truth computed offline by rolling the policy to a
+# steady state -- never seen by the solver).
+#
+# RANDOM search (not bayes): with the default config the false-positive rate is
+# already ~0, so the objective is mostly flat; uniform exploration lets us read the
+# MARGINAL effect of each knob (how often each setting yields a false positive) via
+# the wandb API afterward, not just find one minimum. Objective is false_positive_rate
+# (minimize), reported NaN below min_accept_rate so a config cannot win by never
+# accepting. Precision is pinned (val_loss_threshold=1e-9). 10 CPU agents, ~1 h.
+program: wandb_sweep_wrapper.py
+project: spooky
+method: random
+metric:
+  name: false_positive_rate
+  goal: minimize
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
+parameters:
+  # --- wrapper config (target the grid evaluator, median over base seeds) ---
+  sweep_settings.script:               {value: growth_recursive_butterfly_grid.py}
+  sweep_settings.function_name:        {value: butterfly_basin_grid}
+  sweep_settings.sort_criteria:        {value: false_positive_rate}
+  sweep_settings.num_seeds:            {value: 3}
+  sweep_settings.starting_seed:        {value: 0}
+  sweep_settings.wandb_mode:           {value: online}
+  sweep_settings.min_successful_seeds: {value: 2}
+  sweep_settings.extra_log_keys:       {value: grid_rows}
+  # --- fixed butterfly + grid settings ---
+  a:              {value: 0.5}
+  b_1:            {value: 3.0}
+  b_2:            {value: 2.5}
+  use_float64:    {value: true}
+  n_grid:         {value: 12}
+  threshold_band: {value: 0.08}   # drop |k_0 - k_thr| < band; rest stresses near the kink
+  settle_T:       {value: 400}
+  min_accept_rate: {value: 0.5}
+  opt_set.val_loss_threshold:                {value: 1.0e-9}   # precision pinned, not swept
+  opt_set.val_tvc_threshold:                 {value: 1.0e-6}
+  opt_set.transversality_residual_threshold: {value: 1.0e-6}
+  opt_set.max_epochs:                        {value: 60}
+  opt_set.max_train_time:                    {value: 6.0}
+  # --- transversality axes (the focus) ---
+  data_set.train_tvc_T: {values: [150, 200, 250, 300]}   # transversality horizon T
+  opt_set.tvc_penalty:  {distribution: log_uniform_values, min: 0.1, max: 30.0}
+  # --- retries + acceptance tightness (num_attempts=1 included to expose raw FP) ---
+  opt_set.num_attempts:                  {values: [1, 3, 5]}
+  opt_set.test_euler_mean_abs_threshold: {values: [0.00001, 0.00003, 0.0001]}
+  # --- other regularization knobs ---
+  data_set.train_T:              {values: [30, 50, 70, 90]}   # Euler horizon (longer near repeller)
+  mlp_width:                     {values: [16, 32, 64]}
+  mlp_depth:                     {values: [3, 4]}
+  opt_set.train_steps_per_epoch: {values: [16, 24, 32]}
+  opt_set.init_damping:          {distribution: log_uniform_values, min: 1.0e-7, max: 1.0e-2}
+  opt_set.damping_decrease:      {distribution: uniform,            min: 0.2,    max: 0.8}
+  opt_set.damping_increase:      {distribution: log_uniform_values, min: 2.0,    max: 10.0}
