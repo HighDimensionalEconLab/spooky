@@ -66,9 +66,12 @@ mlp_depth=4` (≤5 s on Fir). At full commitment this leaves a residual **~8–1
 false-positive rate at the worst near-kink `k_0`**, ~0 elsewhere — the honest, partly
 irreducible cost of basin selection from residuals alone.
 
-### Figure
+### Production figure
 
-`figures/growth_recursive_butterfly_basin_figure.py` (40 `k_0` × 20 seeds, 5 retries)
-plots the three-way outcome decomposition P(correct) / P(false positive) / P(failed)
-vs `k_0`, with `k_thr` marked — the false-positive curve spikes near the kink and falls
-to ~0 in the basin interiors. Output: `.results/growth_recursive_butterfly_basin/`.
+The basin figure is produced as its own PRODUCTION wandb grid sweep
+`growth_butterfly_grid` (`figures/growth_butterfly_grid.yaml`, 50 `k_0` × 50 seeds, 5
+retries, fixed at the basin-robust config above), filled by parallel CPU agents and
+read back via the wandb API by `figures/growth_recursive_butterfly_basin_figure.py`
+(see `figures/README.md`). It plots the three-way outcome decomposition
+P(correct) / P(false positive) / P(failed) vs `k_0`, with `k_thr` marked — the
+false-positive curve spikes near the kink and falls to ~0 in the basin interiors.
