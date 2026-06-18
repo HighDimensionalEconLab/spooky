@@ -24,14 +24,17 @@ from nlls_gram import GramLevenbergMarquardt
 # By default the solve early-stops within a small epoch cap (opt_set.max_epochs):
 # it trains until the per-epoch Euler / transversality validation clears its
 # thresholds, then stops. Set --data_set.num_val_trajectories=0 for a pure fixed
-# budget with no validation. The default float64 solve is ~23 s median on CPU.
+# budget with no validation.
 #
-# Float32 is ~2x faster (~11 s median on CPU) at slightly looser accuracy. The only
-# non-default knob is the early-stop bar: the float32 val-MSE floor (~8e-10) sits
-# above the float64 1e-9 default, so loosen it (the acceptance thresholds already
-# clear in float32):
-#   uv run mv_red_2020_rbc.py --use_float64=false --opt_set.val_loss_threshold=5e-9
-# Add --matmul_highest=true on NVIDIA GPUs (TF32 otherwise stalls the gram-LM).
+# The defaults are the CPU-float64 HPO winner (median train_time ~15 s on CPU).
+# For the best GPU-float32 config instead (median train_time ~2.7 s on an H100):
+#   uv run mv_red_2020_rbc.py --use_float64=false --matmul_highest=true \
+#     --opt_set.val_loss_threshold=5e-9 --opt_set.test_euler_mean_abs_threshold=1e-4 \
+#     --mlp_width=32 --mlp_depth=3 --opt_set.train_steps_per_epoch=16 \
+#     --opt_set.init_damping=4.55e-5 --opt_set.damping_decrease=0.428 \
+#     --opt_set.damping_increase=2.67 --opt_set.geodesic_acceptance_ratio=0.415 \
+#     --opt_set.tvc_penalty=3.11 --lambda_scale=2.33e-5 --data_set.train_T=60 \
+#     --data_set.num_train_trajectories=8 --data_set.num_train_tvc_trajectories=4
 #
 # For the deterministic (perfect-foresight) limit, --deterministic=true makes the
 # single rollout the solution (1 train + 1 TVC trajectory suffice); it solves in
@@ -344,11 +347,11 @@ class OptimizerSettings:
     # this just bounds the long tail. Set a little above the typical early-stop
     # epoch so good seeds stop on their own; with num_val_trajectories = 0 it is
     # the exact fixed budget.
-    max_epochs: int = 12
+    max_epochs: int = 50
     max_train_time: float = 180.0
     # One epoch = one data lifetime: train_steps_per_epoch LM steps on fixed
     # data, with all administrative checks at the epoch boundary.
-    train_steps_per_epoch: int = 32
+    train_steps_per_epoch: int = 16
     # Joint early stop: both the validation Euler MSE and the validation
     # transversality residual must clear their thresholds (Euler residuals alone
     # cannot rule out an unanchored saddle path). 1e-9 is the float64 accuracy
@@ -357,17 +360,17 @@ class OptimizerSettings:
     val_loss_threshold: float = 1e-9
     val_tvc_threshold: float = 1e-6
     num_attempts: int = 3
-    tvc_penalty: float = 2.6  # weight on both discounted TVC rows
-    init_damping: float = 1.0e-5
-    damping_decrease: float = 0.5  # LM: scale damping by this on an accepted step
-    damping_increase: float = 4.0  # LM: scale damping by this on a rejected step
+    tvc_penalty: float = 4.68  # weight on both discounted TVC rows
+    init_damping: float = 3.03e-6
+    damping_decrease: float = 0.218  # LM: scale damping by this on an accepted step
+    damping_increase: float = 5.61  # LM: scale damping by this on a rejected step
     geodesic_acceleration: bool = True  # 2nd-order correction; ~2x per-step cost
     geodesic_acceptance_ratio: float = (
-        0.75  # take geodesic step only when accel/velocity <= this
+        0.142  # take geodesic step only when accel/velocity <= this
     )
     # End-of-attempt acceptance thresholds on fresh test data (retry with a
     # reseeded model on failure); distinct from the loop-control thresholds above.
-    test_euler_mean_abs_threshold: float = 1e-4
+    test_euler_mean_abs_threshold: float = 5e-5
     transversality_residual_threshold: float = 1e-6
 
 
@@ -408,7 +411,7 @@ def mv_red_2020_rbc(
     k_scale: float | None = None,
     b_center: float | None = None,
     b_scale: float = 426.7635577332915,
-    lambda_scale: float = 3.1e-5,
+    lambda_scale: float = 1.21e-5,
     mlp_width: int = 16,
     mlp_depth: int = 3,
     use_float64: bool = True,  # flip jax x64 at entry; one setting per process

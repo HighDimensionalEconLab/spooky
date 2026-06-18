@@ -33,12 +33,21 @@ from nlls_gram import GramLevenbergMarquardt
 # L = cholesky(Sigma)).
 #
 # Runs in float32 by default (--use_float64=true for high accuracy). On NVIDIA
-# GPUs jax defaults float32 matmuls to TF32, which stalls the gram-LM, so the GPU
-# path needs --matmul_highest=true (a no-op on CPU). The default quadrature is the
-# 19-node degree-5 Stroud rule (--quadrature_rule=stroud), ~2.2x faster than the
-# 125-node tensor Gauss-Hermite grid (--quadrature_rule=gausshermite) at matching
-# accuracy for these O(1e-2) shocks. The default float32 solve is ~12 s median on
-# CPU (a few seconds on a float32 H100).
+# GPUs jax defaults float32 matmuls to TF32, which stalls the gram-LM, so float32
+# needs --matmul_highest (on by default here; a no-op on CPU). The default
+# quadrature is the 19-node degree-5 Stroud rule (--quadrature_rule=stroud),
+# ~2.2x faster than the 125-node tensor Gauss-Hermite grid
+# (--quadrature_rule=gausshermite) at matching accuracy for these O(1e-2) shocks.
+#
+# The defaults are the GPU-float32 HPO winner (median train_time ~2.3 s on an
+# H100). For the best CPU-float64 config instead (median train_time ~20 s on CPU):
+#   uv run mv_red_2020_rbc_continuous.py --use_float64=true \
+#     --opt_set.val_loss_threshold=1e-9 --opt_set.test_euler_mean_abs_threshold=1e-4 \
+#     --mlp_width=16 --mlp_depth=3 --opt_set.train_steps_per_epoch=16 \
+#     --opt_set.init_damping=2.43e-6 --opt_set.damping_decrease=0.632 \
+#     --opt_set.damping_increase=3.42 --opt_set.geodesic_acceptance_ratio=0.869 \
+#     --opt_set.tvc_penalty=4.94 --lambda_scale=4.43e-5 \
+#     --data_set.num_train_trajectories=4 --data_set.num_train_tvc_trajectories=4
 
 
 def shock_cholesky(sigma_A, sigma_R, sigma_p, corr_AR, corr_Ap, corr_Rp):
@@ -365,8 +374,8 @@ class PolicyMLP(nnx.Module):
 class DataSettings:
     train_T: int = 40
     train_tvc_T: int = 200  # auxiliary TVC horizon; too long is float32-unstable
-    num_train_trajectories: int = 4
-    num_train_tvc_trajectories: int = 16  # auxiliary rollouts carrying the TVC rows
+    num_train_trajectories: int = 8
+    num_train_tvc_trajectories: int = 8  # auxiliary rollouts carrying the TVC rows
     num_val_trajectories: int = 4  # Euler validation rollouts (0 = no val/early stop)
     num_val_tvc_trajectories: int = 8  # transversality rollouts, horizon train_tvc_T
     test_T: int = 50
@@ -380,7 +389,7 @@ class OptimizerSettings:
     # seed so it still early-stops cleanly rather than being capped short and
     # missing acceptance. With num_val_trajectories = 0 it is the exact fixed
     # budget. Raise it when tightening the early-stop bars.
-    max_epochs: int = 7
+    max_epochs: int = 50
     max_train_time: float = 300.0
     # One epoch = one data lifetime: train_steps_per_epoch LM steps on fixed
     # data, with all administrative checks at the epoch boundary.
@@ -395,13 +404,13 @@ class OptimizerSettings:
     val_loss_threshold: float = 2e-8
     val_tvc_threshold: float = 1e-6
     num_attempts: int = 3
-    tvc_penalty: float = 2.0  # weight on both discounted TVC rows
-    init_damping: float = 5.0e-5
-    damping_decrease: float = 0.5  # LM: scale damping by this on an accepted step
-    damping_increase: float = 4.0  # LM: scale damping by this on a rejected step
+    tvc_penalty: float = 4.23  # weight on both discounted TVC rows
+    init_damping: float = 2.2e-6
+    damping_decrease: float = 0.352  # LM: scale damping by this on an accepted step
+    damping_increase: float = 9.57  # LM: scale damping by this on a rejected step
     geodesic_acceleration: bool = True  # 2nd-order correction; ~2x per-step cost
     geodesic_acceptance_ratio: float = (
-        0.75  # take geodesic step only when accel/velocity <= this
+        0.897  # take geodesic step only when accel/velocity <= this
     )
     # End-of-attempt acceptance thresholds on fresh test data (retry with a
     # reseeded model on failure); distinct from the loop-control thresholds above.
@@ -468,15 +477,15 @@ def mv_red_2020_rbc_continuous(
     k_scale: float | None = None,
     b_center: float | None = None,
     b_scale: float = 426.7635577332915,
-    lambda_scale: float = 1.9e-5,
+    lambda_scale: float = 1.02e-5,
     mlp_width: int = 16,
-    mlp_depth: int = 4,
+    mlp_depth: int = 3,
     use_float64: bool = False,  # flip jax x64 at entry; one setting per process
-    # GPU only: force real float32 matmuls. NVIDIA defaults float32 matmuls to
-    # TF32 (~1e-3 relative), which floors the residuals so the gram-LM cannot
-    # reduce SSQ and the damping explodes. No-op on CPU (already real float32),
-    # so it is left off by default and switched on for the GPU sweep.
-    matmul_highest: bool = False,
+    # Force real float32 matmuls. NVIDIA defaults float32 matmuls to TF32
+    # (~1e-3 relative), which floors the residuals so the gram-LM cannot reduce
+    # SSQ and the damping explodes. No-op on CPU (already real float32), so it is
+    # on by default here (the defaults are the GPU-float32 HPO winner).
+    matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
     opt_set: OptimizerSettings = OptimizerSettings(),
     verbose: bool = True,
