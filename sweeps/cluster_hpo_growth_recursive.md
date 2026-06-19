@@ -70,8 +70,27 @@ irreducible cost of basin selection from residuals alone.
 
 The basin figure is produced as its own PRODUCTION wandb grid sweep
 `growth_butterfly_grid` (`figures/growth_butterfly_grid.yaml`, 50 `k_0` × 50 seeds, 5
-retries, fixed at the basin-robust config above), filled by parallel CPU agents and
-read back via the wandb API by `figures/growth_recursive_butterfly_basin_figure.py`
-(see `figures/README.md`). It plots the three-way outcome decomposition
-P(correct) / P(false positive) / P(failed) vs `k_0`, with `k_thr` marked — the
-false-positive curve spikes near the kink and falls to ~0 in the basin interiors.
+retries, fixed at the basin-robust config above), filled by ~30 parallel CPU agents
+(~30 min) and read back via the wandb API by
+`figures/growth_recursive_butterfly_basin_figure.py` (raw runs cached to a local CSV;
+see `figures/README.md`). It plots the three-way outcome decomposition
+P(correct) / P(false positive) / P(failed) vs `k_0` as stacked bars (they sum to 1 in
+each `k_0` slice), with `k_thr` marked — the false-positive slice swells to ~1 in a
+sharp band just above the kink `k_thr=1.953` (correct basin is high, the policy picks
+low) and is ~0 in both basin interiors.
+
+### Does the transversality bias help basin selection? No.
+
+Two production sweeps, identical except for the TVC row in the training loss
+(`num_train_tvc_trajectories` 1 vs 0), 2500 runs each:
+
+| | sweep id | mean P(false positive) | mean P(failed) | mean P(correct) | max P(FP) |
+|---|---|---|---|---|---|
+| WITH TVC | `odu8z3sx` | 0.043 | 0.009 | 0.948 | 0.96 |
+| NO TVC (Euler-only) | `nulnja65` | 0.036 | 0.005 | 0.959 | 0.98 |
+
+The two are essentially identical (Euler-only marginally cleaner). The transversality
+penalty does **not** help basin selection here -- the near-kink wrong-basin pick is
+intrinsic to the Euler dynamics + the homothetic init, not something the TVC bias
+fixes. Combined with the ~15x speedup, that is why Euler-only is the default
+(`num_train_tvc_trajectories=0`); the TVC is still monitored on validation/test.
