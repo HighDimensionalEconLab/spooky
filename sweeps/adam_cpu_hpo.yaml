@@ -6,7 +6,9 @@
 # rather than averaging over seeds (a multi-seed robustness pass comes later). Acceptance
 # + early-stop bars are the SAME as the LM sweep (test_euler_mean_abs < 5e-5,
 # transversality_residual < 1e-6), so an Adam "success" means the same as an LM success.
-# 600 s per-run cap; max_epochs is a loose ceiling the cap binds first. Adam loss =
+# The adam path early-stops at the acceptance bar itself (val mean-abs < 5e-5 &
+# val_tvc < 1e-6), so train_time is the true time-to-solve; 1200 s per-run cap;
+# max_epochs is a loose ceiling the cap binds first. Adam loss =
 # mean-squared Euler residual + tvc_weight * mini-batched transversality MSE (Euler and
 # TVC trajectories permuted once/epoch, random per-batch subset of the TVC rollouts).
 program: wandb_sweep_wrapper.py
@@ -33,9 +35,9 @@ parameters:
   opt_set.optimizer:                         {value: adam}
   opt_set.num_attempts:                      {value: 1}        # one shot per seed
   opt_set.max_epochs:                        {value: 100000}   # loose; max_train_time binds
-  opt_set.max_train_time:                    {value: 600.0}    # per-run cap (s)
-  opt_set.val_loss_threshold:                {value: 1.0e-9}   # LM early-stop floor (float64)
-  opt_set.val_tvc_threshold:                 {value: 1.0e-6}
+  opt_set.max_train_time:                    {value: 1200.0}   # per-run cap (s); aligned early-stop lets fast solves stop well before this
+  opt_set.val_loss_threshold:                {value: 1.0e-9}   # unused on the adam path (early-stop now keys on the acceptance mean-abs bar)
+  opt_set.val_tvc_threshold:                 {value: 1.0e-6}   # unused on the adam path (early-stop now keys on transversality_residual_threshold)
   opt_set.test_euler_mean_abs_threshold:     {value: 5.0e-5}   # LM acceptance bar
   opt_set.transversality_residual_threshold: {value: 1.0e-6}
   matlab_reference_dir:                       {value: ""}      # skip the MATLAB comparison

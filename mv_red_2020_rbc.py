@@ -728,10 +728,19 @@ def mv_red_2020_rbc(
                         f"attempt {attempt}, epoch {epoch}: "
                         f"train_mse={train_loss:.3e} {val_str}"
                     )
+                # Early-stop once the validation metrics are comfortably under the
+                # acceptance gates (a 0.7 safety factor absorbs the val/test gap, so an
+                # early stop reliably implies the held-out test acceptance also passes).
+                # This makes train_time the true time-to-solve; Adam's accuracy plateaus
+                # above the much tighter LM-era val_loss_threshold, so keying on that
+                # would force every solve to run to max_train_time and erase the signal.
+                stop_factor = 0.7
                 if (
                     validate
-                    and val_metrics["euler_mse"] < opt_set.val_loss_threshold
-                    and val_tvc < opt_set.val_tvc_threshold
+                    and val_metrics["euler_mean_abs"]
+                    < stop_factor * opt_set.test_euler_mean_abs_threshold
+                    and val_tvc
+                    < stop_factor * opt_set.transversality_residual_threshold
                 ):
                     stopping_reason = "early_stopping_met"
                     break
