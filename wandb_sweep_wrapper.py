@@ -130,13 +130,18 @@ def main():
         )
 
     if not runs:
+        # No seed produced a finite objective. Log only num_crashes (no metric, so
+        # the sweep optimizer skips this config) and exit 0: exiting non-zero counts
+        # as a crash toward wandb agent's flapping protection, which kills a worker
+        # after a few consecutive failures -- fatal for high-failure-rate sweeps
+        # (e.g. Adam, where most configs don't solve) that must run the full walltime.
         log = {"num_crashes": num_crashes}
         if disabled:
             print(f"[wandb disabled] all seeds failed; would log: {log}")
-            sys.exit(1)
+            return
         wandb.log(log)
-        wandb.finish(exit_code=1)
-        sys.exit(1)
+        wandb.finish()
+        return
 
     runs.sort(key=lambda r: r["criteria"])
     best = runs[0]
