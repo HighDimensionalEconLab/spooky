@@ -1,18 +1,19 @@
 # Bayesian HPO (CPU, float64) for the DISCRETE solver with the optax ADAM optimizer:
-# minimize the median (over 7 seeds) per-attempt train_time conditional on acceptance
-# (train_time_success). Acceptance + early-stop bars are the SAME as the LM sweep
-# (test_euler_mean_abs < 5e-5, transversality_residual < 1e-6), so an Adam "success"
-# means the same thing as an LM success. Config-level support gated by
-# min_successful_seeds=4/7. Bayes runs until walltime. One attempt per seed (the 7
-# seeds give robustness); 600 s per-run cap; max_epochs is a loose ceiling that the
-# cap binds first. Adam loss = mean-squared Euler residual + tvc_weight * mini-batched
-# transversality MSE (Euler and TVC trajectories permuted once/epoch, random per-batch
-# subset of the TVC rollouts).
+# minimize the single-run per-attempt train_time conditional on acceptance
+# (train_time_success). num_seeds=1 (median == best == the one run) so each trial is a
+# single fast run -- the goal is to find ANY config that crosses the gates; Bayes'
+# exploration of the learning rate (and the other axes) supplies the robustness signal
+# rather than averaging over seeds (a multi-seed robustness pass comes later). Acceptance
+# + early-stop bars are the SAME as the LM sweep (test_euler_mean_abs < 5e-5,
+# transversality_residual < 1e-6), so an Adam "success" means the same as an LM success.
+# 600 s per-run cap; max_epochs is a loose ceiling the cap binds first. Adam loss =
+# mean-squared Euler residual + tvc_weight * mini-batched transversality MSE (Euler and
+# TVC trajectories permuted once/epoch, random per-batch subset of the TVC rollouts).
 program: wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:
-  name: train_time_success   # median seed's value (plain key); smaller = better
+  name: train_time_success   # the single run's value (plain key); smaller = better
   goal: minimize
 command:
   - ${env}
@@ -23,10 +24,10 @@ parameters:
   # --- wrapper config ---
   sweep_settings.script:               {value: mv_red_2020_rbc.py}
   sweep_settings.sort_criteria:        {value: train_time_success}
-  sweep_settings.num_seeds:            {value: 7}
+  sweep_settings.num_seeds:            {value: 1}
   sweep_settings.starting_seed:        {value: 0}
   sweep_settings.wandb_mode:           {value: online}
-  sweep_settings.min_successful_seeds: {value: 4}
+  sweep_settings.min_successful_seeds: {value: 1}
   # --- fixed solver settings (CPU float64; Adam; LM acceptance/early-stop bars) ---
   use_float64:                               {value: true}
   opt_set.optimizer:                         {value: adam}
