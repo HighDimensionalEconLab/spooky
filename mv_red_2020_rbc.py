@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import jsonargparse
 import numpy as np
+import optax
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
@@ -412,6 +413,18 @@ class OptimizerSettings:
     # reseeded model on failure); distinct from the loop-control thresholds above.
     test_euler_mean_abs_threshold: float = 5e-5
     transversality_residual_threshold: float = 1e-6
+    # Adam path (optimizer="adam"); all ignored by the gram-lm solver.
+    optimizer: str = "gram-lm"  # "gram-lm" | "adam"
+    lr: float = 1e-3
+    batch_size: int = 4
+    decay_rate: float = 0.99
+    decay_steps: int = 100
+    adam_b1: float = 0.9
+    adam_b2: float = 0.999
+    # Weight on the transversality MSE in the Adam loss (a random per-batch subset of
+    # the TVC trajectories is drawn each step). Small so it nudges the bond onto the
+    # saddle path without dominating the Euler fit. Ignored if no TVC trajectories.
+    tvc_weight: float = 0.01
 
 
 def mv_red_2020_rbc(
@@ -562,6 +575,245 @@ def mv_red_2020_rbc(
     # threaded Param pytree. A throwaway rng is used so the solve's rngs stream
     # (and reproducibility) is unchanged.
     graphdef = nnx.split(make_model(nnx.Rngs(0)), nnx.Param)[0]
+
+    if opt_set.optimizer == "adam":
+        # Self-contained optax Adam path: mean-squared LM residual (Euler rows, plus
+        # the discounted transversality rows when num_train_tvc_trajectories > 0) on
+        # mini-batches, with an exponential-decay LR, mirroring the LM solve's
+        # attempt/validation/acceptance scaffold so results/extras match. Delete this
+        # whole block (and the Adam opt_set fields) to restore the LM-only solver.
+        schedule = optax.exponential_decay(
+            init_value=opt_set.lr,
+            transition_steps=opt_set.decay_steps,
+            decay_rate=opt_set.decay_rate,
+            staircase=True,
+        )
+        tx = optax.adam(schedule, b1=opt_set.adam_b1, b2=opt_set.adam_b2)
+
+        @jax.jit
+        def adam_train_step(params, opt_state, exo, exo_tvc):
+            def loss_fn(params):
+                m = nnx.merge(graphdef, params)
+                euler = euler_residuals_on_rollout(
+                    state_0_train[: exo.shape[0]], exo, m, p
+                )
+                euler_loss = jnp.mean(euler**2)
+                if data_set.num_train_tvc_trajectories == 0:
+                    return euler_loss
+                # Discounted bond/capital transversality rows on a random per-batch
+                # subset of the TVC rollouts (mini-batched), down-weighted by tvc_weight.
+                T = exo_tvc.shape[1] - 1
+                _, final = simulate(
+                    state_0_train_tvc[: exo_tvc.shape[0]],
+                    p.states[exo_tvc[:, 1:]],
+                    m,
+                    p,
+                )
+                b_row = final[:, 1] / (p.R_bar**T * b_scale)
+                policy_T = jax.vmap(m)(final)
+                kps = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
+                    final, policy_T, p
+                ).x_next[:, 0]
+                k_row = p.beta**T * policy_T[:, 1] * kps / (lambda_scale * k_scale)
+                tvc_loss = jnp.mean(b_row**2) + jnp.mean(k_row**2)
+                return euler_loss + opt_set.tvc_weight * tvc_loss
+
+            loss, grads = jax.value_and_grad(loss_fn)(params)
+            updates, opt_state = tx.update(grads, opt_state)
+            return optax.apply_updates(params, updates), opt_state, loss
+
+        @jax.jit
+        def euler_mse_jit(state_0, exo, m):
+            r = euler_residuals_on_rollout(state_0, exo, m, p)
+            return {"euler_mse": jnp.mean(r**2), "euler_mean_abs": jnp.mean(jnp.abs(r))}
+
+        @jax.jit
+        def tvc_jit(state_0, exo, m):
+            T = exo.shape[1] - 1
+            _, final = simulate(state_0, p.states[exo[:, 1:]], m, p)
+            return jnp.mean(jnp.abs(final[:, 1])) / (p.R_bar**T * b_scale)
+
+        # Shuffle the Euler train trajectories once per epoch and yield batch_size
+        # slices (remainder dropped for static shapes). Each batch also draws a random
+        # subset of the separately-permuted TVC trajectories, so the transversality
+        # anchor is mini-batched too (tvc_bs cycles the permutation when there are
+        # fewer TVC trajectories than batches).
+        def minibatches(exo, exo_tvc):
+            n = exo.shape[0]
+            bs = min(opt_set.batch_size, n)
+            n_batches = n // bs
+            perm = jnp.argsort(rngs.uniform((n,)))
+            n_tvc = exo_tvc.shape[0]
+            if n_tvc == 0:
+                for i in range(n_batches):
+                    yield exo[perm[i * bs : (i + 1) * bs]], exo_tvc
+                return
+            perm_tvc = jnp.argsort(rngs.uniform((n_tvc,)))
+            tvc_bs = max(1, n_tvc // n_batches)
+            for i in range(n_batches):
+                e = exo[perm[i * bs : (i + 1) * bs]]
+                t = exo_tvc[perm_tvc[(i * tvc_bs + jnp.arange(tvc_bs)) % n_tvc]]
+                yield e, t
+
+        accepted = False
+        validate = data_set.num_val_trajectories > 0
+        for attempt in range(1, opt_set.num_attempts + 1):
+            model = make_model(rngs)
+            _, params = nnx.split(model, nnx.Param)
+            opt_state = tx.init(params)
+            train_exo = simulate_markov_chain(
+                s_0_train, p.P_cumsum, data_set.train_T, rngs
+            )
+            train_tvc_exo = simulate_markov_chain(
+                s_0_train_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+            )
+            epoch0_df = summary_rollout("epoch0", state_0_train, train_exo, model, p)
+
+            compile_start = time.time()
+            warm_e, warm_t = next(minibatches(train_exo, train_tvc_exo))
+            warmup = [adam_train_step(params, opt_state, warm_e, warm_t)]
+            if validate:
+                warmup.append(
+                    euler_mse_jit(
+                        state_0_val,
+                        simulate_markov_chain(
+                            s_0_val, p.P_cumsum, data_set.train_T, rngs
+                        ),
+                        model,
+                    )
+                )
+                warmup.append(
+                    tvc_jit(
+                        state_0_val_tvc,
+                        simulate_markov_chain(
+                            s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                        ),
+                        model,
+                    )
+                )
+            jax.block_until_ready(tuple(warmup))
+            compile_time = time.time() - compile_start
+
+            start_time = time.time()
+            stopping_reason = "max_epochs"
+            val_metrics = {"euler_mse": np.nan, "euler_mean_abs": np.nan}
+            val_tvc = train_loss = np.nan
+            epoch = -1
+            for epoch in range(opt_set.max_epochs):
+                for exo_mb, exo_tvc_mb in minibatches(train_exo, train_tvc_exo):
+                    params, opt_state, loss = adam_train_step(
+                        params, opt_state, exo_mb, exo_tvc_mb
+                    )
+                train_loss = float(loss)
+
+                if validate:
+                    model = nnx.merge(graphdef, params)
+                    val_exo = simulate_markov_chain(
+                        s_0_val, p.P_cumsum, data_set.train_T, rngs
+                    )
+                    val_tvc_exo = simulate_markov_chain(
+                        s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                    )
+                    val_metrics = tree_to_scalars(
+                        euler_mse_jit(state_0_val, val_exo, model)
+                    )
+                    val_tvc = tvc_jit(state_0_val_tvc, val_tvc_exo, model).item()
+                if verbose:
+                    val_str = (
+                        f"val={val_metrics['euler_mse']:.3e} val_tvc={val_tvc:.1e} "
+                        if validate
+                        else ""
+                    )
+                    print(
+                        f"attempt {attempt}, epoch {epoch}: "
+                        f"train_mse={train_loss:.3e} {val_str}"
+                    )
+                if (
+                    validate
+                    and val_metrics["euler_mse"] < opt_set.val_loss_threshold
+                    and val_tvc < opt_set.val_tvc_threshold
+                ):
+                    stopping_reason = "early_stopping_met"
+                    break
+                diverged = not np.isfinite(train_loss)
+                if validate:
+                    diverged = diverged or not (
+                        np.isfinite(val_metrics["euler_mse"]) and np.isfinite(val_tvc)
+                    )
+                if diverged:
+                    stopping_reason = "loss_divergence"
+                    break
+                if time.time() - start_time > opt_set.max_train_time:
+                    stopping_reason = "max_time_reached"
+                    break
+                train_exo = simulate_markov_chain(
+                    s_0_train, p.P_cumsum, data_set.train_T, rngs
+                )
+                train_tvc_exo = simulate_markov_chain(
+                    s_0_train_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                )
+            train_time = time.time() - start_time
+            model = nnx.merge(graphdef, params)
+            final_train_df = summary_rollout(
+                "final_train", state_0_train, train_exo, model, p
+            )
+
+            test_exo = simulate_markov_chain(
+                s_0_test, p.P_cumsum, data_set.test_T, rngs
+            )
+            test_df = summary_rollout("test", state_0_test, test_exo, model, p)
+            test_metrics = tree_to_scalars(euler_mse_jit(state_0_test, test_exo, model))
+            transversality_residual = tvc_jit(
+                state_0_val_tvc,
+                simulate_markov_chain(
+                    s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                ),
+                model,
+            ).item()
+            accepted = (
+                test_metrics["euler_mean_abs"] < opt_set.test_euler_mean_abs_threshold
+                and transversality_residual < opt_set.transversality_residual_threshold
+            )
+            if accepted:
+                break
+
+        results = {
+            "k_0": k_0,
+            "b_0": b_0,
+            "k_ss": k_ss,
+            "mpk_ss": mpk_ss,
+            "seed": seed,
+            "train_loss": train_loss,
+            "val_loss": val_metrics["euler_mse"],
+            "val_tvc": val_tvc,
+            "test_loss": test_metrics["euler_mse"],
+            "test_euler_mean_abs": test_metrics["euler_mean_abs"],
+            "transversality_residual": transversality_residual,
+            "epochs": epoch + 1,
+            "attempt": attempt,
+            "stopping_reason": stopping_reason,
+            "train_time": train_time,
+            "train_time_success": train_time if accepted else np.nan,
+            "compile_time": compile_time,
+            "total_params": int(ravel_pytree(nnx.state(model, nnx.Param))[0].size),
+            "solution_accepted": bool(accepted),
+        }
+        if matlab_reference_dir and not deterministic:
+            results.update(
+                matlab_comparison(
+                    model, state_0_test, test_exo, matlab_reference_dir, p
+                )
+            )
+        df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
+        if verbose:
+            print("\nFinal results:")
+            for name, value in results.items():
+                print(f"  {name}: {value}")
+        return results, {
+            "model": model,
+            "trajectories": None,
+            "summary_trajectories": df_summary,
+        }
 
     # Euler rows at the states of the policy's own rollout (/sqrt(n)), plus
     # both discounted transversality rows on the auxiliary rollouts: bond
