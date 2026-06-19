@@ -638,6 +638,13 @@ def mv_red_2020_rbc_continuous(
         # Euler rows at the states of the policy's own rollout, scaled by 1/sqrt(n).
         euler = euler_residuals_on_rollout(state_0_train, exo, m, p)
         resid = euler / jnp.sqrt(euler.size)
+        # num_train_tvc_trajectories=0 drops the TVC rows from the loss (Euler-only);
+        # the transversality condition is still monitored on the validation (early
+        # stop) and test (acceptance) rollouts. NOTE the bond TVC pins the otherwise
+        # free net-foreign-asset level (beta*R_bar=1 makes bonds a unit root), so
+        # Euler-only is not expected to select the saddle path here.
+        if data_set.num_train_tvc_trajectories == 0:
+            return resid
         # Discounted transversality rows on the longer auxiliary rollouts: terminal
         # bond b_T / (R_bar^T b_scale) and capital beta^T lambda_T k'_T /
         # (lambda_scale k_scale), each weighted by sqrt(tvc_penalty).
