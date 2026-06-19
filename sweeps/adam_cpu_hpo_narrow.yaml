@@ -1,0 +1,55 @@
+# Refined Bayes HPO (CPU, float64) for the ADAM optimizer on the discrete solver --
+# a NARROWED companion to adam_cpu_hpo.yaml, run concurrently. Both early solves
+# clustered at lr ~3e-3, small batch, 64 trajectories, train_T 60 / tvc_T 150, so
+# this concentrates the search there (lr 1e-3..5e-3, tvc_weight 1e-3..2e-2, batch
+# {8,16}, trajectories {32,64,128}, train_T 60, tvc_T 150) to raise the solve rate
+# and let Bayes refine the fast region instead of wasting draws on diverging high-lr
+# / too-slow low-lr configs. Same objective + LM acceptance gates as the wide sweep;
+# num_seeds=1 (median==best); adam path early-stops at the acceptance bar (0.7x
+# margin) so train_time is the true time-to-solve. 1200 s per-run cap.
+program: wandb_sweep_wrapper.py
+project: spooky
+method: bayes
+metric:
+  name: train_time_success   # the single run's value (plain key); smaller = better
+  goal: minimize
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
+parameters:
+  # --- wrapper config ---
+  sweep_settings.script:               {value: mv_red_2020_rbc.py}
+  sweep_settings.sort_criteria:        {value: train_time_success}
+  sweep_settings.num_seeds:            {value: 1}
+  sweep_settings.starting_seed:        {value: 0}
+  sweep_settings.wandb_mode:           {value: online}
+  sweep_settings.min_successful_seeds: {value: 1}
+  # --- fixed (CPU float64; adam; LM acceptance gates; aligned early-stop) ---
+  use_float64:                               {value: true}
+  opt_set.optimizer:                         {value: adam}
+  opt_set.num_attempts:                      {value: 1}
+  opt_set.max_epochs:                        {value: 100000}
+  opt_set.max_train_time:                    {value: 1200.0}
+  opt_set.val_loss_threshold:                {value: 1.0e-9}   # unused on adam path
+  opt_set.val_tvc_threshold:                 {value: 1.0e-6}   # unused on adam path
+  opt_set.test_euler_mean_abs_threshold:     {value: 5.0e-5}   # LM acceptance bar
+  opt_set.transversality_residual_threshold: {value: 1.0e-6}
+  matlab_reference_dir:                       {value: ""}
+  data_set.test_T:                           {value: 40}
+  # --- architecture axes ---
+  mlp_width:  {values: [16, 32]}
+  mlp_depth:  {values: [3, 4]}
+  # --- data-size axes (favoring the solving region) ---
+  data_set.train_T:                    {value: 60}
+  data_set.train_tvc_T:                {value: 150}
+  data_set.num_train_trajectories:     {values: [32, 64, 128]}
+  data_set.num_train_tvc_trajectories: {values: [4, 8]}
+  # --- Adam axes (narrowed around the solving region) ---
+  opt_set.lr:          {distribution: log_uniform_values, min: 1.0e-3, max: 5.0e-3}
+  opt_set.decay_rate:  {distribution: uniform,            min: 0.85,   max: 0.95}
+  opt_set.decay_steps: {values: [200, 500, 1000]}
+  opt_set.batch_size:  {values: [8, 16]}
+  opt_set.tvc_weight:  {distribution: log_uniform_values, min: 1.0e-3, max: 2.0e-2}
+  lambda_scale:        {distribution: log_uniform_values, min: 1.0e-5, max: 1.0e-4}
