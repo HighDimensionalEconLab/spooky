@@ -3,5 +3,6 @@
   "continuous_cpu_hpo": "highdimensionaleconlab/spooky/co9rebwt",
   "discrete_gpu_hpo": "highdimensionaleconlab/spooky/uvplzwls",
   "discrete_cpu_hpo": "highdimensionaleconlab/spooky/4b4raxh7",
-  "adam_cpu_hpo": "highdimensionaleconlab/spooky/fh545zpk"
+  "adam_cpu_hpo": "highdimensionaleconlab/spooky/fh545zpk",
+  "adam_cpu_hpo_narrow": "highdimensionaleconlab/spooky/uble8r9q"
 }
