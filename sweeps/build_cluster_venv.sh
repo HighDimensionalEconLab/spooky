@@ -19,7 +19,7 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # repo root (this file l
 VENV=.venv-cluster
 
 module load python/3.12 cuda/12.9 cudnn/9.13.1.26
-WHEELS="jax jaxlib flax jsonargparse numpy pandas wandb jax_cuda12_plugin jax_cuda12_pjrt"
+WHEELS="jax jaxlib flax jsonargparse numpy pandas wandb optax jax_cuda12_plugin jax_cuda12_pjrt"
 
 echo "=== building ${VENV} ==="
 rm -rf "$VENV"
@@ -32,5 +32,5 @@ pip install --no-index $WHEELS
 # Their shared jaxtyping/wadler-lindig deps come from the wheelhouse (--no-index).
 pip install --no-index jaxtyping wadler-lindig
 pip install --no-deps 'nlls-gram>=0.5.0' lineax equinox
-python -c "import jax, flax, wandb, jsonargparse, nlls_gram; print('venv ok | jax', jax.__version__, '| wandb', wandb.__version__, '| devices', jax.devices())"
+python -c "import jax, flax, wandb, jsonargparse, optax, nlls_gram; print('venv ok | jax', jax.__version__, '| optax', optax.__version__, '| wandb', wandb.__version__, '| devices', jax.devices())"
 echo "BUILD_DONE (${VENV})"
