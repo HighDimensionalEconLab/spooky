@@ -37,6 +37,19 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 #     --opt_set.tvc_penalty=3.11 --lambda_scale=2.33e-5 --data_set.train_T=60 \
 #     --data_set.num_train_trajectories=8 --data_set.num_train_tvc_trajectories=4
 #
+# Set --opt_set.optimizer=adam to train with optax Adam instead of the gram-LM
+# solver (a mini-batch functional loop; loss = mean-squared Euler residual + a small
+# mini-batched transversality penalty opt_set.tvc_weight that anchors the beta*R_bar=1
+# bond unit root the Euler residuals alone cannot pin). It reaches the same LM
+# acceptance gates but ~12x slower; the CPU-float64 HPO winner (median train_time
+# ~190 s, ~700 epochs; see sweeps/adam_cpu_hpo*.yaml) is:
+#   uv run mv_red_2020_rbc.py --opt_set.optimizer=adam --mlp_width=32 --mlp_depth=4 \
+#     --opt_set.lr=4.96e-3 --opt_set.tvc_weight=2.33e-3 --opt_set.batch_size=8 \
+#     --opt_set.decay_rate=0.876 --opt_set.decay_steps=1000 --lambda_scale=6.44e-5 \
+#     --data_set.num_train_trajectories=128 --data_set.num_train_tvc_trajectories=4 \
+#     --data_set.train_T=60 --data_set.train_tvc_T=150 \
+#     --opt_set.max_epochs=100000 --opt_set.max_train_time=1200
+#
 # For the deterministic (perfect-foresight) limit, --deterministic=true makes the
 # single rollout the solution (1 train + 1 TVC trajectory suffice); it solves in
 # ~1 s at any IC (set --b_0; verified accepted at b_0 in {0, -120, 400}).
