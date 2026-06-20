@@ -170,7 +170,7 @@ class DataSettings:
     train_t_values: list[int] | None = None
     val_T: int | None = None
     val_tvc_T: int = 200
-    test_T: int = 49
+    test_T: int = 29
     test_tvc_T: int = 200
 
 

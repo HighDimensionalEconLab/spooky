@@ -54,7 +54,7 @@ def main():
     parser.add_argument("--train_t_values", type=str, default=None)
     parser.add_argument("--val_T", type=int, default=None)
     parser.add_argument("--val_tvc_T", type=int, default=200)
-    parser.add_argument("--test_T", type=int, default=49)
+    parser.add_argument("--test_T", type=int, default=29)
     parser.add_argument("--test_tvc_T", type=int, default=200)
     parser.add_argument("--optimizer", choices=["gram-lm", "adam"], default="gram-lm")
     parser.add_argument("--lr", type=float, default=None)
