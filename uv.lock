@@ -813,15 +813,15 @@ wheels = [
 
 [[package]]
 name = "nlls-gram"
-version = "0.5.0"
+version = "0.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jax" },
     { name = "lineax" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b3/70/d02d91cfaf456ca992893d2ac7ed3cc680db1c6b9b6bd3b29958f06a87b2/nlls_gram-0.5.0.tar.gz", hash = "sha256:26024882fe0ae68927b561d38e5e35c2d7d33b151cbd4deef92d16af0b31b2f5", size = 102903, upload-time = "2026-06-18T17:26:57.603Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/d6/4c97a9567aa06d10ffd0c5c59cf7a8bd579a76b29fe1a96f96aa41fd3c4f/nlls_gram-0.5.1.tar.gz", hash = "sha256:52317dc4587d69c39cbd0ea630e0e909cae4aaba5fba403a5d10406ef88ee9fd", size = 103311, upload-time = "2026-06-20T18:29:59.683Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/23/91/9d42c7ef2447c45c4885c3a6a6ed2d898d0ec50aa2b7803016290141d547/nlls_gram-0.5.0-py3-none-any.whl", hash = "sha256:374fe3ad34deaa84373df697a7e560d6315f5b3da3780bddf7dea8a542abf23c", size = 10300, upload-time = "2026-06-18T17:26:56.263Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/e8/943f0b4d9ca6e63a750eb7fc70694c8174413a4afff6c04a68ea49b51eab/nlls_gram-0.5.1-py3-none-any.whl", hash = "sha256:23686f23830f9adf5798fa241054315ed31882673fea7d4369c1b8f468fcf0ff", size = 10513, upload-time = "2026-06-20T18:29:58.434Z" },
 ]
 
 [[package]]
@@ -1669,7 +1669,7 @@ requires-dist = [
     { name = "jax", specifier = ">=0.10.1" },
     { name = "jsonargparse", extras = ["all"], specifier = ">=4.49.0" },
     { name = "matplotlib", specifier = ">=3.11.0" },
-    { name = "nlls-gram", specifier = ">=0.5.0" },
+    { name = "nlls-gram", specifier = ">=0.5.1" },
     { name = "numpy", specifier = ">=2.4.6" },
     { name = "optax", specifier = ">=0.2.8" },
     { name = "pandas", specifier = ">=3.0.3" },
