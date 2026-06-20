@@ -77,18 +77,21 @@ def tree_to_scalars(tree):
     return jax.tree.map(lambda x: x.item(), tree)
 
 
-# Production f(z, k) = z^{1-alpha} a max(k^alpha, b1 k^alpha - b2). The max is a
-# no-op for the standard nesting (a=1, b1=1, b2=0): max(k^alpha, k^alpha) = k^alpha.
+# Production f(z, k) = z a max((k/z)^alpha, b1 (k/z)^alpha - b2). The max is a
+# no-op for the standard nesting (a=1, b1=1, b2=0), and writing the butterfly in
+# detrended capital keeps the kink fixed on a balanced-growth path.
 def production(z, k, p):
-    base = k**p.alpha
-    return z ** (1.0 - p.alpha) * p.a * jnp.maximum(base, p.b1 * base - p.b2)
+    kappa = k / z
+    base = kappa**p.alpha
+    return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-# Marginal product f_k(z, k) = a alpha z^{1-alpha} k^{alpha-1}, times b1 above the
+# Marginal product f_k = a alpha (k/z)^{alpha-1}, times b1 above the detrended
 # kink k_thr (k_thr = +inf for the standard model, so the jump never fires).
 def f_k(z, k, p):
-    base = p.a * p.alpha * z ** (1.0 - p.alpha) * k ** (p.alpha - 1.0)
-    return jnp.where(k > p.k_thr, p.b1 * base, base)
+    kappa = k / z
+    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
+    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
 
 
 # Consumption from the budget identity, clamped strictly positive: near the
@@ -621,11 +624,19 @@ def growth_recursive(
         epoch0_df = summary_rollout("epoch0", batch[0], train_T, model, p)
 
         compile_start = time.time()
-        warmup = [train_step(params, lm_state, batch)]
-        if validate:
-            val_ics = draw_ics(data_set.num_val_trajectories)
-            warmup.append(euler_metrics(val_ics, model))
-            warmup.append(tvc_residual(val_ics, model))
+        warm_params, warm_lm_state, warm_info = train_step(params, lm_state, batch)
+        warm_model = nnx.merge(graphdef, warm_params)
+        warmup = [
+            warm_params,
+            warm_lm_state,
+            float(warm_info.loss),
+            float(warm_info.loss_candidate),
+        ]
+        val_ics = (
+            draw_ics(data_set.num_val_trajectories) if validate else batch[0]
+        )
+        warmup.append(euler_metrics(val_ics, warm_model))
+        warmup.append(tvc_residual(val_ics, warm_model))
         jax.block_until_ready(tuple(warmup))
         compile_time = time.time() - compile_start
 

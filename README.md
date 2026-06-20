@@ -12,6 +12,15 @@ unconstrained (RBC) Mendoza–Villalvazo (RED 2020) small open economy
 unconstrained (RBC) Mendoza–Villalvazo (RED 2020) small open economy
   - Solves the continuouis version of the model wwith $\mathbb{R}^2 \times \mathbb{R}^3$ instead of $\mathbb{R}^2 \times 2^3$.
   - The continuous process for the exogenous state variables is derived from the paper's original AR(1) processes.
+3. `growth_sequential.py`, deterministic sequence-space optimal-growth example
+  - Solves directly for the time path `t -> k_t` with fixed Euler time indices.
+  - Supports contiguous training grids, sparse training grids, positive TFP growth,
+    and the butterfly production variant.
+4. `asset_pricing_sequential.py`, deterministic sequence-space asset-pricing example
+  - Solves directly for the time path `t -> p_t` with fixed pricing-equation time
+    indices.
+  - Reports the closed-form fundamental price, bubble, relative price error, and
+    transversality diagnostic.
 
 
 , solved
@@ -41,6 +50,17 @@ uv run python figures/mv_red_2020_rbc_figures.py              # trajectories + s
 uv run python figures/mv_red_2020_rbc_figures.py --movie      # + training-step MP4
 uv run python figures/mv_red_2020_rbc_continuous_figures.py [--movie]
 uv run python figures/mv_red_2020_rbc_deterministic_figures.py [--movie]   # 3 cases; k/b/c/mpk.mp4
+uv run python figures/growth_sequential_figures.py            # sequence-space growth trajectories + errors
+uv run python figures/growth_sequential_figures.py --movie    # + training-step MP4
+uv run python figures/growth_sequential_figures.py --train_t_values=0,1,2,4,6,8,12,16,20,24,29
+uv run python figures/growth_sequential_figures.py --g=0.02 --k_0=0.5
+uv run python figures/growth_sequential_figures.py --a=0.5 --b_1=3.0 --b_2=2.5 --k_0=0.5
+uv run python figures/growth_sequential_figures.py --optimizer=adam
+uv run python figures/asset_pricing_sequential_figures.py
+uv run python figures/asset_pricing_sequential_figures.py --movie
+uv run python figures/asset_pricing_sequential_figures.py --train_t_values=0,1,2,4,6,8,12,16,20,24,29
+uv run python figures/asset_pricing_sequential_figures.py --g=0.02 --c=0.0
+uv run python figures/asset_pricing_sequential_figures.py --optimizer=adam
 ```
 
 The stochastic scripts split the static figures into a square `trajectories.png`
