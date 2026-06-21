@@ -19,6 +19,8 @@ sweeps/logs/
 # Generated figures / results
 .results/*
 !.results/.gitkeep
+.results_float32/
+results_old/
 
 # OS
 .DS_Store
