@@ -39,7 +39,12 @@ asset_pricing_sequential` resolves even though the execution cwd is
 
 ## Notebook flavors
 
-- **Driver / front-end** (`asset_pricing_sequential.qmd`): thin notebooks that
-  import and call the top-level solver modules.
-- **Annotated** (`asset_pricing_sequential_annotated.qmd`): self-contained,
-  inlined versions exposition on the algorithm steps.
+- **Driver / front-end** (`asset_pricing_sequential.qmd`,
+  `growth_sequential.qmd`, `growth_recursive.qmd`, `mv_2020_discrete.qmd`,
+  `mv_2020_continuous.qmd`): thin notebooks that import and call the top-level
+  solver modules. `mv_2020_discrete.qmd` also covers the deterministic
+  perfect-foresight baselines.
+- **Annotated** (`asset_pricing_sequential_annotated.qmd`,
+  `growth_sequential_annotated.qmd`, `growth_recursive_annotated.qmd`,
+  `mv_2020_continuous_annotated.qmd`): self-contained, inlined versions exposition
+  on the algorithm steps (placeholder skeletons for now).

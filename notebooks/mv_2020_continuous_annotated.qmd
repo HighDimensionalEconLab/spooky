@@ -1,0 +1,69 @@
+---
+title: "MV (RED 2020) RBC — Continuous — Annotated"
+---
+
+> **Self-contained / annotated edition.** The
+> [driver notebook](mv_2020_continuous.qmd) calls the top-level
+> `mv_red_2020_rbc_continuous.py` solver. This version instead inlines the model,
+> hypothesis class, and optimizer next to the math, so the whole method reads
+> end-to-end without leaving the notebook.
+>
+> *Structure only for now: the inlined code and the math prose are filled in a
+> later pass — the section skeleton below marks where each piece goes.*
+
+## Setup
+
+This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import imageio_ffmpeg
+from IPython.display import HTML
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+## The small open economy problem
+
+*TODO: math prose — the household's bond / capital Euler equations, the capital
+adjustment cost, the budget identity, the marginal product of capital, and the
+transversality condition on net foreign assets under $\beta R = 1$.*
+
+## Continuous exogenous state
+
+*TODO: the continuous AR(1) processes for the three shocks $(z_A, z_R, z_p)$,
+derived from the paper's original chain, and the ergodic-mean anchor.*
+
+## Hypothesis class
+
+*TODO: inline the policy MLP $[k, b, z_A, z_R, z_p] \mapsto (q, \lambda)$ and the
+input / residual scalings tied to the initial condition rather than the unknown
+steady state.*
+
+## Optimizer
+
+*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`), the Euler
+residuals on the rollout, and the transversality penalty rows.*
+
+## Solve
+
+*TODO: build the training / validation / test exogenous trajectories, run training
+with retries and early stopping, and collect per-step rollout snapshots.*
+
+## Diagnostics
+
+*TODO: the test fan for $k$, $b$, $c$, MPK and the smooth shock paths — the same
+panels as the driver, here paired with the math each one checks.*
+
+## Training video
+
+*TODO: animate the per-step rollout snapshots and embed inline via
+`HTML(anim.to_html5_video())`.*

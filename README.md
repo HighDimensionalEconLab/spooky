@@ -38,38 +38,17 @@ Reference MATLAB solutions live in `mv_red_2020_reference/` (the originals under
 `original_matlab_code/`); the discrete run compares against
 `param_sets/mv2020_rbc_default`.
 
-### Generating figures
+## Exploring the models
 
-The scripts in `figures/` run a solver with default arguments, save a
-`results.json`, and produce comparable trajectory figures. With `--movie` they
-also render a training-step MP4 (a portable ffmpeg ships via the
-`imageio-ffmpeg` dependency, so no system install is needed).
+Self-contained driver notebooks for every example — the sequence-space and
+recursive growth models, the asset-pricing example, and the discrete and
+continuous MV (RED 2020) RBC — live under `notebooks/` (see
+[`notebooks/README.md`](notebooks/README.md)). Each runs a solver with default
+arguments, plots the standard diagnostics (trajectory fans, shocks, policy /
+error panels), and embeds a short inline training video.
 
-```
-uv run python figures/mv_red_2020_rbc_figures.py              # trajectories + shocks figures + results.json
-uv run python figures/mv_red_2020_rbc_figures.py --movie      # + training-step MP4
-uv run python figures/mv_red_2020_rbc_continuous_figures.py [--movie]
-uv run python figures/mv_red_2020_rbc_deterministic_figures.py [--movie]   # 3 cases; k/b/c/mpk.mp4
-uv run python figures/growth_sequential_figures.py            # sequence-space growth trajectories + errors
-uv run python figures/growth_sequential_figures.py --movie    # + training-step MP4
-uv run python figures/growth_sequential_figures.py --train_t_values=0,1,2,4,6,8,12,16,20,24,29
-uv run python figures/growth_sequential_figures.py --g=0.02 --k_0=0.5
-uv run python figures/growth_sequential_figures.py --a=0.5 --b_1=3.0 --b_2=2.5 --k_0=0.5
-uv run python figures/growth_sequential_figures.py --optimizer=adam
-uv run python figures/asset_pricing_sequential_figures.py
-uv run python figures/asset_pricing_sequential_figures.py --movie
-uv run python figures/asset_pricing_sequential_figures.py --train_t_values=0,1,2,4,6,8,12,16,20,24,29
-uv run python figures/asset_pricing_sequential_figures.py --g=0.02 --c=0.0
-uv run python figures/asset_pricing_sequential_figures.py --optimizer=adam
-```
-
-The stochastic scripts split the static figures into a square `trajectories.png`
-(the economic variables `k`, `b`, `c`, `MPK`, with `MPK` carrying a dashed
-reference at its steady state `1/β − 1 + δ`) and a square `shocks.png` (the three
-shocks); the training-step MP4 lays all of them out in one square grid. The
-deterministic script writes one figure/movie per variable (`k`, `b`, `c`, `mpk`)
-overlaying the three cases. Outputs land in `.results/<name>/`; `--movie` adds the
-videos.
+The paper's replication figures are produced by the replication pipeline (see
+[`replication/README.md`](replication/README.md)).
 
 ## License
 

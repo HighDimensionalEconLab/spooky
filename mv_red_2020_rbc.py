@@ -1232,8 +1232,8 @@ def matlab_policy(k_arr, b_arr, s_idx_arr, directory, p):
 # Bond and capital Euler residuals of the MATLAB reference policy itself, evaluated
 # at each visited (k, b, s_idx) under the same residual code as our own policy (the
 # reference policy is the bilinearly interpolated q/lambda grid, queried at the
-# current state and every successor exo node). NaN outside the grid. This lets the
-# figures/analysis compare our residuals against the reference's at the same states.
+# current state and every successor exo node). NaN outside the grid. This lets
+# downstream analysis compare our residuals against the reference's at the same states.
 def matlab_euler_residuals(k_arr, b_arr, s_idx_arr, directory, p):
     directory = Path(directory)
     grids = np.load(directory / "grids.npz")

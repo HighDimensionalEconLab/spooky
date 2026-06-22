@@ -1,0 +1,201 @@
+---
+title: Growth Sequential
+---
+
+This notebook is a self-contained front-end over the top-level
+[`growth_sequential.py`](../growth_sequential.py) solver. It runs a baseline
+deterministic optimal-growth solve plus a positive-TFP-growth variant, plots the
+standard diagnostics (capital and consumption paths against the shooting
+baseline, their relative errors, and the Euler residual), and records a short
+training video for each run so we can watch the learned policy converge.
+
+## Setup
+
+This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import imageio_ffmpeg
+from IPython.display import HTML
+
+from growth_sequential import growth_sequential
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+Two helpers reused across the runs below.
+
+`plot_run` — a 2×2 figure: the learned capital $\hat{k}(t)$ and consumption
+$\hat{c}(t)$ against their shooting-method baselines $\bar{k}(t)$, $\bar{c}(t)$ on
+the top row, and the corresponding relative errors on the bottom. A dotted
+vertical line marks the maximum training horizon, so everything to its right is
+pure extrapolation.
+
+```{python}
+def plot_run(test_df, train_T, title):
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+    ax_k, ax_c, ax_ke, ax_ce = axes.ravel()
+    ax_k.plot(test_df["t"], test_df["k_bar"], "k--", label=r"$\bar{k}(t)$ baseline")
+    ax_k.plot(test_df["t"], test_df["k"], "C0", label=r"$\hat{k}(t)$ NN")
+    ax_k.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
+    ax_k.set(xlabel="t", ylabel="capital", title="capital")
+    ax_k.legend(fontsize=8)
+    ax_c.plot(test_df["t"], test_df["c_bar"], "k--", label=r"$\bar{c}(t)$ baseline")
+    ax_c.plot(test_df["t"], test_df["c"], "C0", label=r"$\hat{c}(t)$ NN")
+    ax_c.axvline(train_T, color="0.3", linestyle=":")
+    ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
+    ax_c.legend(fontsize=8)
+    ax_ke.plot(test_df["t"], test_df["k_rel_error"], "C0")
+    ax_ke.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+    ax_ke.axvline(train_T, color="0.3", linestyle=":")
+    ax_ke.set(xlabel="t", ylabel="relative capital error", title="relative capital error")
+    ax_ce.plot(test_df["t"], test_df["c_rel_error"], "C0")
+    ax_ce.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+    ax_ce.axvline(train_T, color="0.3", linestyle=":")
+    ax_ce.set(xlabel="t", ylabel="relative consumption error", title="relative consumption error")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+```
+
+`training_video` — animates a `record_snapshots=True` run: 2×2 panels (capital,
+consumption, relative capital error, Euler residual) over the optimizer steps. The
+y-limits are fixed across frames (so the panes don't jump) and sized to the
+training trajectory rather than the tiny converged values, so the error during the
+transition stays on-screen instead of running off the top. `to_html5_video()`
+embeds the movie inline (base64) — no side-effect file on disk.
+
+```{python}
+def training_video(snaps, train_T, title=None):
+    steps = sorted(snaps["step"].unique())
+    panels = [("k", "capital", None), ("c", "consumption", None),
+              ("k_rel_error", "relative capital error", 0.0),
+              ("euler_residual", "Euler residual", 0.0)]
+    # Size the axes to the training trajectory but skip the untrained step-0
+    # snapshot, whose error dwarfs everything during training; otherwise the
+    # error panels collapse onto the tiny converged values and the transition
+    # runs off-screen.
+    ref = snaps[snaps["step"] >= steps[1]] if len(steps) > 1 else snaps
+    ylims = []
+    for col, _, h in panels:
+        lo, hi = float(ref[col].min()), float(ref[col].max())
+        if h is not None:
+            lo, hi = min(lo, h), max(hi, h)
+        pad = 0.15 * (hi - lo) if hi > lo else abs(hi) * 0.15 + 1.0
+        ylims.append((lo - pad, hi + pad))
+    xlim = (float(snaps["t"].min()), float(snaps["t"].max()))
+    prefix = f"{title} — " if title else ""
+
+    fig, axes = plt.subplots(2, 2, figsize=(9, 7))
+    axflat = axes.ravel()
+
+    def render(step):
+        sub = snaps[snaps["step"] == step]
+        for ax, (col, label, h), ylim in zip(axflat, panels, ylims):
+            ax.clear()
+            ax.plot(sub["t"], sub[col], "C0")
+            if h is not None:
+                ax.axhline(h, color="k", linestyle="--", linewidth=0.8, alpha=0.7)
+            ax.axvline(train_T, color="0.3", linestyle=":")  # max train horizon
+            ax.set(xlim=xlim, ylim=ylim, xlabel="t", ylabel=label)
+        fig.suptitle(f"{prefix}training step {step}")
+        return []
+
+    anim = FuncAnimation(fig, render, frames=steps, blit=False)
+    html = anim.to_html5_video()
+    plt.close(fig)
+    return HTML(html)
+```
+
+## Baseline
+
+Default arguments ($g=0$, Cobb–Douglas production) on the solver's default grids:
+training on $t = 0,\dots,29$ and evaluating out to $t = 49$, so the plot shows
+both the trained region and the 20-step extrapolation beyond it.
+`record_snapshots=True` keeps a per-step trajectory on the test grid for the
+training video below.
+
+```{python}
+results, frames = growth_sequential(record_snapshots=True, verbose=False)
+pd.Series(results).to_frame("value")
+```
+
+```{python}
+frames["test_df"].head()
+```
+
+The learned capital and consumption paths track the shooting-method baseline
+closely inside the training horizon and their relative errors stay near zero; both
+degrade gracefully as the network extrapolates past $t = 29$.
+
+```{python}
+plot_run(frames["test_df"], results["train_T"], "Baseline (g=0, defaults)")
+plt.show()
+```
+
+The Euler residual is the equation the network is trained to zero; it should sit
+on zero where the solution is accurate and grow only out in the extrapolation
+region.
+
+```{python}
+test_df = frames["test_df"]
+train_T = results["train_T"]
+fig, ax = plt.subplots(figsize=(6, 4))
+ax.plot(test_df["t"], test_df["euler_residual"], "C0")
+ax.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax.axvline(train_T, color="0.3", linestyle=":")
+ax.set(xlabel="t", ylabel="Euler residual", title="Euler residual")
+fig.tight_layout()
+plt.show()
+```
+
+The steady-state targets and the test-grid accuracy summary:
+
+```{python}
+pd.Series(results)[["k_ss", "c_ss", "mpk_ss", "test_abs_relative_k_error", "stopping_reason"]]
+```
+
+The snapshots recorded above (one block of test-grid rows per optimizer step) let
+us watch the learning dynamics converge.
+
+```{python}
+training_video(frames["snapshots"], results["train_T"], "Baseline")
+```
+
+## Positive growth
+
+With positive TFP growth ($g=0.02$) output trends upward, so capital and
+consumption grow rather than settling at a constant steady state. We give the
+network an exponential output rescaling whose growth rate it learns, letting the
+rest of the network fit the detrended transition. This is the model's
+`output_rescaling="exponential"` setting.
+
+```{python}
+results_g, frames_g = growth_sequential(
+    g=0.02, output_rescaling="exponential",
+    record_snapshots=True, verbose=False,
+)
+plot_run(frames_g["test_df"], results_g["train_T"], "Positive growth (g=0.02, exponential rescaling)")
+plt.show()
+```
+
+The learned growth rate should recover the true $g$:
+
+```{python}
+pd.Series({"true_g": results_g["g"], "learned_g": results_g["learned_g"], "rel_error": results_g["rescale_rel_error"]})
+```
+
+The training video for this run shows the exponential rescaling learning to lift
+the whole path onto its growth trend:
+
+```{python}
+training_video(frames_g["snapshots"], results_g["train_T"], "Positive growth")
+```

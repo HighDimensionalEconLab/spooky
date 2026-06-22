@@ -1,0 +1,213 @@
+---
+title: MV (RED 2020) RBC — Discrete
+---
+
+This notebook is a self-contained front-end over the top-level
+[`mv_red_2020_rbc.py`](../mv_red_2020_rbc.py) solver — the discrete Markov-chain
+Mendoza–Villalvazo (RED 2020) small open economy RBC. It runs the **stochastic
+chain** solve (a fan of test trajectories driven by the discrete shock chain) and
+a set of **deterministic** perfect-foresight baselines from different bond initial
+conditions.
+
+## Setup
+
+This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import imageio_ffmpeg
+from IPython.display import HTML
+
+from mv_red_2020_rbc import mv_red_2020_rbc
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+Three helpers reused across the runs below.
+
+`draw_paths` overlays one low-alpha line per trajectory (the test fan), optionally
+as a step function (the discrete chain's visited shock levels) with a dashed
+reference line. `plot_grid` lays a list of panels out in a near-square grid, each
+panel drawing one or more `(label, color, df)` groups. `training_video` animates a
+`record_trajectories=True` run over the optimizer steps, with y-limits anchored on
+the converged final frame (so the untrained early transients clip in from
+off-screen rather than dominating the range) and inline base64 embedding via
+`to_html5_video()`.
+
+```{python}
+def draw_paths(ax, df, col, color="C0", steps=False, hline=None, label=None):
+    first = True
+    for _, g in df.groupby("trajectory"):
+        g = g.sort_values("t")
+        ax.plot(g["t"], g[col], color=color, alpha=0.25,
+                drawstyle="steps-post" if steps else "default",
+                label=label if first else None)
+        first = False
+    if hline is not None:
+        ax.axhline(hline, color="k", linestyle="--", linewidth=1.0, alpha=0.7)
+
+
+def plot_grid(groups, panels, title=None):
+    n = len(panels)
+    ncols = int(np.ceil(np.sqrt(n)))
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols, 3.4 * nrows), squeeze=False)
+    flat = axes.ravel()
+    multi = len(groups) > 1
+    for ax, panel in zip(flat, panels):
+        for label, color, df in groups:
+            draw_paths(ax, df, panel["col"], color=color or "C0",
+                       steps=panel.get("steps", False), hline=panel.get("hline"),
+                       label=label if multi else None)
+        ax.set(xlabel="t", ylabel=panel.get("label", panel["col"]))
+    if multi:
+        leg = flat[0].legend(fontsize=8)
+        for lh in leg.legend_handles:
+            lh.set_alpha(1.0)
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def training_video(traj, panels, title=None, max_frames=40):
+    frame_ids = sorted(traj["frame"].unique())
+    if len(frame_ids) > max_frames:
+        idx = np.linspace(0, len(frame_ids) - 1, max_frames).round().astype(int)
+        frame_ids = sorted({frame_ids[i] for i in idx})
+    final = traj[traj["frame"] == frame_ids[-1]]
+    xlim = (float(traj["t"].min()), float(traj["t"].max()))
+    ylims = []
+    for panel in panels:
+        vals = final[panel["col"]].to_numpy()
+        lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
+        if panel.get("hline") is not None:
+            lo, hi = min(lo, panel["hline"]), max(hi, panel["hline"])
+        pad = 0.15 * (hi - lo) if hi > lo else abs(hi) * 0.15 + 1.0
+        ylims.append((lo - pad, hi + pad))
+    n = len(panels)
+    ncols = int(np.ceil(np.sqrt(n)))
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols, 3.4 * nrows), squeeze=False)
+    flat = axes.ravel()
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    prefix = f"{title} — " if title else ""
+
+    def render(frame):
+        sub = traj[traj["frame"] == frame]
+        for ax, panel, ylim in zip(flat[:n], panels, ylims):
+            ax.clear()
+            draw_paths(ax, sub, panel["col"], color="C0",
+                       steps=panel.get("steps", False), hline=panel.get("hline"))
+            ax.set(xlim=xlim, ylim=ylim, xlabel="t", ylabel=panel.get("label", panel["col"]))
+        fig.suptitle(f"{prefix}training frame {frame}")
+        return []
+
+    anim = FuncAnimation(fig, render, frames=frame_ids, blit=False)
+    html = anim.to_html5_video()
+    plt.close(fig)
+    return HTML(html)
+```
+
+## Stochastic chain
+
+The default solve: the discrete shock chain drives a fan of 50 test trajectories.
+`record_trajectories=True` keeps a per-step training rollout for the training
+video below.
+
+```{python}
+results, extras = mv_red_2020_rbc(record_trajectories=True, verbose=False)
+pd.Series(results)[["k_0", "b_0", "k_ss", "mpk_ss", "test_euler_mean_abs", "stopping_reason", "solution_accepted"]]
+```
+
+The test fan for the economic variables — capital $k$ (dashed $k_{ss}$), bonds $b$
+(dashed $b_0$), consumption $c$, and the marginal product of capital MPK (dashed
+$MPK_{ss}$):
+
+```{python}
+test = extras["summary_trajectories"]
+test = test[test["label"] == "test"]
+economic = [
+    {"col": "k", "label": "k", "hline": results["k_ss"]},
+    {"col": "b", "label": "b", "hline": results["b_0"]},
+    {"col": "c", "label": "c"},
+    {"col": "mpk", "label": "MPK", "hline": results["mpk_ss"]},
+]
+plot_grid([("", "C0", test)], economic, "Stochastic chain — economic variables")
+plt.show()
+```
+
+The exogenous shocks, drawn as step functions over the visited chain states
+(dashed 0 = the anchor):
+
+```{python}
+shocks = [
+    {"col": "z_A", "label": "z_A", "hline": 0.0, "steps": True},
+    {"col": "z_R", "label": "z_R", "hline": 0.0, "steps": True},
+    {"col": "z_p", "label": "z_p", "hline": 0.0, "steps": True},
+]
+plot_grid([("", "C0", test)], shocks, "Stochastic chain — shocks")
+plt.show()
+```
+
+The training video shows the economic variables and shocks as the policy
+converges (training rollouts, subsampled across optimizer steps):
+
+```{python}
+training_video(extras["trajectories"], economic + shocks, "Stochastic chain")
+```
+
+## Deterministic baselines
+
+With `deterministic=True` the chain collapses to a single zero-shock successor
+(perfect foresight). Because $\beta R = 1$, net foreign assets carry a unit root,
+so the bond path is history-dependent: three different bond initial conditions —
+neutral, debtor, creditor — settle on different long-run levels even though
+capital and MPK share the same steady state.
+
+```{python}
+CASES = [("neutral", 0.0), ("debtor", -120.0), ("creditor", 400.0)]
+COLORS = {"neutral": "C0", "debtor": "C1", "creditor": "C2"}
+
+det_groups = []
+det_results = {}
+for label, b0 in CASES:
+    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, verbose=False)
+    det_results[label] = res
+    df = ext["summary_trajectories"]
+    det_groups.append((label, COLORS[label], df[df["label"] == "test"]))
+k_ss = det_results["neutral"]["k_ss"]
+mpk_ss = det_results["neutral"]["mpk_ss"]
+```
+
+The three cases overlaid, one panel per variable. Capital and MPK converge to the
+common steady state; the bond paths diverge by initial condition:
+
+```{python}
+det_panels = [
+    {"col": "k", "label": "k", "hline": k_ss},
+    {"col": "b", "label": "b"},
+    {"col": "c", "label": "c"},
+    {"col": "mpk", "label": "MPK", "hline": mpk_ss},
+]
+plot_grid(det_groups, det_panels, "Deterministic baselines — bond initial conditions")
+plt.show()
+```
+
+A side-by-side of the three runs:
+
+```{python}
+keys = ["k_0", "b_0", "k_ss", "mpk_ss", "test_euler_mean_abs", "solution_accepted"]
+pd.DataFrame({label: {k: det_results[label][k] for k in keys} for label, _ in CASES})
+```

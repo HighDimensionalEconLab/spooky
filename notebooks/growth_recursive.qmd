@@ -1,0 +1,267 @@
+---
+title: Growth Recursive
+---
+
+This notebook is a self-contained front-end over the top-level
+[`growth_recursive.py`](../growth_recursive.py) solver. Unlike the sequential
+example (which fits a time path $t \mapsto k_t$ directly), this model learns a
+recursive **policy function** $k'(z, k)$ and rolls it forward from an initial
+condition. It runs a baseline single-steady-state solve and a **butterfly**
+production variant with two steady states, plots the standard diagnostics
+(capital / consumption / MPK against the shooting baseline and the policy
+$\kappa'(\kappa)$), and records a short training video per run.
+
+## Setup
+
+This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import imageio_ffmpeg
+from IPython.display import HTML
+
+from growth_recursive import DataSettings, OptimizerSettings, growth_recursive
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+Two helpers reused across the runs below.
+
+`plot_run` — a 2×2 figure. The top row and bottom-left show the test rollout for
+capital, consumption, and MPK (the learned policy `NN` in C0 over the shooting
+`baseline` in dashed C1), with dotted steady-state reference lines. The
+bottom-right shows the detrended policy $\kappa'(\kappa)$ against the collocation
+baseline with the 45° line, whose crossings are the steady states.
+
+```{python}
+def plot_run(test_df, policy_df, title, k_lines=(), c_lines=(), mpk_line=None, kappa_lines=()):
+    td = test_df[test_df["trajectory"] == 0]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8))
+    ax_k, ax_c, ax_mpk, ax_pol = axes.ravel()
+    for ax, col, name, hlines in [
+        (ax_k, "k", "capital", k_lines),
+        (ax_c, "c", "consumption", c_lines),
+        (ax_mpk, "mpk", "MPK", [mpk_line] if mpk_line is not None else []),
+    ]:
+        ax.plot(td["t"], td[f"{col}_bar"], "C1--", label="baseline")
+        ax.plot(td["t"], td[col], "C0", label="NN")
+        for hl in hlines:
+            ax.axhline(hl, color="k", linestyle=":", linewidth=0.8, alpha=0.6)
+        ax.set(xlabel="t", ylabel=name, title=name)
+    ax_k.legend(fontsize=8)
+
+    pol = policy_df.sort_values("kappa")
+    ax_pol.plot(pol["kappa"], pol["kappa_next_bar"], "C1--", label="baseline")
+    ax_pol.plot(pol["kappa"], pol["kappa_next_nn"], "C0", label="NN")
+    lo, hi = float(pol["kappa"].min()), float(pol["kappa"].max())
+    ax_pol.plot([lo, hi], [lo, hi], "k:", linewidth=1.0, label="45°")
+    for kl in kappa_lines:
+        if lo <= kl <= hi:
+            ax_pol.axvline(kl, color="0.4", linestyle="--", linewidth=0.8, alpha=0.6)
+    ax_pol.set(xlabel=r"$\kappa$", ylabel=r"$\kappa'$", title=r"policy $\kappa'(\kappa)$")
+    ax_pol.legend(fontsize=8)
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+```
+
+`training_video` — animates a `record_trajectories=True` run: the test-IC
+rollout (capital, consumption, MPK) over the optimizer's accepted attempt. The
+recorded frames are filtered to the accepted attempt and subsampled to keep the
+movie short; the y-limits are fixed across frames (sized to the trajectory,
+skipping the untrained first frame) so the panes don't jump. `to_html5_video()`
+embeds the movie inline (base64) — no side-effect file on disk.
+
+```{python}
+def training_video(traj, title=None, mpk_line=None, max_frames=40):
+    traj = traj[(traj["attempt"] == traj["attempt"].max()) & (traj["trajectory"] == 0)]
+    frame_ids = sorted(traj["frame"].unique())
+    if len(frame_ids) > max_frames:
+        idx = np.linspace(0, len(frame_ids) - 1, max_frames).round().astype(int)
+        frame_ids = sorted({frame_ids[i] for i in idx})
+    panels = [("k", "capital", None), ("c", "consumption", None), ("mpk", "MPK", mpk_line)]
+    ref = traj[traj["frame"] >= frame_ids[1]] if len(frame_ids) > 1 else traj
+    ylims = []
+    for col, _, h in panels:
+        lo, hi = float(ref[col].min()), float(ref[col].max())
+        if h is not None:
+            lo, hi = min(lo, h), max(hi, h)
+        pad = 0.15 * (hi - lo) if hi > lo else abs(hi) * 0.15 + 1.0
+        ylims.append((lo - pad, hi + pad))
+    xlim = (float(traj["t"].min()), float(traj["t"].max()))
+    prefix = f"{title} — " if title else ""
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4))
+
+    def render(frame):
+        sub = traj[traj["frame"] == frame]
+        for ax, (col, label, h), ylim in zip(axes, panels, ylims):
+            ax.clear()
+            ax.plot(sub["t"], sub[col], "C0")
+            if h is not None:
+                ax.axhline(h, color="k", linestyle="--", linewidth=0.8, alpha=0.7)
+            ax.set(xlim=xlim, ylim=ylim, xlabel="t", ylabel=label)
+        fig.suptitle(f"{prefix}training frame {frame}")
+        return []
+
+    anim = FuncAnimation(fig, render, frames=frame_ids, blit=False)
+    html = anim.to_html5_video()
+    plt.close(fig)
+    return HTML(html)
+```
+
+## Baseline
+
+Default arguments ($g=0$, plain Cobb–Douglas production) from the single initial
+condition $k_0 = 0.4$. The learned policy is rolled out to $t = 49$ and compared
+against the shooting baseline; capital, consumption, and MPK all converge to the
+unique steady state. `record_trajectories=True` keeps a per-step rollout for the
+training video below.
+
+```{python}
+results, extras = growth_recursive(record_trajectories=True, verbose=False)
+pd.Series(results).to_frame("value")
+```
+
+```{python}
+extras["test_df"].head()
+```
+
+The learned rollout tracks the shooting baseline and settles on the steady-state
+reference lines; the policy $\kappa'(\kappa)$ crosses the 45° line at the steady
+state.
+
+```{python}
+plot_run(
+    extras["test_df"], extras["policy_df"], "Baseline (g=0, defaults)",
+    k_lines=[results["k_ss"]], c_lines=[results["c_ss"]],
+    mpk_line=results["mpk_ss"], kappa_lines=[results["k_ss"]],
+)
+plt.show()
+```
+
+The relative errors of the rolled-out capital and consumption against the
+baseline — both near zero where the solution is accurate:
+
+```{python}
+td = extras["test_df"]
+fig, (ax_k, ax_c) = plt.subplots(1, 2, figsize=(10, 4))
+ax_k.plot(td["t"], td["k_rel_error"], "C0")
+ax_k.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_k.set(xlabel="t", ylabel="relative capital error", title="relative capital error")
+ax_c.plot(td["t"], td["c_rel_error"], "C0")
+ax_c.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_c.set(xlabel="t", ylabel="relative consumption error", title="relative consumption error")
+fig.tight_layout()
+plt.show()
+```
+
+Steady-state targets and the test-rollout accuracy summary:
+
+```{python}
+pd.Series(results)[["k_ss", "c_ss", "mpk_ss", "test_abs_relative_policy_error", "stopping_reason"]]
+```
+
+The snapshots recorded above (one rollout per optimizer step) let us watch the
+policy converge.
+
+```{python}
+training_video(extras["trajectories"], "Baseline", mpk_line=results["mpk_ss"])
+```
+
+## Butterfly production
+
+The butterfly production function $f(\kappa) = a\,\max(\kappa^\alpha,\,b_1
+\kappa^\alpha - b_2)$ kinks upward past a threshold $\kappa_{\mathrm{thr}}$,
+creating **two** stable steady states — a low one below the kink and a high one
+above it. Which steady state the economy reaches depends on which side of the
+threshold the initial capital starts: this is the "butterfly" (sensitive
+dependence on the starting capital). We pick two interior initial conditions that
+bracket the threshold — one just below it, one just above — and watch them fall to
+opposite steady states.
+
+```{python}
+butterfly = dict(
+    a=0.5, b_1=3.0, b_2=2.5, mlp_depth=4,
+    data_set=DataSettings(train_T=30, train_tvc_T=200, num_train_tvc_trajectories=1, settle_T=400),
+    opt_set=OptimizerSettings(
+        num_attempts=6, tvc_penalty=4.0, max_train_time=6.0, max_epochs=80,
+        val_loss_threshold=1e-9, val_tvc_threshold=1e-6,
+        test_euler_mean_abs_threshold=3e-5, transversality_residual_threshold=1e-6,
+    ),
+)
+results_lo, frames_lo = growth_recursive(k_0=1.2, g=0.0, record_trajectories=True, verbose=False, **butterfly)
+results_hi, frames_hi = growth_recursive(k_0=2.8, g=0.0, record_trajectories=False, verbose=False, **butterfly)
+```
+
+The two production branches give two steady states $\kappa_{ss}^{\text{low}}$,
+$\kappa_{ss}^{\text{high}}$ split by the kink $\kappa_{\mathrm{thr}}$:
+
+```{python}
+pd.Series({k: results_lo[k] for k in ["k_ss_low", "k_ss_high", "k_thr", "mpk_ss"]})
+```
+
+Diagnostics for the low-basin run ($k_0 = 1.2$, below the threshold): the rollout
+falls to $\kappa_{ss}^{\text{low}}$ and the policy crosses the 45° line there.
+
+```{python}
+plot_run(
+    frames_lo["test_df"], frames_lo["policy_df"], "Butterfly — low basin (k_0=1.2)",
+    k_lines=[results_lo["k_ss_low"]], c_lines=[results_lo["c_ss_low"]],
+    mpk_line=results_lo["mpk_ss"], kappa_lines=[results_lo["k_ss_low"]],
+)
+plt.show()
+```
+
+The butterfly payoff: the same trained model, started below vs. above the kink,
+converges to **different** steady-state capital levels. The dotted line is the
+threshold $k_{\mathrm{thr}}$ that separates the two basins; both runs start
+between the steady states but on opposite sides of it.
+
+```{python}
+fig, ax = plt.subplots(figsize=(7, 5))
+for res, fr, color, lbl in [
+    (results_lo, frames_lo, "C0", "k_0=1.2 → low basin"),
+    (results_hi, frames_hi, "C3", "k_0=2.8 → high basin"),
+]:
+    sub = fr["test_df"]
+    sub = sub[sub["trajectory"] == 0]
+    ax.plot(sub["t"], sub["k"], color, label=lbl)
+ax.axhline(results_lo["k_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
+ax.axhline(results_lo["k_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
+ax.axhline(results_lo["k_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $k_{\mathrm{thr}}$")
+ax.set(xlabel="t", ylabel="capital k", title="Butterfly: two basins of attraction")
+ax.legend(fontsize=9)
+fig.tight_layout()
+plt.show()
+```
+
+Each run's settled capital ($\kappa$ after `settle_T` steps) and whether it landed
+in the correct basin:
+
+```{python}
+pd.DataFrame(
+    {
+        "k_0": [results_lo["k_0"], results_hi["k_0"]],
+        "kappa_settled": [results_lo["kappa_settled"], results_hi["kappa_settled"]],
+        "basin_correct": [results_lo["basin_correct"], results_hi["basin_correct"]],
+    },
+    index=["low", "high"],
+)
+```
+
+The training video for the low-basin run shows the policy learning to fall from
+$k_0 = 1.2$ down to the low steady state:
+
+```{python}
+training_video(frames_lo["trajectories"], "Butterfly (low basin)", mpk_line=results_lo["mpk_ss"])
+```
