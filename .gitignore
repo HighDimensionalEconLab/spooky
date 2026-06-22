@@ -28,3 +28,11 @@ results_old/
 
 # JAX persistent compilation cache
 .jax_cache/
+
+# Generated notebooks (built from .qmd via quarto) and Quarto/Jupyter caches
+notebooks/*.ipynb
+notebooks/*_files/
+.quarto/
+**/.jupyter_cache/
+**/*.*_ipynb_1
+notebooks/*.html

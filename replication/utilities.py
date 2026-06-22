@@ -44,14 +44,23 @@ def ensemble(func, n_seeds, start_seed=0, options=None):
     return results_df, frames_df
 
 
-def summary_stats(series):
-    return {
+def summary_stats(series, collapse_tol=None):
+    stats = {
         "median": float(series.median()),
         "mean": float(series.mean()),
         "std": float(series.std()),
         "q10": float(series.quantile(0.1)),
         "q90": float(series.quantile(0.9)),
     }
+    if collapse_tol is not None:
+        # Collapse to a single value when the series is constant up to numerical
+        # noise (std at/below ~sqrt(machine eps), scaled by magnitude) or
+        # degenerate (NaN std, e.g. an all-NaN column). The median is the
+        # representative value. `not (std > tol)` also catches the NaN case.
+        std, median = stats["std"], stats["median"]
+        if not (std > collapse_tol * max(1.0, abs(median))):
+            return median
+    return stats
 
 
 def save_experiment(
@@ -65,13 +74,23 @@ def save_experiment(
         df.to_parquet(out / f"{stem}_{key}.parquet")
 
     numeric = results_df.select_dtypes("number").drop(columns=["seed"], errors="ignore")
-    scalars = {
+    # Threshold for collapsing a constant column to a scalar: ~sqrt(machine eps)
+    # for the precision the ensemble was run in (float32 noise is far coarser).
+    eps = np.finfo(np.float64 if meta.get("use_float64", True) else np.float32).eps
+    collapse_tol = float(np.sqrt(eps))
+    col_stats = {
+        col: summary_stats(results_df[col], collapse_tol) for col in numeric.columns
+    }
+    header = {
         "experiment": name,
         **meta,
         "n_accepted": int(results_df["solution_accepted"].sum()),
         "frac_accepted": float(results_df["solution_accepted"].mean()),
-        **{col: summary_stats(results_df[col]) for col in numeric.columns},
     }
+    # Full distributions first, then the collapsed constant scalars at the end.
+    expanded = {k: v for k, v in col_stats.items() if isinstance(v, dict)}
+    collapsed = {k: v for k, v in col_stats.items() if not isinstance(v, dict)}
+    scalars = {**header, **expanded, **collapsed}
     (out / f"{stem}.json").write_text(json.dumps(scalars, indent=2))
 
 

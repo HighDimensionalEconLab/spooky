@@ -2,7 +2,6 @@
 # Generate the full replication output (data + figures) end to end.
 #   ./generate_all_results.sh            # float64 -> .results/
 #   ./generate_all_results.sh --float32  # float32 -> .results_float32/
-# Includes the single-seed butterfly basin grids (g=0 and g=0.02).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -13,10 +12,8 @@ if [[ "${1:-}" == "--float32" ]]; then
     output_dir=.results_float32
 fi
 
-# Activate the project venv and call its `python` directly (no uv on the cluster).
-# Override VENV for a different env -- on an Alliance cluster run, first
-# `module load gcc arrow/24.0.0 python/3.12` (the arrow module ships pyarrow for parquet
-# and MUST load before the venv activates), then invoke with VENV=.venv-cpu.
+# Activate the project venv and call its `python` directly.  Defaults to local .venv
+# compatible with uv.  Can override the venv for environments such as a cluster
 VENV="${VENV:-.venv}"
 if [[ ! -f "$VENV/bin/activate" ]]; then
     echo "no venv at $VENV (create it with 'uv sync' locally, or build_cluster_venv.sh on a cluster)" >&2

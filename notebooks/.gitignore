@@ -1,0 +1,8 @@
+# Generated notebook outputs and Quarto/Jupyter intermediates — never committed.
+# The .qmd files are the source of truth; rebuild with `quarto render notebooks`.
+/.quarto/
+.jupyter_cache/
+**/*.quarto_ipynb
+*.ipynb
+*.html
+*_files/

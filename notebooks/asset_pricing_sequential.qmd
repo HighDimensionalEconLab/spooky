@@ -1,0 +1,215 @@
+---
+title: Asset Pricing Sequential
+---
+
+This notebook is a self-contained front-end over the top-level
+[`asset_pricing_sequential.py`](../asset_pricing_sequential.py) solver. It runs a
+baseline solve plus two single-seed paper experiments, plots the standard
+diagnostics (price vs. fundamental, relative error, bubble, Euler residual), and
+records a short training video so we can watch the learned price function
+converge.
+
+## Setup
+
+This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+import imageio_ffmpeg
+from IPython.display import HTML
+
+from asset_pricing_sequential import (
+    DataSettings,
+    OptimizerSettings,
+    asset_pricing_sequential,
+)
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+Two helpers reused across the runs below.
+
+`plot_run` — a 1×2 figure with the learned price $\hat{p}(t)$ against the
+fundamental $p_f(t)$ on the left and the relative price error on the right. A
+dotted vertical line marks the maximum training horizon, so everything to its
+right is pure extrapolation.
+
+```{python}
+def plot_run(test_df, train_T, title):
+    fig, (ax_p, ax_e) = plt.subplots(1, 2, figsize=(10, 4))
+    ax_p.plot(test_df["t"], test_df["p_f"], "k--", label=r"$p_f(t)$ fundamental")
+    ax_p.plot(test_df["t"], test_df["p_t"], "C0", label=r"$\hat{p}(t)$ NN")
+    ax_p.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
+    ax_p.set(xlabel="t", ylabel="price", title="prices")
+    ax_p.legend(fontsize=8)
+    ax_e.plot(test_df["t"], test_df["p_rel_error"], "C0")
+    ax_e.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+    ax_e.axvline(train_T, color="0.3", linestyle=":")
+    ax_e.set(xlabel="t", ylabel="relative price error", title="relative error")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+```
+
+`training_video` — animates a `record_snapshots=True` run: 2×2 panels (price,
+bubble, relative error, pricing residual) over the optimizer steps. The y-limits
+are fixed across frames (so the panes don't jump) and sized to the training
+trajectory rather than the tiny converged values, so the error during the
+transition stays on-screen instead of running off the top. `to_html5_video()`
+embeds the movie inline (base64) — no side-effect file on disk.
+
+```{python}
+def training_video(snaps, train_T, title=None):
+    steps = sorted(snaps["step"].unique())
+    panels = [("p_t", "price", None), ("p_bubble", "bubble", 0.0),
+              ("p_rel_error", "relative price error", 0.0),
+              ("euler_residual", "pricing residual", 0.0)]
+    # Size the axes to the training trajectory but skip the untrained step-0
+    # snapshot, whose error dwarfs everything during training; otherwise the
+    # error panels collapse onto the tiny converged values and the transition
+    # runs off-screen.
+    ref = snaps[snaps["step"] >= steps[1]] if len(steps) > 1 else snaps
+    ylims = []
+    for col, _, h in panels:
+        lo, hi = float(ref[col].min()), float(ref[col].max())
+        if h is not None:
+            lo, hi = min(lo, h), max(hi, h)
+        pad = 0.15 * (hi - lo) if hi > lo else abs(hi) * 0.15 + 1.0
+        ylims.append((lo - pad, hi + pad))
+    xlim = (float(snaps["t"].min()), float(snaps["t"].max()))
+    prefix = f"{title} — " if title else ""
+
+    fig, axes = plt.subplots(2, 2, figsize=(9, 7))
+    axflat = axes.ravel()
+
+    def render(step):
+        sub = snaps[snaps["step"] == step]
+        for ax, (col, label, h), ylim in zip(axflat, panels, ylims):
+            ax.clear()
+            ax.plot(sub["t"], sub[col], "C0")
+            if h is not None:
+                ax.axhline(h, color="k", linestyle="--", linewidth=0.8, alpha=0.7)
+            ax.axvline(train_T, color="0.3", linestyle=":")  # max train horizon
+            ax.set(xlim=xlim, ylim=ylim, xlabel="t", ylabel=label)
+        fig.suptitle(f"{prefix}training step {step}")
+        return []
+
+    anim = FuncAnimation(fig, render, frames=steps, blit=False)
+    html = anim.to_html5_video()
+    plt.close(fig)
+    return HTML(html)
+```
+
+## Baseline
+
+Default arguments ($g=-0.1$, $c=0.01$) with the test horizon extended to
+$T=49$ so the plot shows both the trained region and the extrapolation beyond it.
+`record_snapshots=True` keeps a per-step trajectory on the test grid for the
+training video below.
+
+```{python}
+results, frames = asset_pricing_sequential(
+    data_set=DataSettings(test_T=49),
+    record_snapshots=True,
+    verbose=False,
+)
+pd.Series(results).to_frame("value")
+```
+
+```{python}
+frames["test_df"].head()
+```
+
+The learned price tracks the fundamental closely inside the training horizon and
+the relative error stays near zero; both degrade gracefully as we extrapolate.
+
+```{python}
+plot_run(frames["test_df"], results["train_T"], "Baseline (g=-0.1, defaults, test_T=49)")
+plt.show()
+```
+
+Two diagnostics not covered by `plot_run`: the price bubble $\hat{p}(t) - p_f(t)$
+and the Euler (pricing) residual, both of which should sit on zero where the
+solution is accurate.
+
+```{python}
+test_df = frames["test_df"]
+train_T = results["train_T"]
+fig, (ax_b, ax_r) = plt.subplots(1, 2, figsize=(10, 4))
+ax_b.plot(test_df["t"], test_df["p_bubble"], "C0")
+ax_b.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_b.axvline(train_T, color="0.3", linestyle=":")
+ax_b.set(xlabel="t", ylabel="bubble", title=r"bubble $\hat{p}(t) - p_f(t)$")
+ax_r.plot(test_df["t"], test_df["euler_residual"], "C0")
+ax_r.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_r.axvline(train_T, color="0.3", linestyle=":")
+ax_r.set(xlabel="t", ylabel="pricing residual", title="Euler residual")
+fig.tight_layout()
+plt.show()
+```
+
+## Training video
+
+The snapshots recorded above (one block of test-grid rows per optimizer step) let
+us watch the learning dynamics converge.
+
+```{python}
+training_video(frames["snapshots"], results["train_T"], "Baseline")
+```
+
+## Experiment 2 — aggressive extrapolation
+
+Train only out to $t=9$ but evaluate to $t=17$: the network must extrapolate well
+beyond its training data. This is the paper's `g0_t_max_9` setting.
+
+```{python}
+results_x, frames_x = asset_pricing_sequential(
+    g=-0.1, c=0.01,
+    data_set=DataSettings(train_t_min=0, train_t_max=9, test_T=17),
+    verbose=False,
+)
+plot_run(frames_x["test_df"], results_x["train_T"], "Extrapolation (train_t_max=9, test_T=17)")
+plt.show()
+```
+
+```{python}
+pd.Series(results_x)[["test_abs_relative_price_error", "transversality_residual", "stopping_reason"]]
+```
+
+## Experiment 3 — positive growth + exponential rescaling
+
+With positive dividend growth ($g=0.02$, $c=0.0$) the fundamental price grows
+geometrically, so we give the network an exponential output rescaling whose rate
+it learns. This is the paper's `g_positive` setting.
+
+```{python}
+results_g, frames_g = asset_pricing_sequential(
+    g=0.02, c=0.0, output_rescaling="exponential",
+    data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=49),
+    record_snapshots=True,
+    verbose=False,
+)
+plot_run(frames_g["test_df"], results_g["train_T"], "Positive growth (g=0.02, exponential rescaling)")
+plt.show()
+```
+
+The learned growth rate should recover the true $g$:
+
+```{python}
+pd.Series({"true_g": results_g["g"], "learned_g": results_g["learned_g"], "rel_error": results_g["rescale_rel_error"]})
+```
+
+The training video for this run shows the exponential rescaling learning to lift
+the whole price path onto its geometric trend:
+
+```{python}
+training_video(frames_g["snapshots"], results_g["train_T"], "Positive growth")
+```

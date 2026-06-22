@@ -1,0 +1,69 @@
+---
+title: "Asset Pricing Sequential — Annotated"
+---
+
+> **Self-contained / annotated edition.** The
+> [driver notebook](asset_pricing_sequential.qmd) calls the top-level
+> `asset_pricing_sequential.py` solver. This version instead inlines the model,
+> hypothesis class, and optimizer next to the math, so the whole method reads
+> end-to-end without leaving the notebook.
+>
+> *Structure only for now: the inlined code and the math prose are filled in a
+> later pass — the section skeleton below marks where each piece goes.*
+
+## Setup
+
+```{python}
+import sys
+from pathlib import Path
+
+# Both quarto render and jupyter lab execute with cwd = notebooks/, so the
+# repo-root modules live one level up.
+sys.path.insert(0, str(Path.cwd().parent))
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+import imageio_ffmpeg
+from IPython.display import HTML
+
+matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+```
+
+## The asset-pricing problem
+
+*TODO: math prose — the pricing equation $p_t = y_t + \beta\,p_{t+1}$, the
+dividend process, the closed-form fundamental price $p_f(t)$, the bubble, and the
+transversality condition.*
+
+## Hypothesis class
+
+*TODO: inline the `SequentialPriceMLP` network and the output-rescaling options
+(`none` / `exponential` / `linear`), with notes on the inductive bias each
+encodes.*
+
+## Optimizer
+
+*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`) and the
+Euler/pricing residual that drives it.*
+
+## Solve
+
+*TODO: build the train/test time grids, run training, and collect per-step
+snapshots.*
+
+## Diagnostics
+
+*TODO: price vs. fundamental, relative error, bubble, and Euler residual — the
+same panels as the driver, here paired with the math each one checks.*
+
+## Experiments
+
+*TODO: aggressive extrapolation (`train_t_max=9`) and positive growth with
+exponential rescaling (`g=0.02`).*
+
+## Training video
+
+*TODO: animate the per-step snapshots and embed inline via
+`HTML(anim.to_html5_video())`.*
