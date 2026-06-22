@@ -23,20 +23,24 @@ script default (`True`); `num_attempts: 3`; per-attempt `max_train_time` 10 s (G
 
 `continuous_width_sweep.yaml` is a separate grid over width/steps (objective `test_euler_mean_abs`).
 
-Each config points `program:` at the multi-seed wrapper `wandb_sweep_wrapper.py` (repo root —
-the canonical copy; there is no `sweeps/` copy), which runs the solver over 11 replicable seeds
+Each config points `program:` at the multi-seed wrapper `sweeps/wandb_sweep_wrapper.py`
+(paths are relative to the repo root, where `wandb agent` is launched), which runs the solver over 11 replicable seeds
 and logs the median seed's results under plain keys plus the best seed's under `best_`. The HPO
 objective is the plain `train_time_success` key; `min_successful_seeds: 5` NaN-gates configs that
 fewer than 5/11 seeds solve, so Bayes skips them.
 
 ## Cluster venv
-`build_cluster_venv.sh` builds one shared `.venv-cluster` from the Alliance wheelhouse, always
-including the jax cuda12 plugin, so the same venv runs on both CPU and GPU nodes. Only `nlls-gram`
-comes from PyPI. Build once on a login node:
+`build_cluster_venv.sh [cpu|gpu]` builds a persistent venv from the Alliance wheelhouse
+(`--no-index`). `cpu` (default) builds `.venv-cpu` (jax on CPU, no cuda); `gpu` adds
+`module load cuda/cudnn` plus the jax cuda12 plugin wheels and builds `.venv-gpu` (runs on a
+GPU node, falls back to CPU elsewhere). Only `nlls-gram` is outside the wheelhouse — it is
+installed last with `--no-deps`. Build once on a login node:
 
-    sweeps/build_cluster_venv.sh
+    sweeps/build_cluster_venv.sh cpu   # -> .venv-cpu
+    sweeps/build_cluster_venv.sh gpu   # -> .venv-gpu
 
-At runtime the sbatch loads `python/3.12 cuda/12.9 cudnn/9.13.1.26` before activating the venv.
+The sweeps use **`.venv-gpu`**: at runtime the sbatch loads `python/3.12 cuda/12.9
+cudnn/9.13.1.26` before activating it.
 
 ## Launching on Fir
 1. `rsync` the repo to `/scratch/$USER/spooky/` and build the venv (above).

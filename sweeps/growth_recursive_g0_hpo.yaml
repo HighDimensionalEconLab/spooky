@@ -8,7 +8,7 @@
 # never on the baseline-referenced policy error), so a config can only win by
 # reaching the required precision faster. float64 on CPU; config-level support gated
 # by min_successful_seeds=5. Bayes runs until walltime.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

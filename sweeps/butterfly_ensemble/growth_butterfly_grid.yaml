@@ -1,7 +1,4 @@
-# PRODUCTION butterfly basin grid sweep `growth_butterfly_grid_no_tvc` (NOT HPO).
-# Identical to growth_butterfly_grid.yaml but with NO TVC row in the training loss
-# (num_train_tvc_trajectories=0) -- isolates the transversality inductive bias's
-# effect on basin selection. The TVC is still MONITORED (validation/test).
+# PRODUCTION butterfly basin grid sweep `growth_butterfly_grid` (NOT HPO).
 # A wandb GRID over k_0 (50 points, dense across both basins / the kink k_thr=1.953)
 # x seed (50), one seed per call via wandb_sweep_wrapper.py with num_seeds=1 (so the
 # wrapper's median == best == the single run). Fixed at the best-known basin-robust
@@ -9,10 +6,10 @@
 # three mutually-exclusive outcomes (correct / false_positive / failed) for one
 # (k_0, seed). Fill it with many CPU agents on a cluster (the grid is finite, so
 # agents exit when it is exhausted), then
-# figures/growth_recursive_butterfly_basin_figure.py reads the runs back via the
+# sweeps/butterfly_ensemble/growth_recursive_butterfly_basin_figure.py reads the runs back via the
 # wandb API to plot P(correct)/P(false positive)/P(failed) vs k_0. 50x50 = 2500 runs.
-name: growth_butterfly_grid_no_tvc
-program: wandb_sweep_wrapper.py
+name: growth_butterfly_grid
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: grid
 metric:
@@ -25,7 +22,7 @@ command:
   - ${args}
 parameters:
   # --- wrapper: run the per-point worker once per (k_0, starting_seed) ---
-  sweep_settings.script:        {value: figures/growth_recursive_butterfly_point.py}
+  sweep_settings.script:        {value: sweeps/butterfly_ensemble/growth_recursive_butterfly_point.py}
   sweep_settings.function_name: {value: butterfly_point}
   sweep_settings.sort_criteria: {value: correct}
   sweep_settings.num_seeds:     {value: 1}
@@ -41,9 +38,9 @@ parameters:
   mlp_depth:   {value: 4}
   data_set.train_T:                          {value: 30}
   data_set.train_tvc_T:                      {value: 200}
-  data_set.num_train_tvc_trajectories:       {value: 0}    # NO TVC row in the loss (Euler-only)
+  data_set.num_train_tvc_trajectories:       {value: 1}    # TVC row IN the loss
   opt_set.num_attempts:                      {value: 5}
-  opt_set.tvc_penalty:                       {value: 4.0}  # unused (no TVC row)
+  opt_set.tvc_penalty:                       {value: 4.0}
   opt_set.test_euler_mean_abs_threshold:     {value: 3.0e-5}
   opt_set.transversality_residual_threshold: {value: 1.0e-6}
   opt_set.val_loss_threshold:                {value: 1.0e-9}

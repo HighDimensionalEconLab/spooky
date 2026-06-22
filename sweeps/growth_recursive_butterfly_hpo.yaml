@@ -10,7 +10,7 @@
 # never on the baseline policy error), so a config wins only by reaching that
 # precision faster. float64 CPU; support gated by min_successful_seeds=5 (accepting
 # that butterfly restarts often).
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

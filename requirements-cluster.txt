@@ -1,7 +1,0 @@
-# Unpinned deps for cluster sweep agents installable with --no-index from clusters such as the Digital Alliance wheelhouse.
-# jaxlib/numpy come via jax; jsonargparse extras are deliberately
-# omitted (not all extras have wheels, and the resolver backtracks badly).
-jax
-flax
-wandb
-jsonargparse

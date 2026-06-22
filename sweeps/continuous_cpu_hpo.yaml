@@ -4,7 +4,7 @@
 # acceptance bars matched to float64, a 15 s per-attempt cap, and narrower width axis.
 # Config-level support gated by min_successful_seeds=5. geodesic_acceleration inherits
 # the script default (True). Bayes runs until walltime.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

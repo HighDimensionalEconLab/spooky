@@ -17,7 +17,7 @@ import numpy as np
 # argument (name set by --sweep_settings.seed_param).
 #
 # Usage:
-#   python wandb_sweep_wrapper.py \
+#   python sweeps/wandb_sweep_wrapper.py \
 #       --sweep_settings.script=stochastic_growth_rl.py \
 #       --sweep_settings.sort_criteria=test_abs_rel_error \
 #       --sweep_settings.num_seeds=5 \

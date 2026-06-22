@@ -13,15 +13,6 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
-# Deterministic sequence-space asset-pricing solver. The network maps t -> p_t
-# directly. The "data" are the fixed integer pricing-equation times with their
-# dividends y_t and the closed-form fundamental price p_f (p_f is carried only for
-# diagnostics, never used in training), held as plain {"t", "y", "p_f"} dicts.
-# There are no minibatches and no regenerated data; an epoch is just an
-# early-stopping check after train_steps_per_epoch full-residual optimizer
-# updates. The hypothesis class is configurable so the upstream FlexibleSequential
-# experiments (activation, bias, output rescaling) are reachable by flags.
-
 ACTIVATIONS = {
     "tanh": jnp.tanh,
     "silu": nnx.silu,
@@ -42,27 +33,25 @@ class Params:
 
 
 def y(t, p):
-    # dividends y_t: y_0 + c t for g=0, else y_bar + (1+g)^t (y_0 - y_bar) with
-    # y_bar = -c/g (the cond's unused branch may be inf at g=0; it is discarded).
     t = jnp.asarray(t)
+    y_bar = -p.c / p.g
     return jax.lax.cond(
         jnp.abs(p.g) < 1e-12,
         lambda _: p.y_0 + p.c * t,
-        lambda _: -p.c / p.g + (1.0 + p.g) ** t * (p.y_0 - -p.c / p.g),
+        lambda _: y_bar + (1.0 + p.g) ** t * (p.y_0 - y_bar),
         None,
     )
 
 
-def euler_residual(model, data, beta):
+def euler_residual(model, data, p):
     return (
-        data["y"] + beta * jax.vmap(model)(data["t"] + 1.0) - jax.vmap(model)(data["t"])
+        data["y"]
+        + p.beta * jax.vmap(model)(data["t"] + 1.0)
+        - jax.vmap(model)(data["t"])
     )
 
 
 def snapshot(data, model, p, step=None):
-    # Price p_t over the data plus diagnostics (bubble, relative error, Euler
-    # residual). Used for the final train/test frames (step=None) and, with step
-    # set, for one training-step snapshot.
     p_t = jax.vmap(model)(data["t"])
     p_next = jax.vmap(model)(data["t"] + 1.0)
     residual = data["y"] + p.beta * p_next - p_t
@@ -232,6 +221,7 @@ def asset_pricing_sequential(
     opt_set: OptimizerSettings = OptimizerSettings(),
     verbose: bool = True,
     record_snapshots: bool = False,
+    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -270,9 +260,6 @@ def asset_pricing_sequential(
             rngs=rngs,
         )
 
-    # Static graph structure (architecture is identical across attempts). The
-    # Levenberg-Marquardt solver optimizes a flat parameter pytree, so it needs
-    # this to rebuild a model via nnx.merge(graphdef, params).
     graphdef = nnx.split(make_model(nnx.Rngs(0)), nnx.Param)[0]
     accepted = False
 
@@ -297,11 +284,9 @@ def asset_pricing_sequential(
         @nnx.jit
         def train_step(model, optimizer):
             def loss_fn(m):
-                return jnp.mean(euler_residual(m, train_data, p.beta) ** 2)
+                return jnp.mean(euler_residual(m, train_data, p) ** 2)
 
             if is_lbfgs:
-                # LBFGS line search re-evaluates the loss at trial params, so it
-                # needs a value_fn over the parameter state, not the live model.
                 gdef = nnx.graphdef(model)
 
                 def loss_state(state):
@@ -316,11 +301,13 @@ def asset_pricing_sequential(
                 optimizer.update(model, grads)
             return loss
 
-        warm_model = make_model(nnx.Rngs(seed))
-        warm_opt = nnx.Optimizer(warm_model, tx, wrt=nnx.Param)
-        compile_start = time.perf_counter()
-        jax.block_until_ready(train_step(warm_model, warm_opt))
-        compile_time = time.perf_counter() - compile_start
+        compile_time = np.nan
+        if measure_compilation:
+            warm_model = make_model(nnx.Rngs(seed))
+            warm_opt = nnx.Optimizer(warm_model, tx, wrt=nnx.Param)
+            compile_start = time.perf_counter()
+            jax.block_until_ready(train_step(warm_model, warm_opt))
+            compile_time = time.perf_counter() - compile_start
 
         for attempt in range(1, opt_set.num_attempts + 1):
             model = make_model(rngs)
@@ -341,7 +328,7 @@ def asset_pricing_sequential(
                 train_loss = float(loss)
                 if verbose:
                     print(
-                        f"attempt {attempt}, epoch {epoch}: train_mse={train_loss:.3e}"
+                        f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e}"
                     )
                 reason = stop_reason(
                     train_loss,
@@ -360,8 +347,8 @@ def asset_pricing_sequential(
     else:
 
         def residual_fn(params, data):
-            r = euler_residual(nnx.merge(graphdef, params), data, p.beta)
-            return r / jnp.sqrt(r.size)  # sum of squares == mean squared residual
+            r = euler_residual(nnx.merge(graphdef, params), data, p)
+            return r / jnp.sqrt(r.size)
 
         solver = UnderdeterminedLevenbergMarquardt(
             residual_fn,
@@ -378,10 +365,12 @@ def asset_pricing_sequential(
         def train_step(params, lm_state):
             return solver.update(params, lm_state, train_data)
 
-        warm_params = nnx.split(make_model(nnx.Rngs(seed)), nnx.Param)[1]
-        compile_start = time.perf_counter()
-        jax.block_until_ready(train_step(warm_params, solver.init(dtype)))
-        compile_time = time.perf_counter() - compile_start
+        compile_time = np.nan
+        if measure_compilation:
+            warm_params = nnx.split(make_model(nnx.Rngs(seed)), nnx.Param)[1]
+            compile_start = time.perf_counter()
+            jax.block_until_ready(train_step(warm_params, solver.init(dtype)))
+            compile_time = time.perf_counter() - compile_start
 
         for attempt in range(1, opt_set.num_attempts + 1):
             model = make_model(rngs)
@@ -409,7 +398,7 @@ def asset_pricing_sequential(
                     train_loss = float(info.loss_old)
                 if verbose:
                     print(
-                        f"attempt {attempt}, epoch {epoch}: train_ssq={train_loss:.3e} "
+                        f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
                         f"damping={float(lm_state.damping):.1e}"
                     )
                 reason = stop_reason(
@@ -435,8 +424,6 @@ def asset_pricing_sequential(
     test_abs_relative_price_error = float(test_df["p_abs_rel_error"].mean())
     bubble_mse = float((test_df["p_bubble"] ** 2).mean())
 
-    # Interpolation region: the contiguous test points up to the training horizon
-    # (training starts at t=0), i.e. no extrapolation beyond the data.
     train_T = int(np.asarray(t_train)[-1])
     interp = test_df[test_df["t"] <= train_T]
     interpolation_euler_mean_abs = float(interp["euler_residual"].abs().mean())
@@ -478,8 +465,6 @@ def asset_pricing_sequential(
         "H_1": float(jax.device_get(p.H[1])),
     }
     if output_rescaling == "exponential":
-        # exp(w t) rescaling learns w ~ log(1+g); report the implied growth and
-        # its relative error vs the true g (for the learned-g histogram/figures).
         w = float(model.rescale_weight.value)
         results["rescale_weight"] = w
         results["learned_g"] = float(np.expm1(w))

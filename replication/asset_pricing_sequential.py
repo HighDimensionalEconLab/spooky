@@ -3,64 +3,53 @@ from __future__ import annotations
 import jsonargparse
 
 import asset_pricing_sequential
-from replication.utilities import ensemble, save_experiment
+from replication.utilities import enable_compilation_cache, ensemble, save_experiment
 
-# Upstream FlexibleSequential architecture, shared by every experiment.
-COMMON = dict(
-    beta=0.9,
-    y_0=0.08,
-    mlp_depth=4,
-    mlp_width=128,
-    hidden_activation="tanh",
-    last_activation="softplus",
-    hidden_bias=True,
-    last_bias=True,
-)
-
-# case -> optimizer, precision, output dir
-CASES = {
-    "float64": dict(optimizer="gram-lm", use_float64=True, output_dir=".results"),
-    "float32": dict(
-        optimizer="gram-lm", use_float64=False, output_dir=".results_float32"
-    ),
-    "old": dict(optimizer="lbfgs", use_float64=False, output_dir="results_old"),
-}
+enable_compilation_cache()
 
 
-def run(case: str = "float64", n_seeds: int = 100, verbose: bool = False):
-    spec = CASES[case]
-    use_float64 = spec["use_float64"]
-    output_dir = spec["output_dir"]
-    # Stopping tolerance: tight in float64, looser in float32 (float32 squared-
-    # residual floor is ~1e-7; the old/lbfgs case is float32 -> 1e-7, upstream).
+def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
+    output_dir = ".results" if use_float64 else ".results_float32"
     train_loss_threshold = 1e-12 if use_float64 else 1e-7
-    opt_set = dict(
-        optimizer=spec["optimizer"],
-        train_loss_threshold=train_loss_threshold,
-        max_epochs=200,
-        max_train_time=60.0,
+    common = dict(
+        beta=0.9,
+        y_0=0.08,
+        mlp_depth=4,
+        mlp_width=128,
+        hidden_activation="tanh",
+        last_activation="softplus",
+        hidden_bias=True,
+        last_bias=True,
+        use_float64=use_float64,
+        verbose=verbose,
+        measure_compilation=False,
+        opt_set=dict(
+            train_loss_threshold=train_loss_threshold,
+            max_epochs=200,
+            max_train_time=60.0,
+        ),
     )
     meta = dict(
-        case=case,
-        optimizer=spec["optimizer"],
         use_float64=use_float64,
         train_loss_threshold=train_loss_threshold,
         n_seeds=n_seeds,
     )
 
     def go(name, **experiment):
-        options = {
-            **COMMON,
-            **experiment,
-            "use_float64": use_float64,
-            "verbose": verbose,
-            "opt_set": opt_set,
-        }
-        print(f"[{case}] {name}: {n_seeds} seeds -> {output_dir}/")
+        print(f"{name}: {n_seeds} seeds -> {output_dir}/")
         results_df, frames = ensemble(
-            asset_pricing_sequential.asset_pricing_sequential, n_seeds, options=options
+            asset_pricing_sequential.asset_pricing_sequential,
+            n_seeds,
+            options={**common, **experiment},
         )
-        save_experiment(name, results_df, frames, output_dir, meta)
+        save_experiment(
+            name,
+            results_df,
+            frames,
+            output_dir,
+            meta,
+            prefix="asset_pricing_sequential",
+        )
 
     # g = -0.1 (price reaches a steady state), dense training grid
     go(

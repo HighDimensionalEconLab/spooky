@@ -7,7 +7,7 @@
 # / too-slow low-lr configs. Same objective + LM acceptance gates as the wide sweep;
 # num_seeds=1 (median==best); adam path early-stops at the acceptance bar (0.7x
 # margin) so train_time is the true time-to-solve. 1200 s per-run cap.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

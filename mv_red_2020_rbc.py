@@ -249,6 +249,10 @@ def summary_rollout(label, state_0, exo, model, p):
     alloc = jax.vmap(
         jax.vmap(calculate_allocations, in_axes=(0, 0, None)), in_axes=(0, 0, None)
     )(traj, policy, p)
+    bond_res, cap_res = jax.vmap(
+        jax.vmap(euler_residuals, in_axes=(0, 0, None, None)),
+        in_axes=(0, 0, None, None),
+    )(traj, exo[:, :-1], model, p)
     arrays, s_idx_np = jax.device_get(
         (
             {
@@ -263,6 +267,8 @@ def summary_rollout(label, state_0, exo, model, p):
                 "mpk": p.gamma * alloc.y / traj[..., 0],
                 "k_next": alloc.x_next[..., 0],
                 "b_next": alloc.x_next[..., 1],
+                "euler_bond": bond_res,
+                "euler_cap": cap_res,
             },
             exo[:, :-1],
         )
@@ -493,6 +499,7 @@ def mv_red_2020_rbc(
     # If True, record every LM step's training rollout into a DataFrame (returned
     # in extras["trajectories"]) -- slow; leave False for HPO/timing.
     record_trajectories: bool = False,
+    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -669,6 +676,7 @@ def mv_red_2020_rbc(
                 yield e, t
 
         accepted = False
+        compile_time = np.nan
         validate = data_set.num_val_trajectories > 0
         for attempt in range(1, opt_set.num_attempts + 1):
             model = make_model(rngs)
@@ -682,30 +690,31 @@ def mv_red_2020_rbc(
             )
             epoch0_df = summary_rollout("epoch0", state_0_train, train_exo, model, p)
 
-            compile_start = time.time()
-            warm_e, warm_t = next(minibatches(train_exo, train_tvc_exo))
-            warmup = [adam_train_step(params, opt_state, warm_e, warm_t)]
-            if validate:
-                warmup.append(
-                    euler_mse_jit(
-                        state_0_val,
-                        simulate_markov_chain(
-                            s_0_val, p.P_cumsum, data_set.train_T, rngs
-                        ),
-                        model,
+            if measure_compilation:
+                compile_start = time.time()
+                warm_e, warm_t = next(minibatches(train_exo, train_tvc_exo))
+                warmup = [adam_train_step(params, opt_state, warm_e, warm_t)]
+                if validate:
+                    warmup.append(
+                        euler_mse_jit(
+                            state_0_val,
+                            simulate_markov_chain(
+                                s_0_val, p.P_cumsum, data_set.train_T, rngs
+                            ),
+                            model,
+                        )
                     )
-                )
-                warmup.append(
-                    tvc_jit(
-                        state_0_val_tvc,
-                        simulate_markov_chain(
-                            s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
-                        ),
-                        model,
+                    warmup.append(
+                        tvc_jit(
+                            state_0_val_tvc,
+                            simulate_markov_chain(
+                                s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                            ),
+                            model,
+                        )
                     )
-                )
-            jax.block_until_ready(tuple(warmup))
-            compile_time = time.time() - compile_start
+                jax.block_until_ready(tuple(warmup))
+                compile_time = time.time() - compile_start
 
             start_time = time.time()
             stopping_reason = "max_epochs"
@@ -826,6 +835,18 @@ def mv_red_2020_rbc(
                     model, state_0_test, test_exo, matlab_reference_dir, p
                 )
             )
+            q_matlab, lam_matlab = matlab_policy(
+                test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
+            )
+            eb_matlab, ec_matlab = matlab_euler_residuals(
+                test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
+            )
+            test_df = test_df.assign(
+                q_matlab=q_matlab,
+                lam_matlab=lam_matlab,
+                euler_bond_matlab=eb_matlab,
+                euler_cap_matlab=ec_matlab,
+            )
         df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
         if verbose:
             print("\nFinal results:")
@@ -835,6 +856,7 @@ def mv_red_2020_rbc(
             "model": model,
             "trajectories": None,
             "summary_trajectories": df_summary,
+            "test_df": test_df,
         }
 
     # Euler rows at the states of the policy's own rollout (/sqrt(n)), plus
@@ -958,6 +980,7 @@ def mv_red_2020_rbc(
         )
 
     accepted = False
+    compile_time = np.nan
     # With num_val_trajectories == 0 the per-epoch Euler/transversality validation
     # and early stopping are skipped: each attempt just resamples shocks and trains
     # the full max_epochs, then runs the same end-of-attempt acceptance/retry.
@@ -979,32 +1002,34 @@ def mv_red_2020_rbc(
         # survivor is the final attempt's); paired below with the trained ones.
         epoch0_df = summary_rollout("epoch0", state_0_train, batch[0], model, p)
 
-        # Warm up the jitted loop functions so train_time excludes compilation.
-        # Without validation only train_step runs in the loop; euler_metrics /
-        # tvc_residual then compile at the acceptance test, outside train_time.
-        compile_start = time.time()
-        warmup = [train_step(params, lm_state, batch)]
-        if validate:
-            warmup.append(
-                euler_metrics(
-                    state_0_val,
-                    simulate_markov_chain(s_0_val, p.P_cumsum, data_set.train_T, rngs),
-                    model,
-                    p,
+        # Warm up the jitted loop functions so train_time excludes compilation;
+        # skipped for ensembles (first real step compiles inline, compile_time NaN).
+        if measure_compilation:
+            compile_start = time.time()
+            warmup = [train_step(params, lm_state, batch)]
+            if validate:
+                warmup.append(
+                    euler_metrics(
+                        state_0_val,
+                        simulate_markov_chain(
+                            s_0_val, p.P_cumsum, data_set.train_T, rngs
+                        ),
+                        model,
+                        p,
+                    )
                 )
-            )
-            warmup.append(
-                tvc_residual(
-                    state_0_val_tvc,
-                    simulate_markov_chain(
-                        s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
-                    ),
-                    model,
-                    p,
+                warmup.append(
+                    tvc_residual(
+                        state_0_val_tvc,
+                        simulate_markov_chain(
+                            s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
+                        ),
+                        model,
+                        p,
+                    )
                 )
-            )
-        jax.block_until_ready(tuple(warmup))
-        compile_time = time.time() - compile_start
+            jax.block_until_ready(tuple(warmup))
+            compile_time = time.time() - compile_start
 
         # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime;
         # then, when validating, rebuild the model and test early stopping,
@@ -1125,15 +1150,23 @@ def mv_red_2020_rbc(
     # The reference solved the stochastic chain, so the comparison is only
     # meaningful in the stochastic case.
     if matlab_reference_dir and not deterministic:
-        # TODO: check parameters of our algorithm match the RED ones
         results.update(
             matlab_comparison(model, state_0_test, test_exo, matlab_reference_dir, p)
         )
+        q_matlab, lam_matlab = matlab_policy(
+            test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
+        )
+        eb_matlab, ec_matlab = matlab_euler_residuals(
+            test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
+        )
+        test_df = test_df.assign(
+            q_matlab=q_matlab,
+            lam_matlab=lam_matlab,
+            euler_bond_matlab=eb_matlab,
+            euler_cap_matlab=ec_matlab,
+        )
 
-    # The per-frame DataFrames were built in record_frame; concatenate them.
     df_trajectories = pd.concat(frames, ignore_index=True) if frames else None
-    # Always-on summary rollouts (untrained, trained-on-train, trained-on-test) of
-    # the final attempt, one labeled DataFrame for the figure scripts.
     df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
 
     if verbose:
@@ -1144,7 +1177,120 @@ def mv_red_2020_rbc(
         "model": model,
         "trajectories": df_trajectories,
         "summary_trajectories": df_summary,
+        "test_df": test_df,
     }
+
+
+# Bilinearly interpolated MATLAB reference policy (q, lambda) at each (k, b, s_idx),
+# NaN outside the grid. Vectorized numpy, for attaching reference columns to a saved
+# trajectory; the chain state index s_idx maps to a grid state by value.
+def matlab_policy(k_arr, b_arr, s_idx_arr, directory, p):
+    directory = Path(directory)
+    grids = np.load(directory / "grids.npz")
+    vals = np.load(directory / "values.npz")
+    k_grid, b_grid = grids["k_grid"], grids["b_grid"]
+    ref_states = np.stack(
+        [
+            np.log(grids["vProdGrid_python_order"]),
+            np.log(grids["vIntRateGrid_gross_python_order"] / p.R_bar),
+            np.log(grids["vPriceGrid_python_order"] / p.p_bar),
+        ],
+        axis=1,
+    )
+    match = np.array(
+        [
+            int(np.argmin(np.sum((ref_states - s) ** 2, axis=1)))
+            for s in np.asarray(p.states)
+        ]
+    )
+    q_grid, lam_grid = np.asarray(vals["q"]), np.asarray(vals["lambda_grid"])
+    kk, bb = np.asarray(k_arr, float), np.asarray(b_arr, float)
+    rows = match[np.asarray(s_idx_arr).astype(int)]
+    inside = (
+        (kk >= k_grid[0]) & (kk <= k_grid[-1]) & (bb >= b_grid[0]) & (bb <= b_grid[-1])
+    )
+    fk = np.clip((kk - k_grid[0]) / (k_grid[1] - k_grid[0]), 0.0, len(k_grid) - 1.001)
+    fb = np.clip((bb - b_grid[0]) / (b_grid[1] - b_grid[0]), 0.0, len(b_grid) - 1.001)
+    i, j = np.floor(fk).astype(int), np.floor(fb).astype(int)
+    wk, wb = fk - i, fb - j
+    n = np.arange(len(kk))
+
+    def interp(grid):
+        g = grid[rows]
+        return (
+            (1 - wk) * (1 - wb) * g[n, i, j]
+            + wk * (1 - wb) * g[n, i + 1, j]
+            + (1 - wk) * wb * g[n, i, j + 1]
+            + wk * wb * g[n, i + 1, j + 1]
+        )
+
+    return np.where(inside, interp(q_grid), np.nan), np.where(
+        inside, interp(lam_grid), np.nan
+    )
+
+
+# Bond and capital Euler residuals of the MATLAB reference policy itself, evaluated
+# at each visited (k, b, s_idx) under the same residual code as our own policy (the
+# reference policy is the bilinearly interpolated q/lambda grid, queried at the
+# current state and every successor exo node). NaN outside the grid. This lets the
+# figures/analysis compare our residuals against the reference's at the same states.
+def matlab_euler_residuals(k_arr, b_arr, s_idx_arr, directory, p):
+    directory = Path(directory)
+    grids = np.load(directory / "grids.npz")
+    vals = np.load(directory / "values.npz")
+    k_grid, b_grid = grids["k_grid"], grids["b_grid"]
+    ref_states = np.stack(
+        [
+            np.log(grids["vProdGrid_python_order"]),
+            np.log(grids["vIntRateGrid_gross_python_order"] / p.R_bar),
+            np.log(grids["vPriceGrid_python_order"] / p.p_bar),
+        ],
+        axis=1,
+    )
+    states_np = np.asarray(p.states)
+    match = [int(np.argmin(np.sum((ref_states - s) ** 2, axis=1))) for s in states_np]
+    if not np.allclose(ref_states[match], states_np, atol=1e-8):
+        raise ValueError("export grid states do not match the Markov chain states")
+    q_grid = jnp.asarray(vals["q"])
+    lam_grid = jnp.asarray(vals["lambda_grid"])
+    kg, bg = jnp.asarray(k_grid), jnp.asarray(b_grid)
+    ref_states_j = jnp.asarray(ref_states)
+
+    def interp(grid2d, kk, bb):
+        fk = jnp.clip((kk - kg[0]) / (kg[1] - kg[0]), 0.0, len(kg) - 1.001)
+        fb = jnp.clip((bb - bg[0]) / (bg[1] - bg[0]), 0.0, len(bg) - 1.001)
+        i, j = jnp.floor(fk).astype(int), jnp.floor(fb).astype(int)
+        wk, wb = fk - i, fb - j
+        return (
+            (1 - wk) * (1 - wb) * grid2d[i, j]
+            + wk * (1 - wb) * grid2d[i + 1, j]
+            + (1 - wk) * wb * grid2d[i, j + 1]
+            + wk * wb * grid2d[i + 1, j + 1]
+        )
+
+    def ref_policy(state):
+        ee = state[2:5]
+        s = jnp.argmin(jnp.sum((ref_states_j - ee) ** 2, axis=1))
+        return jnp.array(
+            [
+                interp(q_grid[s], state[0], state[1]),
+                interp(lam_grid[s], state[0], state[1]),
+            ]
+        )
+
+    kk, bb = np.asarray(k_arr, float), np.asarray(b_arr, float)
+    s_idx = np.asarray(s_idx_arr).astype(int)
+    states = jnp.concatenate(
+        [jnp.stack([jnp.asarray(kk), jnp.asarray(bb)], axis=1), p.states[s_idx]], axis=1
+    )
+    bond, cap = jax.vmap(euler_residuals, in_axes=(0, 0, None, None))(
+        states, jnp.asarray(s_idx), ref_policy, p
+    )
+    bond, cap = np.asarray(bond), np.asarray(cap)
+    inside = (
+        (kk >= k_grid[0]) & (kk <= k_grid[-1]) & (bb >= b_grid[0]) & (bb <= b_grid[-1])
+    )
+    return np.where(inside, bond, np.nan), np.where(inside, cap, np.nan)
 
 
 # Comparison against the MATLAB FiPIT reference at the visited test states:

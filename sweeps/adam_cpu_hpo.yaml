@@ -11,7 +11,7 @@
 # max_epochs is a loose ceiling the cap binds first. Adam loss =
 # mean-squared Euler residual + tvc_weight * mini-batched transversality MSE (Euler and
 # TVC trajectories permuted once/epoch, random per-batch subset of the TVC rollouts).
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

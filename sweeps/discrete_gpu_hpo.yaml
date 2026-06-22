@@ -4,7 +4,7 @@
 # the solver (test_euler_mean_abs < 1e-4 AND transversality < 1e-6). Config-level support
 # is gated by min_successful_seeds=5. geodesic_acceleration inherits the script default
 # (True); regularization and fletcher diagonals stay at defaults. Bayes runs until walltime.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

@@ -6,6 +6,7 @@ __pycache__/
 
 # Virtual environments (uv.lock is committed; .venv is not)
 .venv/
+.venv-*/
 
 # Tooling caches
 .pytest_cache/
@@ -24,3 +25,6 @@ results_old/
 
 # OS
 .DS_Store
+
+# JAX persistent compilation cache
+.jax_cache/

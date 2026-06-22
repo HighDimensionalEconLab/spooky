@@ -6,7 +6,7 @@
 # succeed. geodesic_acceleration inherits the script default (True); regularization and
 # fletcher diagonals stay at defaults. Bayes does not self-terminate; agents run until
 # walltime.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: bayes
 metric:

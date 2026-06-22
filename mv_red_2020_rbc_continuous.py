@@ -238,6 +238,10 @@ def summary_rollout(label, state_0, exo, model, p):
     alloc = jax.vmap(
         jax.vmap(calculate_allocations, in_axes=(0, 0, None)), in_axes=(0, 0, None)
     )(traj, policy, p)
+    bond_res, cap_res = jax.vmap(
+        jax.vmap(euler_residuals_continuous, in_axes=(0, None, None)),
+        in_axes=(0, None, None),
+    )(traj, model, p)
     arrays = jax.device_get(
         {
             "k": traj[..., 0],
@@ -251,6 +255,8 @@ def summary_rollout(label, state_0, exo, model, p):
             "mpk": p.gamma * alloc.y / traj[..., 0],
             "k_next": alloc.x_next[..., 0],
             "b_next": alloc.x_next[..., 1],
+            "euler_bond": bond_res,
+            "euler_cap": cap_res,
         }
     )
     n_traj, T = arrays["k"].shape
@@ -531,6 +537,7 @@ def mv_red_2020_rbc_continuous(
     # If True, record every LM step's training rollout into a DataFrame (returned
     # in extras["trajectories"]) -- slow; leave False for HPO/timing.
     record_trajectories: bool = False,
+    measure_compilation: bool = True,
 ):
     # float32 is the default: the gram-LM still drives the log-form residuals to
     # the float32 floor, several times faster than float64; the acceptance and
@@ -745,6 +752,7 @@ def mv_red_2020_rbc_continuous(
         )
 
     accepted = False
+    compile_time = np.nan
     # With num_val_trajectories == 0 the per-epoch Euler/transversality validation
     # and early stopping are skipped: each attempt just resamples shocks and trains
     # the full max_epochs, then runs the same end-of-attempt acceptance/retry.
@@ -763,32 +771,32 @@ def mv_red_2020_rbc_continuous(
         # survivor is the final attempt's); paired below with the trained ones.
         epoch0_df = summary_rollout("epoch0", state_0_train, batch[0], model, p)
 
-        # Warm up the jitted loop functions so train_time excludes compilation.
-        # Without validation only train_step runs in the loop; euler_metrics /
-        # tvc_residual then compile at the acceptance test, outside train_time.
-        compile_start = time.time()
-        warmup = [train_step(params, lm_state, batch)]
-        if validate:
-            warmup.append(
-                euler_metrics(
-                    state_0_val,
-                    simulate_exo(exo_0_val, p.rho, L_shock, data_set.train_T, rngs),
-                    model,
-                    p,
+        # Warm up the jitted loop functions so train_time excludes compilation;
+        # skipped for ensembles (first real step compiles inline, compile_time NaN).
+        if measure_compilation:
+            compile_start = time.time()
+            warmup = [train_step(params, lm_state, batch)]
+            if validate:
+                warmup.append(
+                    euler_metrics(
+                        state_0_val,
+                        simulate_exo(exo_0_val, p.rho, L_shock, data_set.train_T, rngs),
+                        model,
+                        p,
+                    )
                 )
-            )
-            warmup.append(
-                tvc_residual(
-                    state_0_val_tvc,
-                    simulate_exo(
-                        exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
-                    ),
-                    model,
-                    p,
+                warmup.append(
+                    tvc_residual(
+                        state_0_val_tvc,
+                        simulate_exo(
+                            exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
+                        ),
+                        model,
+                        p,
+                    )
                 )
-            )
-        jax.block_until_ready(tuple(warmup))
-        compile_time = time.time() - compile_start
+            jax.block_until_ready(tuple(warmup))
+            compile_time = time.time() - compile_start
 
         # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime;
         # then, when validating, rebuild the model and test early stopping,
@@ -920,6 +928,7 @@ def mv_red_2020_rbc_continuous(
         "model": model,
         "trajectories": df_trajectories,
         "summary_trajectories": df_summary,
+        "test_df": test_df,
     }
 
 

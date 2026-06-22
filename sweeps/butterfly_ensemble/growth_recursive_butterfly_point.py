@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import jsonargparse
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))  # import the root-level solver module
 
 from growth_recursive import (  # noqa: E402
@@ -23,7 +23,7 @@ from growth_recursive import (  # noqa: E402
 # is low if k_0 < k_thr else high. Returns the three mutually-exclusive outcomes
 # (correct / false_positive / failed) for one run. Driven by wandb_sweep_wrapper.py
 # with num_seeds=1 (median = the single run); a wandb GRID sweep fans k_0 x seed out
-# over cluster agents, and figures/growth_recursive_butterfly_basin_figure.py reads
+# over cluster agents, and sweeps/butterfly_ensemble/growth_recursive_butterfly_basin_figure.py reads
 # the runs back to plot P(.) vs k_0. Nothing is optimized -- every grid point is data.
 
 

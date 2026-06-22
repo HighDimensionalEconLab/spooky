@@ -2,7 +2,7 @@
 # default train_steps_per_epoch=16 (a bit smaller / a bit bigger), varying train and
 # tvc trajectory counts. 11 seeds/trial, 5 retries, 90s/attempt, high max_epochs
 # (runtime-killed). CPU (float32).  36 grid points.
-program: wandb_sweep_wrapper.py
+program: sweeps/wandb_sweep_wrapper.py
 project: spooky
 method: grid
 metric:

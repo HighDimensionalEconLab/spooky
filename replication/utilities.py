@@ -2,22 +2,29 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 
 import jsonargparse
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+from mpl_toolkits.axes_grid1.inset_locator import mark_inset, zoomed_inset_axes
+from scipy.stats import gaussian_kde
+
+QUANTILES = [0.1, 0.5, 0.9]
+
+
+def enable_compilation_cache(path=".jax_cache"):
+    # Must run before the first jax compilation; low thresholds force caching of
+    # our sub-second compiles, which the defaults skip.
+    import jax
+
+    jax.config.update("jax_compilation_cache_dir", path)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
 
 def ensemble(func, n_seeds, start_seed=0, options=None):
-    # Run `func` (a jsonargparse-compatible experiment returning (results_dict,
-    # extra_dict)) over the seeds start_seed .. start_seed + n_seeds - 1, forcing
-    # an explicit seed into each call so the ensemble is reproducible. `options`
-    # is a JSON-compatible dict of overrides (nested dataclass args allowed).
-    #
-    # Returns:
-    #   results_df: one row per seed (seeds 0.. for the default start_seed) with
-    #               the scalar results plus a "seed" column.
-    #   frames:     dict mapping each DataFrame key in extra_dict to the per-seed
-    #               frames concatenated, with a "seed" column added.
     options = options or {}
     parser = jsonargparse.ArgumentParser(exit_on_error=False)
     parser.add_function_arguments(func)
@@ -26,7 +33,7 @@ def ensemble(func, n_seeds, start_seed=0, options=None):
     frames: dict[str, list[pd.DataFrame]] = {}
     for seed in range(start_seed, start_seed + n_seeds):
         cfg = parser.parse_object({**options, "seed": seed})
-        results, extra = func(**parser.instantiate(cfg).as_dict())
+        results, extra = func(**parser.instantiate_classes(cfg).as_dict())
         rows.append({**results, "seed": seed})
         for key, value in extra.items():
             if isinstance(value, pd.DataFrame):
@@ -38,8 +45,6 @@ def ensemble(func, n_seeds, start_seed=0, options=None):
 
 
 def summary_stats(series):
-    # median / mean / std / 10th / 90th percentile across seeds (q10..q90 is the
-    # "chain width" reported in the paper).
     return {
         "median": float(series.median()),
         "mean": float(series.mean()),
@@ -49,44 +54,104 @@ def summary_stats(series):
     }
 
 
-# Per-seed result columns aggregated into the experiment JSON (those present are used).
-SUMMARY_METRICS = [
-    "interpolation_abs_relative_price_error",
-    "test_abs_relative_price_error",
-    "interpolation_euler_mean_abs",
-    "test_euler_mean_abs",
-    "interpolation_bubble_mse",
-    "bubble_mse",
-    "transversality_residual",
-    "epochs",
-    "train_time",
-    "learned_g",
-    "rescale_weight",
-    "rescale_rel_error",
-    "rescale_bias",
-]
-
-
-def save_experiment(name, results_df, frames, output_dir, meta):
-    # Write the per-seed dataframes as parquet and a JSON of the scalar summary
-    # statistics (the paper numbers + stopping criteria). All files are named
-    # asset_pricing_sequential_<name>* so they sort together.
+def save_experiment(
+    name, results_df, frames, output_dir, meta, prefix="asset_pricing_sequential"
+):
     out = pathlib.Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    prefix = f"asset_pricing_sequential_{name}"
-    results_df.to_parquet(out / f"{prefix}_results.parquet")
+    stem = f"{prefix}_{name}"
+    results_df.to_parquet(out / f"{stem}_results.parquet")
     for key, df in frames.items():
-        df.to_parquet(out / f"{prefix}_{key}.parquet")
+        df.to_parquet(out / f"{stem}_{key}.parquet")
 
+    numeric = results_df.select_dtypes("number").drop(columns=["seed"], errors="ignore")
     scalars = {
         "experiment": name,
         **meta,
         "n_accepted": int(results_df["solution_accepted"].sum()),
         "frac_accepted": float(results_df["solution_accepted"].mean()),
-        **{
-            m: summary_stats(results_df[m])
-            for m in SUMMARY_METRICS
-            if m in results_df.columns
-        },
+        **{col: summary_stats(results_df[col]) for col in numeric.columns},
     }
-    (out / f"{prefix}.json").write_text(json.dumps(scalars, indent=2))
+    (out / f"{stem}.json").write_text(json.dumps(scalars, indent=2))
+
+
+def write_summary(output_dir, prefix):
+    out = pathlib.Path(output_dir)
+    summary = {}
+    for jf in sorted(out.glob(f"{prefix}_*.json")):
+        if jf.name == f"{prefix}_summary.json":
+            continue
+        d = json.loads(jf.read_text())
+        summary[d["experiment"]] = d
+    (out / f"{prefix}_summary.json").write_text(json.dumps(summary, indent=2))
+
+
+def style(figsize=(10, 4.5), fontsize=12, ticksize=14):
+    plt.rcParams.update(
+        {
+            "text.usetex": shutil.which("latex") is not None,
+            "font.family": "serif",
+            "figure.figsize": figsize,
+            "figure.dpi": 80,
+            "figure.edgecolor": "k",
+            "font.size": fontsize,
+            "axes.labelsize": fontsize,
+            "axes.titlesize": fontsize,
+            "xtick.labelsize": ticksize,
+            "ytick.labelsize": ticksize,
+        }
+    )
+
+
+def dedup_legend(ax, **kw):
+    handles, labels = ax.get_legend_handles_labels()
+    by = dict(zip(labels, handles))
+    ax.legend(by.values(), by.keys(), **kw)
+
+
+def zoom_inset(ax, x0, x1, center, lines, width_frac, bbox):
+    ave = 0.5 * (center.loc[x0] + center.loc[x1])
+    w = width_frac * ave
+    axins = zoomed_inset_axes(
+        ax, 4, loc="upper center", bbox_to_anchor=bbox, bbox_transform=ax.transAxes
+    )
+    for series, kw in lines:
+        axins.plot(series, **kw)
+    axins.set_xlim(x0, x1)
+    axins.set_ylim(ave - w, ave + w)
+    axins.xaxis.tick_top()
+    axins.tick_params(
+        axis="x", which="both", bottom=False, top=False, labelbottom=False
+    )
+    axins.tick_params(axis="y", labelsize=8)
+    mark_inset(ax, axins, loc1=1, loc2=3, linewidth=0.7, ls="--", ec="0.5")
+
+
+def fig_g_histogram(results_df, path):
+    w = results_df["rescale_weight"]
+    g = float(results_df["g"].iloc[0])
+    style()
+    plt.hist(np.expm1(w), weights=np.ones(len(w)) / len(w), alpha=0.75)
+    plt.vlines(g, ymin=0.0, ymax=0.4, colors="red", linestyles="dashed")
+    plt.ylim([0.0, 0.5])
+    plt.title(r"$g$ approximation: $\hat{g}$")
+    plt.xlabel(r"$\hat{g}$")
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close()
+
+
+def fig_g_pp_error(results_df, path):
+    g = float(results_df["g"].iloc[0])
+    g_hat = np.expm1(results_df["rescale_weight"].to_numpy())
+    diff = g_hat - g
+    pad = 0.15 * (diff.max() - diff.min())
+    xs = np.linspace(diff.min() - pad, diff.max() + pad, 300)
+    style()
+    plt.plot(xs, gaussian_kde(diff)(xs), "C0", linewidth=1.8)
+    plt.axvline(0.0, color="red", linestyle="dashed")
+    plt.title(r"$g$ approximation error")
+    plt.xlabel(r"$\hat{g} - g$")
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close()

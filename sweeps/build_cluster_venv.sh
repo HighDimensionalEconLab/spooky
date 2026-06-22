@@ -1,36 +1,50 @@
 #!/bin/bash
-# One-time, login-node build of a persistent Alliance-wheelhouse venv for the
-# wandb sweeps. A single venv serves both CPU and GPU nodes: the jax cuda12
-# plugin is always installed, so jax runs on an H100 when the node has one and
-# falls back to CPU otherwise. One shared env lets concurrent CPU and GPU jobs
-# reuse it. Re-run to rebuild (it removes the venv first).
+# One-time, login-node build of a persistent Alliance-wheelhouse venv.
+#   Usage: sweeps/build_cluster_venv.sh [cpu|gpu]   (run from anywhere in the repo)
+#     cpu (default) -> .venv-cpu : jax on CPU, no cuda module/plugin
+#     gpu           -> .venv-gpu : + module load cuda/cudnn + jax_cuda12_plugin/pjrt
+#                      (runs on a GPU node; falls back to CPU elsewhere)
 #
-#   Usage: sweeps/build_cluster_venv.sh        (run from anywhere in the repo)
+# WHEELHOUSE RULE (Alliance): install EVERYTHING from the wheelhouse with --no-index --
+# never the public PyPI registry when a wheel exists. The ONLY package not in the
+# wheelhouse is nlls-gram: install it LAST with --no-deps so pip cannot pull its deps
+# (or re-resolve jax/jaxlib) from PyPI. Its runtime deps (jaxtyping wadler-lindig lineax
+# equinox) are installed from the wheelhouse FIRST, so --no-deps leaves a consistent env.
 #
-# jax/flax/etc., wandb, and the cuda plugin come from the wheelhouse (--no-index);
-# only nlls-gram and its lineax/equinox deps come from PyPI (Fir login/compute nodes have
-# internet). The cuda/cudnn
-# module versions are Fir's (2026-06) -- adjust per cluster. At runtime always
-# `module load python/3.12 cuda/12.9 cudnn/9.13.1.26` before sourcing the venv
-# (harmless on a CPU node); on a login node jax.devices() shows cpu (no GPU
-# there), so confirm the H100 with a separate `srun` device check.
+# pyarrow is the exception to "everything from the wheelhouse": the wheelhouse ships only
+# a DUMMY pyarrow wheel that errors on install (pandas>=3 needs the real one for parquet).
+# The real pyarrow lives in the `arrow` MODULE, which MUST be `module load`ed BEFORE the
+# venv is activated -- at BOTH build and run time. So we load `gcc arrow/...` here and do
+# NOT pip-install pyarrow; at run time `generate_all_results.sh` / the sbatch must load the
+# same arrow module before sourcing the venv (see those files).
+#
+# cuda/cudnn/arrow versions are Fir's (2026-06) -- adjust per cluster. On a login node
+# jax.devices() shows cpu even for .venv-gpu (no GPU there); confirm the real device with
+# a separate `srun ... python -c "import jax; print(jax.devices())"`.
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # repo root (this file lives in sweeps/)
-VENV=.venv-cluster
+MODE="${1:-cpu}"
 
-module load python/3.12 cuda/12.9 cudnn/9.13.1.26
-WHEELS="jax jaxlib flax jsonargparse numpy pandas wandb optax jax_cuda12_plugin jax_cuda12_pjrt"
+# Wheels needed by BOTH the replication pipeline and the wandb sweeps. jaxlib/numpy
+# arrive via jax but are listed so a missing wheel fails loudly. pyarrow is NOT here --
+# it comes from the arrow module loaded below (the wheelhouse wheel is a dummy).
+WHEELS="jax jaxlib flax jsonargparse numpy pandas scipy optax matplotlib wandb"
+GRAM_DEPS="jaxtyping wadler-lindig lineax equinox"   # nlls-gram runtime deps, all in wheelhouse
 
-echo "=== building ${VENV} ==="
+case "$MODE" in
+  cpu) module load gcc arrow/24.0.0 python/3.12;                           VENV=.venv-cpu ;;
+  gpu) module load gcc arrow/24.0.0 python/3.12 cuda/12.9 cudnn/9.13.1.26; VENV=.venv-gpu
+       WHEELS="$WHEELS jax_cuda12_plugin jax_cuda12_pjrt" ;;
+  *)   echo "usage: sweeps/build_cluster_venv.sh [cpu|gpu]" >&2; exit 1 ;;
+esac
+
+echo "=== building ${VENV} (${MODE}) ==="
 rm -rf "$VENV"
 python -m venv "$VENV"
 source "$VENV/bin/activate"
 pip install --no-index --upgrade pip >/dev/null
 pip install --no-index $WHEELS
-# nlls-gram >=0.5.0 and its lineax/equinox runtime deps come from PyPI; install them
-# --no-deps so pip does not re-resolve the wheelhouse jax/jaxlib (which are not on PyPI).
-# Their shared jaxtyping/wadler-lindig deps come from the wheelhouse (--no-index).
-pip install --no-index jaxtyping wadler-lindig
-pip install --no-deps 'nlls-gram>=0.5.0' lineax equinox
-python -c "import jax, flax, wandb, jsonargparse, optax, nlls_gram; print('venv ok | jax', jax.__version__, '| optax', optax.__version__, '| wandb', wandb.__version__, '| devices', jax.devices())"
+pip install --no-index $GRAM_DEPS
+pip install --no-deps 'nlls-gram>=0.5.1'
+python -c "import jax, flax, jsonargparse, optax, matplotlib, pandas, pyarrow, scipy, nlls_gram; print('venv ok | jax', jax.__version__, '| devices', jax.devices())"
 echo "BUILD_DONE (${VENV})"

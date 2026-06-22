@@ -1,70 +1,32 @@
 from __future__ import annotations
 
-import json
 import pathlib
-import shutil
 
 import jsonargparse
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from mpl_toolkits.axes_grid1.inset_locator import mark_inset, zoomed_inset_axes
 
-QUANTILES = [0.1, 0.5, 0.9]
+from replication.utilities import (
+    QUANTILES,
+    dedup_legend,
+    fig_g_histogram,
+    fig_g_pp_error,
+    style,
+    write_summary,
+    zoom_inset,
+)
+
 PRICE_TITLE = r"Prices: $\hat{p}(t)$"
 ERROR_TITLE = r"Relative errors: $\varepsilon_p(t)$"
 
 
-def style(figsize=(10, 4.5), fontsize=12, ticksize=14):
-    # Matches the paper's plot_params (LaTeX serif if a TeX install is available).
-    plt.rcParams.update(
-        {
-            "text.usetex": shutil.which("latex") is not None,
-            "font.family": "serif",
-            "figure.figsize": figsize,
-            "figure.dpi": 80,
-            "figure.edgecolor": "k",
-            "font.size": fontsize,
-            "axes.labelsize": fontsize,
-            "axes.titlesize": fontsize,
-            "xtick.labelsize": ticksize,
-            "ytick.labelsize": ticksize,
-        }
-    )
-
-
 def bands(test_df, cols):
-    # Per-t [q10, q50, q90] across seeds for each column, plus the fundamental p_f.
     q = test_df.groupby("t")[cols].quantile(QUANTILES).unstack()
     return q, test_df.groupby("t")["p_f"].mean()
 
 
-def dedup_legend(ax, **kw):
-    handles, labels = ax.get_legend_handles_labels()
-    by = dict(zip(labels, handles))
-    ax.legend(by.values(), by.keys(), **kw)
-
-
-def zoom_inset(ax, x0, x1, center, lines, width_frac, bbox):
-    ave = 0.5 * (center.loc[x0] + center.loc[x1])
-    w = width_frac * ave
-    axins = zoomed_inset_axes(
-        ax, 4, loc="upper center", bbox_to_anchor=bbox, bbox_transform=ax.transAxes
-    )
-    for series, kw in lines:
-        axins.plot(series, **kw)
-    axins.set_xlim(x0, x1)
-    axins.set_ylim(ave - w, ave + w)
-    axins.xaxis.tick_top()
-    axins.tick_params(
-        axis="x", which="both", bottom=False, top=False, labelbottom=False
-    )
-    axins.tick_params(axis="y", labelsize=8)
-    mark_inset(ax, axins, loc1=1, loc2=3, linewidth=0.7, ls="--", ec="0.5")
-
-
 def fig_single_run(test_df, train_T, path):
-    # One seed: NN price vs fundamental and the relative error (g0 figure).
     df = test_df[test_df["seed"] == 0]
     p_t, p_f, err = df["p_t"], df["p_f"], df["p_rel_error"]
     style()
@@ -108,8 +70,6 @@ def fig_fan(
     inset=None,
     decomp_beta=None,
 ):
-    # Ensemble median + 10/90 fan for prices and relative errors. With decomp_beta
-    # also draws the bubble-removed estimate p_hat - zeta * beta^{-t} (t_max_9).
     cols = ["p_t", "p_rel_error"]
     if decomp_beta is not None:
         test_df = test_df.copy()
@@ -155,7 +115,7 @@ def fig_fan(
     plt.title(error_title)
     plt.xlabel(r"Time($t$)")
     plt.tight_layout()
-    if inset is not None:  # added after tight_layout (insets are not tight_layout-safe)
+    if inset is not None:
         zoom_inset(
             ax,
             inset[0],
@@ -173,7 +133,6 @@ def fig_fan(
 
 
 def fig_grids(g0, grid_1, grid_2, train_T, path):
-    # Sparse-grid comparison: single runs (top) and ensembles (bottom).
     r0, r1, r2 = (df[df["seed"] == 0] for df in (g0, grid_1, grid_2))
     p_f = r0["p_f"].values
     style((10, 9))
@@ -243,23 +202,7 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
     plt.close()
 
 
-def fig_g_histogram(results_df, path):
-    # Distribution of the learned growth rate g_hat = exp(rescale_weight) - 1.
-    w = results_df["rescale_weight"]
-    g = float(results_df["g"].iloc[0])
-    style()
-    plt.hist(np.exp(w) - 1, weights=w, alpha=0.75)
-    plt.vlines(g, ymin=0.0, ymax=0.4, colors="red", linestyles="dashed")
-    plt.ylim([0.0, 0.5])
-    plt.title(r"$g$ approximation: $\hat{g}$")
-    plt.xlabel(r"$\hat{g}$")
-    plt.tight_layout()
-    plt.savefig(path)
-    plt.close()
-
-
 def fan_panel(t, q, p_f, train_T, title, prices):
-    # One ensemble panel: prices (median, fundamental, fan) or relative-error fan.
     col = "p_t" if prices else "p_rel_error"
     plt.plot(t, q[col][0.5], "black", label=r"$\hat{p}(t)$" if prices else None)
     if prices:
@@ -274,8 +217,6 @@ def fan_panel(t, q, p_f, train_T, title, prices):
 
 
 def fig_combined(g0, train_T0, gp, train_Tp, path):
-    # The main paper figure: 2x2 ensemble. Top row g=-0.1 (steady state), bottom
-    # row g=0.02 (BGP); prices (left) and relative errors (right), median + 10/90.
     q0, p_f0 = bands(g0, ["p_t", "p_rel_error"])
     qp, p_fp = bands(gp, ["p_t", "p_rel_error"])
     t0, tp = p_f0.index.values, p_fp.index.values
@@ -307,19 +248,6 @@ def fig_combined(g0, train_T0, gp, train_Tp, path):
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
-
-
-def write_summary(out):
-    # Combine the per-experiment JSONs into one paper-summary JSON.
-    summary = {}
-    for jf in sorted(out.glob("asset_pricing_sequential_*.json")):
-        if jf.name == "asset_pricing_sequential_summary.json":
-            continue
-        d = json.loads(jf.read_text())
-        summary[d["experiment"]] = d
-    (out / "asset_pricing_sequential_summary.json").write_text(
-        json.dumps(summary, indent=2)
-    )
 
 
 def figures(output_dir: str = ".results"):
@@ -358,8 +286,9 @@ def figures(output_dir: str = ".results"):
         inset=(24, 29),
     )
     fig_g_histogram(gp_results, path("g_histogram"))
+    fig_g_pp_error(gp_results, path("g_pp_error"))
 
-    fig_combined(g0, T, gp, Tp, path("combined"))  # main paper figure
+    fig_combined(g0, T, gp, Tp, path("combined"))
 
     lin, _, Tl = load("g_positive_linear_scaling")
     fig_fan(
@@ -370,7 +299,7 @@ def figures(output_dir: str = ".results"):
         error_title=r"Relative error: $\varepsilon_p(t)$",
     )
 
-    write_summary(out)
+    write_summary(out, "asset_pricing_sequential")
     print(f"wrote figures + asset_pricing_sequential_summary.json to {output_dir}/")
 
 
