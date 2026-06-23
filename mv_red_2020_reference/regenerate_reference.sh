@@ -6,7 +6,7 @@
 # Solves the RBC (non-binding collateral constraint) case in MATLAB, and rebuilds
 # the committed mv_red_2020_reference/mv2020_rbc_reference.npz.
 #
-# Requires MATLAB and internet. macOS / Linux. Run from anywhere:
+# Requires MATLAB and internet. macOS / Linux. Run:
 #   bash mv_red_2020_reference/regenerate_reference.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."  # repo root

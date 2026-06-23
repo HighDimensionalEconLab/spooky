@@ -22,3 +22,11 @@ uv run quarto render notebooks/asset_pricing_sequential.qmd
 venv's `python3` kernel and executes against the pinned scientific stack. Each
 render writes a gitignored `.ipynb` next to its `.qmd`; with `execute: cache:
 true` the solve runs only once and is reused on re-render.
+
+## Optional Dependencies
+
+**ffmpeg** (notebook training videos) should be bundled via the `imageio-ffmpeg` dependency, so no
+separate install is needed.
+
+If you have issues, you can use a system build instead: `brew install ffmpeg`,
+`apt install ffmpeg`, or [ffmpeg.org/download](https://ffmpeg.org/download.html).

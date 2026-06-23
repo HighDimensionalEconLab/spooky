@@ -20,7 +20,7 @@ Mendoza & Villalvazo (2020), "FiPIt: A simple, fast global method for solving
 models with two endogenous states & occasionally binding constraints", *Review of
 Economic Dynamics* 37.
 
-## Regenerating the reference (needs MATLAB + internet)
+## Regenerating the reference (needs MATLAB + internet + macOS/Linux)
 
 ```bash
 bash mv_red_2020_reference/regenerate_reference.sh
