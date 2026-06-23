@@ -26,7 +26,7 @@ from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
 
-from growth_sequential import growth_sequential
+from growth_sequential import growth_sequential, DataSettings, OptimizerSettings
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 ```
@@ -198,4 +198,87 @@ the whole path onto its growth trend:
 
 ```{python}
 training_video(frames_g["snapshots"], results_g["train_T"], "Positive growth")
+```
+
+## Butterfly production
+
+The butterfly production function $f(\kappa) = a\,\max(\kappa^\alpha,\,b_1
+\kappa^\alpha - b_2)$ kinks upward past a threshold $\kappa_{\mathrm{thr}}$,
+creating **two** stable steady states — a low one below the kink and a high one
+above it. Which steady state the economy reaches depends on which side of the
+threshold the initial capital starts: this is the "butterfly" (sensitive
+dependence on the starting capital). Here the policy is the time path $\hat{k}(t)$
+itself, trained only on the Euler equation and the initial condition — it is never
+told which steady state to aim for. We pick two interior initial conditions that
+bracket the threshold — one just below it, one just above — and watch them fall to
+opposite steady states.
+
+```{python}
+butterfly = dict(
+    a=0.5, b_1=3.0, b_2=2.5, mlp_depth=4,
+    data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=50, test_tvc_T=200, settle_T=50),
+    opt_set=OptimizerSettings(
+        num_attempts=6, max_epochs=200, max_train_time=30.0, train_loss_threshold=1e-12
+    ),
+)
+results_lo, frames_lo = growth_sequential(k_0=1.2, g=0.0, record_snapshots=True, verbose=False, **butterfly)
+results_hi, frames_hi = growth_sequential(k_0=2.8, g=0.0, verbose=False, **butterfly)
+```
+
+The two production branches give two steady states $\kappa_{ss}^{\text{low}}$,
+$\kappa_{ss}^{\text{high}}$ split by the kink $\kappa_{\mathrm{thr}}$:
+
+```{python}
+pd.Series({k: results_lo[k] for k in ["k_ss_low", "k_ss_high", "k_thr", "mpk_ss"]})
+```
+
+Diagnostics for the low-basin run ($k_0 = 1.2$, below the threshold): the learned
+path falls to $\kappa_{ss}^{\text{low}}$ and tracks the shooting baseline that
+targets it.
+
+```{python}
+plot_run(frames_lo["test_df"], results_lo["train_T"], "Butterfly — low basin (k_0=1.2)")
+plt.show()
+```
+
+The butterfly payoff: the same network architecture and training, started below
+vs. above the kink, converges to **different** steady-state capital levels. The
+dotted line is the threshold $k_{\mathrm{thr}}$ that separates the two basins; both
+runs start between the steady states but on opposite sides of it.
+
+```{python}
+fig, ax = plt.subplots(figsize=(7, 5))
+for res, fr, color, lbl in [
+    (results_lo, frames_lo, "C0", "k_0=1.2 → low basin"),
+    (results_hi, frames_hi, "C3", "k_0=2.8 → high basin"),
+]:
+    ax.plot(fr["test_df"]["t"], fr["test_df"]["k"], color, label=lbl)
+ax.axhline(results_lo["k_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
+ax.axhline(results_lo["k_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
+ax.axhline(results_lo["k_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $k_{\mathrm{thr}}$")
+ax.set(xlabel="t", ylabel="capital k", title="Butterfly: two basins of attraction")
+ax.legend(fontsize=9)
+fig.tight_layout()
+plt.show()
+```
+
+Each run's settled capital ($\kappa$ averaged over the last few test periods) and
+whether it landed in the correct basin:
+
+```{python}
+pd.DataFrame(
+    {
+        "k_0": [results_lo["k_0"], results_hi["k_0"]],
+        "kappa_settled": [results_lo["kappa_settled"], results_hi["kappa_settled"]],
+        "basin_correct": [results_lo["basin_correct"], results_hi["basin_correct"]],
+    },
+    index=["low", "high"],
+)
+```
+
+The training video for the low-basin run shows the policy learning to fall from
+$k_0 = 1.2$ down to the low steady state:
+
+```{python}
+training_video(frames_lo["snapshots"], results_lo["train_T"], "Butterfly (low basin)")
 ```

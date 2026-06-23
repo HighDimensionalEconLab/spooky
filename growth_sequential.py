@@ -33,6 +33,26 @@ class Params:
     sigma: jax.Array
     z_0: jax.Array
     k_0: jax.Array
+    a: jax.Array
+    b1: jax.Array
+    b2: jax.Array
+    k_thr: jax.Array
+
+
+def make_params(alpha, beta, delta, g, sigma, z_0, k_0, a, b1, b2, k_thr, dtype):
+    return Params(
+        alpha=jnp.asarray(alpha, dtype=dtype),
+        beta=jnp.asarray(beta, dtype=dtype),
+        delta=jnp.asarray(delta, dtype=dtype),
+        g=jnp.asarray(g, dtype=dtype),
+        sigma=jnp.asarray(sigma, dtype=dtype),
+        z_0=jnp.asarray(z_0, dtype=dtype),
+        k_0=jnp.asarray(k_0, dtype=dtype),
+        a=jnp.asarray(a, dtype=dtype),
+        b1=jnp.asarray(b1, dtype=dtype),
+        b2=jnp.asarray(b2, dtype=dtype),
+        k_thr=jnp.asarray(k_thr, dtype=dtype),
+    )
 
 
 def z_at(t, p):
@@ -40,11 +60,15 @@ def z_at(t, p):
 
 
 def production(z, k, p):
-    return z * (k / z) ** p.alpha
+    kappa = k / z
+    base = kappa**p.alpha
+    return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
 def mpk(z, k, p):  # marginal product of capital, f'(k)
-    return p.alpha * (k / z) ** (p.alpha - 1.0)
+    kappa = k / z
+    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
+    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
 
 
 def consumption(z, k, k_next, p):
@@ -85,11 +109,13 @@ def tvc_residual(t, model, p):
 
 # Detrended economics, kappa = k/z.
 def fhat(kappa, p):
-    return kappa**p.alpha
+    base = kappa**p.alpha
+    return p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
 def fhat_k(kappa, p):
-    return p.alpha * kappa ** (p.alpha - 1.0)
+    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
+    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
 
 
 def c_tilde(kappa, kappa_next, p):
@@ -107,17 +133,11 @@ def euler_detrended(kappa, kappa_next, kappa_next2, p):
 
 
 @functools.lru_cache(maxsize=None)
-def shooting_baseline(alpha, beta, delta, g, sigma, kappa_0, kappa_ss, n, use_float64):
+def shooting_baseline(
+    alpha, beta, delta, g, sigma, a, b1, b2, k_thr, kappa_0, kappa_ss, n, use_float64
+):
     dtype = jnp.float64 if use_float64 else jnp.float32
-    p = Params(
-        alpha=jnp.asarray(alpha, dtype=dtype),
-        beta=jnp.asarray(beta, dtype=dtype),
-        delta=jnp.asarray(delta, dtype=dtype),
-        g=jnp.asarray(g, dtype=dtype),
-        sigma=jnp.asarray(sigma, dtype=dtype),
-        z_0=jnp.asarray(1.0, dtype=dtype),
-        k_0=jnp.asarray(1.0, dtype=dtype),
-    )
+    p = make_params(alpha, beta, delta, g, sigma, 1.0, 1.0, a, b1, b2, k_thr, dtype)
 
     def residual(interior, _batch):
         path = jnp.concatenate(
@@ -159,6 +179,7 @@ def snapshot(data, model, p, step=None):
     c_rel_error = (c - data["c_bar"]) / jnp.maximum(jnp.abs(data["c_bar"]), 1e-12)
     cols = jax.device_get(
         {
+            "z": z_at(t, p),
             "k": k,
             "c": c,
             "k_bar": data["k_bar"],
@@ -197,12 +218,17 @@ class SequentialPolicyMLP(nnx.Module):
         hidden_bias,
         last_bias,
         output_rescaling,
+        output_scale,
         dtype,
         rngs: nnx.Rngs,
     ):
         self.hidden_activation = ACTIVATIONS[hidden_activation]
         self.last_activation = ACTIVATIONS[last_activation]
         self.output_rescaling = output_rescaling
+        # Multiplies the raw output so the near-zero-init path sits at the capital
+        # scale of the problem rather than at last_activation(0); for the butterfly
+        # this keeps the initial flat path on the correct side of the kink.
+        self.output_scale = output_scale
         self.layers = nnx.List(
             [
                 nnx.Linear(
@@ -245,7 +271,7 @@ class SequentialPolicyMLP(nnx.Module):
         h = jnp.atleast_1d(t)
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
-        out = self.last_activation(self.head(h)[0])
+        out = self.output_scale * self.last_activation(self.head(h)[0])
         if self.output_rescaling == "exponential":
             out = jnp.exp(self.rescale_weight.value * t) * out
         elif self.output_rescaling == "linear":
@@ -263,6 +289,10 @@ class DataSettings:
     test_T: int = 50
     test_tvc_T: int = 200
     baseline_T: int = 220
+    # Late-time horizon for reading the settled kappa to classify the butterfly
+    # basin. Short on purpose: the policy is k(t), not an iterated map, so a far
+    # extrapolation would amplify any learned-growth-rate error exponentially.
+    settle_T: int = 50
 
 
 @dataclass
@@ -314,6 +344,10 @@ def growth_sequential(
     delta: float = 0.1,
     g: float = 0.0,
     sigma: float = 1.0,
+    # Butterfly (multiple steady state) production: set all three to enable.
+    a: float | None = None,
+    b_1: float | None = None,
+    b_2: float | None = None,
     mlp_width: int = 32,
     mlp_depth: int = 3,
     hidden_activation: str = "tanh",
@@ -334,19 +368,32 @@ def growth_sequential(
         jax.config.update("jax_default_matmul_precision", "highest")
 
     dtype = jnp.float64 if use_float64 else jnp.float32
-    p = Params(
-        alpha=jnp.asarray(alpha, dtype=dtype),
-        beta=jnp.asarray(beta, dtype=dtype),
-        delta=jnp.asarray(delta, dtype=dtype),
-        g=jnp.asarray(g, dtype=dtype),
-        sigma=jnp.asarray(sigma, dtype=dtype),
-        z_0=jnp.asarray(z_0, dtype=dtype),
-        k_0=jnp.asarray(k_0, dtype=dtype),
+    butterfly = not (a is None or b_1 is None or b_2 is None)
+    if butterfly:
+        a_v, b1_v, b2_v = float(a), float(b_1), float(b_2)
+        k_thr = (b2_v / (b1_v - 1.0)) ** (1.0 / alpha)
+    else:
+        a_v, b1_v, b2_v, k_thr = 1.0, 1.0, 0.0, float("inf")
+    p = make_params(
+        alpha, beta, delta, g, sigma, z_0, k_0, a_v, b1_v, b2_v, k_thr, dtype
     )
 
-    mpk_ss = (1.0 + g) ** sigma / beta - (1.0 - delta)
-    kappa_ss = (mpk_ss / alpha) ** (1.0 / (alpha - 1.0))
-    c_ss = float(kappa_ss**alpha - (delta + g) * kappa_ss)
+    growth_wedge = (1.0 + g) ** sigma / beta - (1.0 - delta)
+    mpk_ss = growth_wedge
+
+    def kappa_star(branch_factor):
+        return (growth_wedge / (alpha * branch_factor)) ** (1.0 / (alpha - 1.0))
+
+    if butterfly:
+        k_ss_low = kappa_star(a_v)
+        k_ss_high = kappa_star(a_v * b1_v)
+        kappa_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
+        c_ss_low = float(fhat(k_ss_low, p) - (delta + g) * k_ss_low)
+        c_ss_high = float(fhat(k_ss_high, p) - (delta + g) * k_ss_high)
+    else:
+        k_ss = kappa_star(a_v)
+        kappa_ss = k_ss
+        c_ss = float(fhat(k_ss, p) - (delta + g) * k_ss)
     baseline_N = max(
         int(data_set.baseline_T), int(data_set.test_T) + 2, int(data_set.test_tvc_T) + 2
     )
@@ -356,6 +403,10 @@ def growth_sequential(
         float(delta),
         float(g),
         float(sigma),
+        a_v,
+        b1_v,
+        b2_v,
+        k_thr,
         k_0 / z_0,
         float(kappa_ss),
         baseline_N,
@@ -376,6 +427,14 @@ def growth_sequential(
     test_data = benchmark(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
+    # Lift the near-zero-init flat path onto the problem's capital scale. For the
+    # butterfly this is essential: the default path sits at last_activation(0)
+    # (~ln 2, i.e. k_ss_low), so a high initial condition would relax down across
+    # the kink into the wrong basin. Scaling to start at k_0 keeps the initial
+    # path on the correct side of the threshold.
+    softplus0 = float(ACTIVATIONS[last_activation](jnp.asarray(0.0, dtype=dtype)))
+    output_scale = (k_0 / softplus0) if butterfly else 1.0
+
     def make_model(rngs):
         return SequentialPolicyMLP(
             width=mlp_width,
@@ -385,6 +444,7 @@ def growth_sequential(
             hidden_bias=hidden_bias,
             last_bias=last_bias,
             output_rescaling=output_rescaling,
+            output_scale=output_scale,
             dtype=dtype,
             rngs=rngs,
         )
@@ -598,10 +658,37 @@ def growth_sequential(
         "num_train_t": int(t_train.shape[0]),
         "test_T": int(data_set.test_T),
         "test_tvc_T": int(data_set.test_tvc_T),
-        "k_ss": float(kappa_ss),
-        "c_ss": c_ss,
         "mpk_ss": float(mpk_ss),
+        "butterfly": butterfly,
     }
+    if butterfly:
+        # Read the settled kappa off the trained path k(t): average over a short
+        # late-time window (the policy is a trajectory, not an iterated map, so a
+        # far extrapolation is unreliable), then classify which basin it reached;
+        # tolerance is 5% of the kink.
+        settle_ts = jnp.arange(
+            data_set.settle_T - 4, data_set.settle_T + 1, dtype=dtype
+        )
+        kappa_settled = float(jnp.mean(jax.vmap(model)(settle_ts) / z_at(settle_ts, p)))
+        tol = 0.05 * k_thr
+        correct_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
+        other_ss = k_ss_high if (k_0 / z_0) < k_thr else k_ss_low
+        basin_correct = abs(kappa_settled - correct_ss) < tol
+        false_positive = (not basin_correct) and abs(kappa_settled - other_ss) < tol
+        results.update(
+            k_ss_low=k_ss_low,
+            k_ss_high=k_ss_high,
+            c_ss_low=c_ss_low,
+            c_ss_high=c_ss_high,
+            k_thr=k_thr,
+            kappa_settled=kappa_settled,
+            basin_correct=bool(basin_correct and accepted),
+            false_positive=bool(false_positive and accepted),
+            basin_failed=bool(not (basin_correct or false_positive) or not accepted),
+        )
+    else:
+        results["k_ss"] = float(kappa_ss)
+        results["c_ss"] = c_ss
     if output_rescaling == "exponential":
         w = float(model.rescale_weight.value)
         results["rescale_weight"] = w

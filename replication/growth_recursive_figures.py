@@ -124,33 +124,6 @@ def fig_policy(policy_df, kappa_ss, path):
     plt.close()
 
 
-def fig_butterfly_trajectories(test_df, results_df, path):
-    # Capital k over time from each initial condition (the ICs sit on the t=0 axis);
-    # trajectories that settle in the wrong basin are drawn in red. The dashed lines
-    # are the two steady-state paths k_ss*z(t) (flat for g=0, growing for g>0).
-    k_low = float(results_df["k_ss_low"].iloc[0])
-    k_high = float(results_df["k_ss_high"].iloc[0])
-    k_thr = float(results_df["k_thr"].iloc[0])
-    z = test_df.groupby("t")["z"].first()
-    style((7, 5))
-    ax = plt.gca()
-    for _, grp in test_df.groupby("k_0"):
-        if grp["basin_correct"].iloc[0]:
-            ax.plot(grp["t"], grp["k"], color="0.5", linewidth=0.8, alpha=0.6)
-    for _, grp in test_df.groupby("k_0"):
-        if not grp["basin_correct"].iloc[0]:
-            ax.plot(grp["t"], grp["k"], color="red", linewidth=1.3, alpha=0.95)
-    ax.plot(z.index, k_low * z, color="k", linestyle="--", linewidth=0.9)
-    ax.plot(z.index, k_high * z, color="k", linestyle="--", linewidth=0.9)
-    ax.plot(z.index, k_thr * z, color="0.4", linestyle=":", linewidth=0.9)
-    ax.set_xlabel(r"Time($t$)")
-    ax.set_ylabel(r"$k_t$")
-    ax.set_title(r"Capital trajectories by initial condition")
-    plt.tight_layout()
-    plt.savefig(path)
-    plt.close()
-
-
 def figures(output_dir: str = ".results"):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
@@ -166,15 +139,6 @@ def figures(output_dir: str = ".results"):
         kappa_ss = [float(results["k_ss"].iloc[0])]
         fig_fan_kc(test, train_T, path(name))
         fig_policy(policy, kappa_ss, path(f"{name}_policy"))
-
-    # single-seed butterfly: capital trajectories from each IC (wrong basin in red)
-    for name in ("butterfly_g0", "butterfly_g_positive"):
-        tf = out / f"growth_recursive_{name}_test_df.parquet"
-        if tf.exists():
-            results = pd.read_parquet(out / f"growth_recursive_{name}_results.parquet")
-            fig_butterfly_trajectories(
-                pd.read_parquet(tf), results, path(f"{name}_trajectories")
-            )
 
     write_summary(out, "growth_recursive")
     print(f"wrote figures + growth_recursive_summary.json to {output_dir}/")
