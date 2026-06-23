@@ -110,6 +110,9 @@ def style(figsize=(10, 4.5), fontsize=12, ticksize=14):
         {
             "text.usetex": shutil.which("latex") is not None,
             "font.family": "serif",
+            # Use an ASCII hyphen for minus signs: some serif fonts lack the
+            # U+2212 glyph, which otherwise drops minus signs from tick labels.
+            "axes.unicode_minus": False,
             "figure.figsize": figsize,
             "figure.dpi": 80,
             "figure.edgecolor": "k",
@@ -169,8 +172,9 @@ def fig_g_pp_error(results_df, path):
     style()
     plt.plot(xs, gaussian_kde(diff)(xs), "C0", linewidth=1.8)
     plt.axvline(0.0, color="red", linestyle="dashed")
-    plt.title(r"$g$ approximation error")
+    plt.title(r"$g$ approximation error (kernel density)")
     plt.xlabel(r"$\hat{g} - g$")
+    plt.ylabel("Density")
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
