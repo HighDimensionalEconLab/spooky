@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import jax
 import jax.numpy as jnp
 from flax import nnx
@@ -12,6 +14,35 @@ ACTIVATIONS = {
     "softplus": jax.nn.softplus,
     "identity": nnx.identity,
 }
+
+
+# Optimizer settings shared by the sequential drivers (gram-lm, adam, lbfgs).
+# Intentionally has NO field defaults: each driver supplies its own defaults inline
+# via an `OptimizerSettings(...)` instance in its signature, and jsonargparse merges
+# partial overrides (CLI dicts or replication option dicts) over that instance.
+@dataclass
+class OptimizerSettings:
+    max_epochs: int
+    max_train_time: float
+    train_steps_per_epoch: int
+    train_loss_threshold: float
+    num_attempts: int
+    optimizer: str  # "gram-lm" | "adam" | "lbfgs"
+    # LM settings
+    init_damping: float
+    damping_decrease: float
+    damping_increase: float
+    geodesic_acceleration: bool
+    geodesic_acceptance_ratio: float
+    # Adam settings
+    lr: float
+    decay_rate: float
+    decay_steps: int
+    adam_b1: float
+    adam_b2: float
+    # L-BFGS settings
+    lbfgs_memory_size: int
+    lbfgs_linesearch_steps: int
 
 
 # Flexible sequential approximation shared across the sequential solvers (e.g.,

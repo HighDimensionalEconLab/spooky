@@ -13,7 +13,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
-from utilities import SequentialMLP
+from utilities import OptimizerSettings, SequentialMLP
 
 
 @struct.dataclass
@@ -87,33 +87,6 @@ class DataSettings:
     test_tvc_T: int = 200
 
 
-# Optimization settings for the superset of methods: gram-lm, adam, and lbfgs
-# Settings are ignored if not relevant for chosen optimizer
-@dataclass
-class OptimizerSettings:
-    max_epochs: int = 50
-    max_train_time: float = 15.0
-    train_steps_per_epoch: int = 5
-    train_loss_threshold: float = 1e-12
-    num_attempts: int = 3
-    optimizer: str = "gram-lm"  # "gram-lm" | "adam" | "lbfgs"
-    # LM settings
-    init_damping: float = 1e-5
-    damping_decrease: float = 0.35
-    damping_increase: float = 8.0
-    geodesic_acceleration: bool = True
-    geodesic_acceptance_ratio: float = 0.8
-    # Adam Settings
-    lr: float = 1e-3
-    decay_rate: float = 0.99
-    decay_steps: int = 100
-    adam_b1: float = 0.9
-    adam_b2: float = 0.999
-    # L-BFGS Settings
-    lbfgs_memory_size: int = 100
-    lbfgs_linesearch_steps: int = 20
-
-
 def make_train_t_grid(data_set, dtype):
     if data_set.train_t_values is not None:
         vals = list(data_set.train_t_values)
@@ -147,7 +120,28 @@ def asset_pricing_sequential(
     use_float64: bool = True,
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
-    opt_set: OptimizerSettings = OptimizerSettings(),
+    # Driver-specific optimizer defaults: the shared OptimizerSettings has no field
+    # defaults, so every default lives here and partial overrides merge over it.
+    opt_set: OptimizerSettings = OptimizerSettings(
+        max_epochs=50,
+        max_train_time=15.0,
+        train_steps_per_epoch=5,
+        train_loss_threshold=1e-12,
+        num_attempts=3,
+        optimizer="gram-lm",  # "gram-lm" | "adam" | "lbfgs"
+        init_damping=1e-5,
+        damping_decrease=0.35,
+        damping_increase=8.0,
+        geodesic_acceleration=True,
+        geodesic_acceptance_ratio=0.8,
+        lr=1e-3,
+        decay_rate=0.99,
+        decay_steps=100,
+        adam_b1=0.9,
+        adam_b2=0.999,
+        lbfgs_memory_size=100,
+        lbfgs_linesearch_steps=20,
+    ),
     verbose: bool = True,
     record_snapshots: bool = False,
     measure_compilation: bool = True,
