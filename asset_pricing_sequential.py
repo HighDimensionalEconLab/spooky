@@ -16,6 +16,7 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 from utilities import OptimizerSettings, SequentialMLP
 
 
+# Configuration dataclasses (OptimizerSettings is shared from utilities.py)
 @struct.dataclass
 class StructuralParameters:
     beta: jax.Array
@@ -25,6 +26,46 @@ class StructuralParameters:
     H: jax.Array
 
 
+@dataclass
+class DataSettings:
+    train_t_min: int = 0
+    train_t_max: int = 29
+    train_t_step: int = 1
+    train_t_extra_points: list[int] | None = None
+    train_t_values: list[int] | None = None
+    test_T: int = 29
+    test_tvc_T: int = 200
+
+
+# Helpers: training grid construction and the stopping criterion
+def make_train_t_grid(data_set, dtype):
+    if data_set.train_t_values is not None:
+        vals = list(data_set.train_t_values)
+    else:
+        vals = list(
+            range(
+                int(data_set.train_t_min),
+                int(data_set.train_t_max) + 1,
+                int(data_set.train_t_step),
+            )
+        )
+        if data_set.train_t_extra_points:
+            vals.extend(int(v) for v in data_set.train_t_extra_points)
+    vals = sorted(set(int(v) for v in vals))
+    return jnp.asarray(vals, dtype=dtype)
+
+
+def stop_reason(train_loss, diverged, elapsed, opt_set):
+    if train_loss < opt_set.train_loss_threshold:
+        return "early_stopping_met"
+    if diverged:
+        return "loss_divergence"
+    if elapsed > opt_set.max_train_time:
+        return "max_time_reached"
+    return None
+
+
+# Economic model functions (used by the solver below)
 # deterministic payoffs
 def y(t, sp):
     t = jnp.asarray(t)
@@ -64,44 +105,6 @@ def snapshot(data, p, sp, step=None):
     if step is not None:
         df.insert(0, "step", step)
     return df
-
-
-def stop_reason(train_loss, diverged, elapsed, opt_set):
-    if train_loss < opt_set.train_loss_threshold:
-        return "early_stopping_met"
-    if diverged:
-        return "loss_divergence"
-    if elapsed > opt_set.max_train_time:
-        return "max_time_reached"
-    return None
-
-
-@dataclass
-class DataSettings:
-    train_t_min: int = 0
-    train_t_max: int = 29
-    train_t_step: int = 1
-    train_t_extra_points: list[int] | None = None
-    train_t_values: list[int] | None = None
-    test_T: int = 29
-    test_tvc_T: int = 200
-
-
-def make_train_t_grid(data_set, dtype):
-    if data_set.train_t_values is not None:
-        vals = list(data_set.train_t_values)
-    else:
-        vals = list(
-            range(
-                int(data_set.train_t_min),
-                int(data_set.train_t_max) + 1,
-                int(data_set.train_t_step),
-            )
-        )
-        if data_set.train_t_extra_points:
-            vals.extend(int(v) for v in data_set.train_t_extra_points)
-    vals = sorted(set(int(v) for v in vals))
-    return jnp.asarray(vals, dtype=dtype)
 
 
 def asset_pricing_sequential(
@@ -177,7 +180,7 @@ def asset_pricing_sequential(
     test_data = {"t": t_test, "y": y_test, "p_f": sp.H[0] + sp.H[1] * y_test}
     rngs = nnx.Rngs(seed)
 
-    # Creates a new function in the approximation class.
+    # Build a fresh approximation with a new random init.
     def make_function_approximation(rngs):
         return SequentialMLP(
             width=mlp_width,
@@ -227,7 +230,8 @@ def asset_pricing_sequential(
 
         compile_time = np.nan
         if measure_compilation:
-            # Need to create a warmup model with the same types
+            # Warmup only triggers/times JIT compilation; Rngs(0) since the random
+            # draw is discarded.
             warm_p = make_function_approximation(nnx.Rngs(0))
             warm_opt = nnx.Optimizer(warm_p, tx, wrt=nnx.Param)
             compile_start = time.perf_counter()
@@ -246,7 +250,7 @@ def asset_pricing_sequential(
             stopping_reason = "max_epochs"
             train_loss = np.nan
             step_idx = 0
-            # Epoch in this environment is simply a check of the stopping criteria
+            # An "epoch" here is just a block of train steps between stopping checks
             for epoch in range(opt_set.max_epochs):
                 for _ in range(opt_set.train_steps_per_epoch):
                     loss = train_step(p, optimizer)
@@ -300,8 +304,10 @@ def asset_pricing_sequential(
 
         compile_time = np.nan
         if measure_compilation:
+            # Warmup only triggers/times JIT compilation; Rngs(0) since the random
+            # draw is discarded.
             _, warm_theta = nnx.split(
-                make_function_approximation(nnx.Rngs(seed)), nnx.Param
+                make_function_approximation(nnx.Rngs(0)), nnx.Param
             )
             compile_start = time.perf_counter()
             jax.block_until_ready(train_step(warm_theta, solver.init(dtype)))
@@ -368,7 +374,7 @@ def asset_pricing_sequential(
     interpolation_abs_relative_price_error = float(interp["p_abs_rel_error"].mean())
     interpolation_bubble_mse = float((interp["p_bubble"] ** 2).mean())
 
-    # Checks transversality residuals
+    # Transversality (TVC) residual at a long horizon
     test_tvc_T = jnp.asarray(data_set.test_tvc_T, dtype=dtype)
     transversality_residual = float(jnp.abs(sp.beta**test_tvc_T * p(test_tvc_T)))
 
