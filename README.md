@@ -2,53 +2,75 @@
 
 **Spooky Boundaries at a Distance: Inductive Bias and Dynamic Macroeconomic Models**
 
-Examples:
+Machine-learning solvers for forward-looking economic models with inductive-bias /
+transversality constraints, trained with the gram-form Levenberg–Marquardt optimizer from
+[`nlls-gram`](https://pypi.org/project/nlls-gram/).
 
-1.  `mv_red_rbc_2020.py`, the
-unconstrained (RBC) Mendoza–Villalvazo (RED 2020) small open economy
-  - Solves the original paper's $\mathbb{R}^2 \times 2^3$ parameterization.
-  - Generates solutions from paper's matlab code, and compares the policy error to our implementation
-2. `mv_red_2020_rbc_continuous.py`, continuous state version of the
-unconstrained (RBC) Mendoza–Villalvazo (RED 2020) small open economy
-  - Solves the continuouis version of the model wwith $\mathbb{R}^2 \times \mathbb{R}^3$ instead of $\mathbb{R}^2 \times 2^3$.
-  - The continuous process for the exogenous state variables is derived from the paper's original AR(1) processes.
-3. `growth_sequential.py`, deterministic sequence-space optimal-growth example
-  - Solves directly for the time path `t -> k_t` with fixed Euler time indices.
-  - Supports contiguous training grids, sparse training grids, positive TFP growth,
-    and the butterfly production variant.
-4. `asset_pricing_sequential.py`, deterministic sequence-space asset-pricing example
-  - Solves directly for the time path `t -> p_t` with fixed pricing-equation time
-    indices.
-  - Reports the closed-form fundamental price, bubble, relative price error, and
-    transversality diagnostic.
+## Setup
 
+1. **Install [uv](https://docs.astral.sh/uv/)** (manages Python + dependencies):
 
-, solved
-with the gram-form Levenberg–Marquardt optimizer from
-[`nlls-gram`](https://pypi.org/project/nlls-gram/)
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh                                  # macOS / Linux
+   ```
+   ```powershell
+   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"   # Windows
+   ```
 
-## Replication
+2. **Install dependencies** into a local `.venv`:
 
-1. (Optional): Run matlab scripts to regenerate the MV RED 2020 reference solutions.
-2. (Optinoal):  `uv sync` to install dependences, then activation of the local `.venv`, or prepend all python calls with `uv run`
-3. Discrete RBC:    `uv run python mv_red_2020_rbc.py`
-4. Continuous RBC:  `uv run python mv_red_2020_rbc_continuous.py`
+   ```bash
+   uv sync
+   ```
+   Then prefix python calls with `uv run`, or activate the venv (`source .venv/bin/activate`).
 
-Reference MATLAB solutions live in `mv_red_2020_reference/` (the originals under
-`original_matlab_code/`); the discrete run compares against
+3. **ffmpeg** (notebook training videos) — bundled via the `imageio-ffmpeg` dependency, so no
+   separate install is needed. To use a system build instead: `brew install ffmpeg`,
+   `apt install ffmpeg`, or [ffmpeg.org/download](https://ffmpeg.org/download.html).
+
+4. **LaTeX** (optional) — figures use LaTeX text when a `latex` binary is on `PATH`, and fall
+   back to matplotlib mathtext otherwise. For publication-quality figures install
+   [TeX Live](https://www.tug.org/texlive/) or [MiKTeX](https://miktex.org/); on Linux install
+   `texlive-latex-base texlive-latex-extra texlive-fonts-recommended cm-super dvipng`.
+
+## Full replication
+
+Regenerates all paper data and figures (float64 → `.results/`):
+
+```bash
+./generate_all_results.sh     # macOS / Linux
+```
+```powershell
+./generate_all_results.ps1    # Windows (PowerShell)
+```
+
+Runs every solver then every figure script: ~15 min on a powerful desktop CPU such as a MacStudio. For float32 and other variations, see [`replication/README.md`](replication/README.md).
+
+## Running individual experiments
+
+Each model is a standalone solver module with a `jsonargparse` CLI:
+
+- `asset_pricing_sequential.py` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
+- `growth_sequential.py` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
+- `growth_recursive.py` — recursive (state-space) optimal growth.
+- `mv_red_2020_rbc.py` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
+- `mv_red_2020_rbc_continuous.py` — continuous-state version of the same model.
+
+```bash
+uv run python asset_pricing_sequential.py                                   # defaults
+uv run python growth_sequential.py --use_float64 false --seed 1             # flags map to function args
+uv run python asset_pricing_sequential.py --opt_set '{"optimizer": "adam", "max_epochs": 100}'  # nested settings via inline JSON
+
+uv run python asset_pricing_sequential.py --print_config > config.yaml      # dump a JSON/YAML config...
+uv run python asset_pricing_sequential.py --config config.yaml --seed 2     # ...then reuse / override it
+```
+
+For interactive exploration — plots, diagnostics, and inline training videos — use the driver
+notebooks under [`notebooks/`](notebooks/README.md).
+
+Reference MATLAB solutions for the MV (RED 2020) RBC model live in `mv_red_2020_reference/`
+(originals under `original_matlab_code/`); the discrete run compares against
 `param_sets/mv2020_rbc_default`.
-
-## Exploring the models
-
-Self-contained driver notebooks for every example — the sequence-space and
-recursive growth models, the asset-pricing example, and the discrete and
-continuous MV (RED 2020) RBC — live under `notebooks/` (see
-[`notebooks/README.md`](notebooks/README.md)). Each runs a solver with default
-arguments, plots the standard diagnostics (trajectory fans, shocks, policy /
-error panels), and embeds a short inline training video.
-
-The paper's replication figures are produced by the replication pipeline (see
-[`replication/README.md`](replication/README.md)).
 
 ## License
 
