@@ -14,9 +14,7 @@ states.
 
 ## We do not redistribute the RED code
 
-The Mendoza–Villalvazo (RED 2020) FiPIT package is **not** licensed for
-redistribution, so it is not committed here (`original_matlab_code/` is
-git-ignored). It is downloaded on demand from the journal archive (Review of
+The Mendoza–Villalvazo (RED 2020) FiPIT is downloaded on demand from the journal archive (Review of
 Economic Dynamics, Computer Codes 19-424) by the regeneration script. Cite:
 Mendoza & Villalvazo (2020), "FiPIt: A simple, fast global method for solving
 models with two endogenous states & occasionally binding constraints", *Review of

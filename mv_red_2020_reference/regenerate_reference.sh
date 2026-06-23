@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Regenerate the MV (RED 2020) RBC MATLAB reference solution.
 #
-# Downloads the Mendoza-Villalvazo (RED 2020) FiPIT replication package -- which we
-# are NOT licensed to redistribute, so it is git-ignored and fetched on demand --
-# solves the RBC (non-binding collateral constraint) case in MATLAB, and rebuilds
+# Downloads the Mendoza-Villalvazo (RED 2020) FiPIT replication package
+# which is git-ignored and fetched on demand.
+# Solves the RBC (non-binding collateral constraint) case in MATLAB, and rebuilds
 # the committed mv_red_2020_reference/mv2020_rbc_reference.npz.
 #
 # Requires MATLAB and internet. macOS / Linux. Run from anywhere:
