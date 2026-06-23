@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import time
 from dataclasses import dataclass
 
@@ -225,9 +226,8 @@ class SequentialPolicyMLP(nnx.Module):
         self.hidden_activation = ACTIVATIONS[hidden_activation]
         self.last_activation = ACTIVATIONS[last_activation]
         self.output_rescaling = output_rescaling
-        # Multiplies the raw output so the near-zero-init path sits at the capital
-        # scale of the problem rather than at last_activation(0); for the butterfly
-        # this keeps the initial flat path on the correct side of the kink.
+        # Scales the raw output so the near-zero-init path sits at the problem's
+        # capital level rather than at last_activation(0).
         self.output_scale = output_scale
         self.layers = nnx.List(
             [
@@ -271,11 +271,15 @@ class SequentialPolicyMLP(nnx.Module):
         h = jnp.atleast_1d(t)
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
-        out = self.output_scale * self.last_activation(self.head(h)[0])
+        raw = self.last_activation(self.head(h)[0])
+        # output_scale sets the initial level for the modes that need one; the
+        # linear mode anchors its level through rescale_bias instead.
         if self.output_rescaling == "exponential":
-            out = jnp.exp(self.rescale_weight.value * t) * out
+            out = jnp.exp(self.rescale_weight.value * t) * self.output_scale * raw
         elif self.output_rescaling == "linear":
-            out = t * out + self.rescale_bias.value
+            out = t * raw + self.rescale_bias.value
+        else:
+            out = self.output_scale * raw
         return out
 
 
@@ -427,13 +431,12 @@ def growth_sequential(
     test_data = benchmark(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
-    # Lift the near-zero-init flat path onto the problem's capital scale. For the
-    # butterfly this is essential: the default path sits at last_activation(0)
-    # (~ln 2, i.e. k_ss_low), so a high initial condition would relax down across
-    # the kink into the wrong basin. Scaling to start at k_0 keeps the initial
-    # path on the correct side of the threshold.
-    softplus0 = float(ACTIVATIONS[last_activation](jnp.asarray(0.0, dtype=dtype)))
-    output_scale = (k_0 / softplus0) if butterfly else 1.0
+    # The head inits near zero, so the untrained output is a flat line at
+    # softplus(0) = ln 2; dividing k_0 by ln 2 lifts that flat start up to k_0.
+    # The max keeps the standard runs (k_0 <= 0.4) at output_scale = 1.0 (unchanged
+    # from a plain softplus head); for the butterfly it starts a high initial
+    # condition at k_0, above the kink, so it falls into the correct basin.
+    output_scale = max(1.0, k_0 / math.log(2.0))
 
     def make_model(rngs):
         return SequentialPolicyMLP(
