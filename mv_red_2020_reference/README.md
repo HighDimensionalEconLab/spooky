@@ -1,32 +1,35 @@
-# MATLAB FiPIT Reference
+# MATLAB FiPIT reference
 
-Reference solutions for the `mv_red_2020` example, computed with the
+Reference solution for the `mv_red_2020` RBC example, computed with the
 Mendoza–Villalvazo (RED 2020) FiPIT MATLAB code. The discrete RBC solve
-(`mv_red_2020_rbc.py`) compares its trained policy against these on the visited
+(`mv_red_2020_rbc.py`) compares its trained policy against this on the visited
 states.
 
-- `param_sets/` — the committed exports (`grids.npz`, `values.npz`,
-  `metadata.json`); the source of truth used for comparison, loadable with plain
-  `numpy` (no MATLAB).
-- `original_matlab_code/` — the original MATLAB FiPIT sources and `.mat`
-  solutions.
-- `export.py` — converts a MATLAB `.mat` solution into a `param_sets/<name>/`
-  export.
+- `mv2020_rbc_reference.npz` — the committed reference (RBC case, `pKappa = 1.1`,
+  non-binding collateral constraint). Holds only the 7 arrays the comparison uses
+  (`k_grid`, `b_grid`, `prod_grid`, `intrate_gross_grid`, `price_grid`, `q`,
+  `lambda_grid`), in the repo's Python shock order. Loadable with plain `numpy`.
+- `export.py` — extracts that `.npz` from a MATLAB FiPIT `.mat` solution.
+- `regenerate_reference.sh` — end-to-end regeneration (download → solve → extract).
 
-## Regenerating a parameter set (full replication)
+## We do not redistribute the RED code
 
-This is a one-time step that needs MATLAB; `scipy` (a project dependency) reads
-the `.mat`.
+The Mendoza–Villalvazo (RED 2020) FiPIT package is **not** licensed for
+redistribution, so it is not committed here (`original_matlab_code/` is
+git-ignored). It is downloaded on demand from the journal archive (Review of
+Economic Dynamics, Computer Codes 19-424) by the regeneration script. Cite:
+Mendoza & Villalvazo (2020), "FiPIt: A simple, fast global method for solving
+models with two endogenous states & occasionally binding constraints", *Review of
+Economic Dynamics* 37.
+
+## Regenerating the reference (needs MATLAB + internet)
 
 ```bash
-# 1. produce the .mat with MATLAB FiPIT
-uv run python mv_red_2020_reference/original_matlab_code/FiPIT/run_fipit_cli.py \
-  --p-kappa 1.1 --n-bond-grid 120 --n-capital-grid 60 \
-  --output-dir mv_red_2020_reference/param_sets/test_set/raw \
-  --save-file solFiPIt_RBC_test_set.mat --no-plots
-
-# 2. export it into the .npz layout
-uv run python -m mv_red_2020_reference.export \
-  mv_red_2020_reference/param_sets/test_set/raw/solFiPIt_RBC_test_set.mat \
-  test_set --root mv_red_2020_reference/param_sets
+bash mv_red_2020_reference/regenerate_reference.sh
 ```
+
+It downloads the RED package, applies two edits to the downloaded `mainFiPItNew.m`
+(a portable MFiles path, and `pKappa = 1.1` for the RBC case), runs it headless in
+MATLAB, and rebuilds `mv2020_rbc_reference.npz`. Set `MATLAB_BIN` to override the
+MATLAB executable (default: `/Applications/MATLAB_R2026a.app/bin/matlab`, else
+`matlab` on `PATH`).

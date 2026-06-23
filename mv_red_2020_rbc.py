@@ -54,11 +54,10 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 # single rollout the solution (1 train + 1 TVC trajectory suffice); it solves in
 # ~1 s at any IC (set --b_0; verified accepted at b_0 in {0, -120, 400}).
 
-MATLAB_REFERENCE_DIR = str(
+MATLAB_REFERENCE_FILE = str(
     Path(__file__).resolve().parent
     / "mv_red_2020_reference"
-    / "param_sets"
-    / "mv2020_rbc_default"
+    / "mv2020_rbc_reference.npz"
 )
 
 # 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (mainFiPItNew.m
@@ -451,7 +450,7 @@ def mv_red_2020_rbc(
     b_0: float = 0.0,
     seed: int = 0,
     # Structural parameters: exact values of the MATLAB FiPIT
-    # mv2020_rbc_default export (metadata.json); beta * R_bar = 1.
+    # mv2020_rbc reference solve; beta * R_bar = 1.
     sigma: float = 2.0,
     omega: float = 1.8461,
     beta: float = 0.92,
@@ -494,7 +493,7 @@ def mv_red_2020_rbc(
     matmul_highest: bool = False,
     data_set: DataSettings = DataSettings(),
     opt_set: OptimizerSettings = OptimizerSettings(),
-    matlab_reference_dir: str | None = MATLAB_REFERENCE_DIR,
+    matlab_reference_file: str | None = MATLAB_REFERENCE_FILE,
     verbose: bool = True,
     # If True, record every LM step's training rollout into a DataFrame (returned
     # in extras["trajectories"]) -- slow; leave False for HPO/timing.
@@ -829,24 +828,12 @@ def mv_red_2020_rbc(
             "total_params": int(ravel_pytree(nnx.state(model, nnx.Param))[0].size),
             "solution_accepted": bool(accepted),
         }
-        if matlab_reference_dir and not deterministic:
-            results.update(
-                matlab_comparison(
-                    model, state_0_test, test_exo, matlab_reference_dir, p
-                )
+        if matlab_reference_file and not deterministic:
+            ref_results, ref_cols = matlab_reference(
+                model, state_0_test, test_exo, test_df, matlab_reference_file, p
             )
-            q_matlab, lam_matlab = matlab_policy(
-                test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
-            )
-            eb_matlab, ec_matlab = matlab_euler_residuals(
-                test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
-            )
-            test_df = test_df.assign(
-                q_matlab=q_matlab,
-                lam_matlab=lam_matlab,
-                euler_bond_matlab=eb_matlab,
-                euler_cap_matlab=ec_matlab,
-            )
+            results.update(ref_results)
+            test_df = test_df.assign(**ref_cols)
         df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
         if verbose:
             print("\nFinal results:")
@@ -1149,22 +1136,12 @@ def mv_red_2020_rbc(
 
     # The reference solved the stochastic chain, so the comparison is only
     # meaningful in the stochastic case.
-    if matlab_reference_dir and not deterministic:
-        results.update(
-            matlab_comparison(model, state_0_test, test_exo, matlab_reference_dir, p)
+    if matlab_reference_file and not deterministic:
+        ref_results, ref_cols = matlab_reference(
+            model, state_0_test, test_exo, test_df, matlab_reference_file, p
         )
-        q_matlab, lam_matlab = matlab_policy(
-            test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
-        )
-        eb_matlab, ec_matlab = matlab_euler_residuals(
-            test_df["k"], test_df["b"], test_df["s_idx"], matlab_reference_dir, p
-        )
-        test_df = test_df.assign(
-            q_matlab=q_matlab,
-            lam_matlab=lam_matlab,
-            euler_bond_matlab=eb_matlab,
-            euler_cap_matlab=ec_matlab,
-        )
+        results.update(ref_results)
+        test_df = test_df.assign(**ref_cols)
 
     df_trajectories = pd.concat(frames, ignore_index=True) if frames else None
     df_summary = pd.concat([epoch0_df, final_train_df, test_df], ignore_index=True)
@@ -1181,78 +1158,30 @@ def mv_red_2020_rbc(
     }
 
 
-# Bilinearly interpolated MATLAB reference policy (q, lambda) at each (k, b, s_idx),
-# NaN outside the grid. Vectorized numpy, for attaching reference columns to a saved
-# trajectory; the chain state index s_idx maps to a grid state by value.
-def matlab_policy(k_arr, b_arr, s_idx_arr, directory, p):
-    directory = Path(directory)
-    grids = np.load(directory / "grids.npz")
-    vals = np.load(directory / "values.npz")
-    k_grid, b_grid = grids["k_grid"], grids["b_grid"]
+# Comparison against the MATLAB FiPIT reference (the single mv2020_rbc_reference.npz
+# of bilinearly interpolated q/lambda grids, in Python shock order). Returns both the
+# trajectory comparison metrics (policy errors and the ratio of mean |Euler residual|
+# of the two policies under the same residual code) and the per-row reference columns
+# attached to the saved test trajectory. Each grid state is matched to a Markov-chain
+# state by value, so the reference and chain exo-state orderings need not coincide.
+def matlab_reference(model, state_0_test, test_exo, test_df, path, p):
+    ref = np.load(path)
+    k_grid, b_grid = ref["k_grid"], ref["b_grid"]
     ref_states = np.stack(
         [
-            np.log(grids["vProdGrid_python_order"]),
-            np.log(grids["vIntRateGrid_gross_python_order"] / p.R_bar),
-            np.log(grids["vPriceGrid_python_order"] / p.p_bar),
-        ],
-        axis=1,
-    )
-    match = np.array(
-        [
-            int(np.argmin(np.sum((ref_states - s) ** 2, axis=1)))
-            for s in np.asarray(p.states)
-        ]
-    )
-    q_grid, lam_grid = np.asarray(vals["q"]), np.asarray(vals["lambda_grid"])
-    kk, bb = np.asarray(k_arr, float), np.asarray(b_arr, float)
-    rows = match[np.asarray(s_idx_arr).astype(int)]
-    inside = (
-        (kk >= k_grid[0]) & (kk <= k_grid[-1]) & (bb >= b_grid[0]) & (bb <= b_grid[-1])
-    )
-    fk = np.clip((kk - k_grid[0]) / (k_grid[1] - k_grid[0]), 0.0, len(k_grid) - 1.001)
-    fb = np.clip((bb - b_grid[0]) / (b_grid[1] - b_grid[0]), 0.0, len(b_grid) - 1.001)
-    i, j = np.floor(fk).astype(int), np.floor(fb).astype(int)
-    wk, wb = fk - i, fb - j
-    n = np.arange(len(kk))
-
-    def interp(grid):
-        g = grid[rows]
-        return (
-            (1 - wk) * (1 - wb) * g[n, i, j]
-            + wk * (1 - wb) * g[n, i + 1, j]
-            + (1 - wk) * wb * g[n, i, j + 1]
-            + wk * wb * g[n, i + 1, j + 1]
-        )
-
-    return np.where(inside, interp(q_grid), np.nan), np.where(
-        inside, interp(lam_grid), np.nan
-    )
-
-
-# Bond and capital Euler residuals of the MATLAB reference policy itself, evaluated
-# at each visited (k, b, s_idx) under the same residual code as our own policy (the
-# reference policy is the bilinearly interpolated q/lambda grid, queried at the
-# current state and every successor exo node). NaN outside the grid. This lets
-# downstream analysis compare our residuals against the reference's at the same states.
-def matlab_euler_residuals(k_arr, b_arr, s_idx_arr, directory, p):
-    directory = Path(directory)
-    grids = np.load(directory / "grids.npz")
-    vals = np.load(directory / "values.npz")
-    k_grid, b_grid = grids["k_grid"], grids["b_grid"]
-    ref_states = np.stack(
-        [
-            np.log(grids["vProdGrid_python_order"]),
-            np.log(grids["vIntRateGrid_gross_python_order"] / p.R_bar),
-            np.log(grids["vPriceGrid_python_order"] / p.p_bar),
+            np.log(ref["prod_grid"]),
+            np.log(ref["intrate_gross_grid"] / p.R_bar),
+            np.log(ref["price_grid"] / p.p_bar),
         ],
         axis=1,
     )
     states_np = np.asarray(p.states)
     match = [int(np.argmin(np.sum((ref_states - s) ** 2, axis=1))) for s in states_np]
     if not np.allclose(ref_states[match], states_np, atol=1e-8):
-        raise ValueError("export grid states do not match the Markov chain states")
-    q_grid = jnp.asarray(vals["q"])
-    lam_grid = jnp.asarray(vals["lambda_grid"])
+        raise ValueError("reference grid states do not match the Markov chain states")
+
+    q_grid = jnp.asarray(ref["q"])
+    lam_grid = jnp.asarray(ref["lambda_grid"])
     kg, bg = jnp.asarray(k_grid), jnp.asarray(b_grid)
     ref_states_j = jnp.asarray(ref_states)
 
@@ -1269,8 +1198,7 @@ def matlab_euler_residuals(k_arr, b_arr, s_idx_arr, directory, p):
         )
 
     def ref_policy(state):
-        ee = state[2:5]
-        s = jnp.argmin(jnp.sum((ref_states_j - ee) ** 2, axis=1))
+        s = jnp.argmin(jnp.sum((ref_states_j - state[2:5]) ** 2, axis=1))
         return jnp.array(
             [
                 interp(q_grid[s], state[0], state[1]),
@@ -1278,93 +1206,29 @@ def matlab_euler_residuals(k_arr, b_arr, s_idx_arr, directory, p):
             ]
         )
 
-    kk, bb = np.asarray(k_arr, float), np.asarray(b_arr, float)
-    s_idx = np.asarray(s_idx_arr).astype(int)
-    states = jnp.concatenate(
-        [jnp.stack([jnp.asarray(kk), jnp.asarray(bb)], axis=1), p.states[s_idx]], axis=1
-    )
-    bond, cap = jax.vmap(euler_residuals, in_axes=(0, 0, None, None))(
-        states, jnp.asarray(s_idx), ref_policy, p
-    )
-    bond, cap = np.asarray(bond), np.asarray(cap)
-    inside = (
-        (kk >= k_grid[0]) & (kk <= k_grid[-1]) & (bb >= b_grid[0]) & (bb <= b_grid[-1])
-    )
-    return np.where(inside, bond, np.nan), np.where(inside, cap, np.nan)
+    def in_grid(kk, bb):
+        return (
+            (kk >= k_grid[0])
+            & (kk <= k_grid[-1])
+            & (bb >= b_grid[0])
+            & (bb <= b_grid[-1])
+        )
 
-
-# Comparison against the MATLAB FiPIT reference at the visited test states:
-# policy errors against the bilinearly interpolated reference and the ratio of
-# mean |Euler residual| of the two policies under the same residual code.
-# Everything reference-specific -- loading, grids, and the export's own exo-state
-# ordering -- is quarantined in this function; each grid state is matched to a
-# Markov-chain state by value, so the two orderings need not coincide.
-def matlab_comparison(model, state_0_test, test_exo, directory, p):
-    directory = Path(directory)
-    grids = np.load(directory / "grids.npz")
-    vals = np.load(directory / "values.npz")
-    k_grid, b_grid = grids["k_grid"], grids["b_grid"]
-    ref_states = np.stack(
-        [
-            np.log(grids["vProdGrid_python_order"]),
-            np.log(grids["vIntRateGrid_gross_python_order"] / p.R_bar),
-            np.log(grids["vPriceGrid_python_order"] / p.p_bar),
-        ],
-        axis=1,
-    )
-    # Match each Markov-chain state to its export grid row by value (the chain and
-    # the export need not share an exo-state order).
-    states_np = np.asarray(p.states)
-    match = [int(np.argmin(np.sum((ref_states - s) ** 2, axis=1))) for s in states_np]
-    if not np.allclose(ref_states[match], states_np, atol=1e-8):
-        raise ValueError("export grid states do not match the Markov chain states")
-    q_grid = jnp.asarray(vals["q"])
-    lam_grid = jnp.asarray(vals["lambda_grid"])
-    kg, bg = jnp.asarray(k_grid), jnp.asarray(b_grid)
-
+    # Trajectory comparison metrics on a fresh stochastic rollout, restricted to the
+    # states that fall inside the reference grid.
     traj, _ = simulate(state_0_test, p.states[test_exo[:, 1:]], model, p)
     flat = np.asarray(traj.reshape(-1, 5))
     s_flat = np.asarray(test_exo[:, :-1].reshape(-1))
-    inside = (
-        (flat[:, 0] >= k_grid[0])
-        & (flat[:, 0] <= k_grid[-1])
-        & (flat[:, 1] >= b_grid[0])
-        & (flat[:, 1] <= b_grid[-1])
-    )
+    inside = in_grid(flat[:, 0], flat[:, 1])
     coverage = float(inside.mean())
-    flat, s_flat = flat[inside], s_flat[inside]
-    states, ss = jnp.asarray(flat), jnp.asarray(s_flat)
-
-    def interp(grid2d, kk, bb):
-        fk = jnp.clip((kk - kg[0]) / (kg[1] - kg[0]), 0.0, len(kg) - 1.001)
-        fb = jnp.clip((bb - bg[0]) / (bg[1] - bg[0]), 0.0, len(bg) - 1.001)
-        i, j = jnp.floor(fk).astype(int), jnp.floor(fb).astype(int)
-        wk, wb = fk - i, fb - j
-        return (
-            (1 - wk) * (1 - wb) * grid2d[i, j]
-            + wk * (1 - wb) * grid2d[i + 1, j]
-            + (1 - wk) * wb * grid2d[i, j + 1]
-            + wk * wb * grid2d[i + 1, j + 1]
-        )
-
-    ref_states_j = jnp.asarray(ref_states)
-
-    def ref_policy(state):
-        ee = state[2:5]
-        s = jnp.argmin(jnp.sum((ref_states_j - ee) ** 2, axis=1))
-        return jnp.array(
-            [
-                interp(q_grid[s], state[0], state[1]),
-                interp(lam_grid[s], state[0], state[1]),
-            ]
-        )
+    states, ss = jnp.asarray(flat[inside]), jnp.asarray(s_flat[inside])
 
     policy_nn = jax.vmap(model)(states)
     policy_ref = jax.vmap(ref_policy)(states)
-    q_nn, lam_nn = policy_nn[:, 0], policy_nn[:, 1]
-    q_ref, lam_ref = policy_ref[:, 0], policy_ref[:, 1]
-    q_err = np.abs(np.asarray(q_nn - q_ref))  # q ~ 1, so absolute ~ relative
-    lam_err = np.abs(np.asarray((lam_nn - lam_ref) / lam_ref))
+    q_err = np.abs(np.asarray(policy_nn[:, 0] - policy_ref[:, 0]))  # q ~ 1, abs ~ rel
+    lam_err = np.abs(
+        np.asarray((policy_nn[:, 1] - policy_ref[:, 1]) / policy_ref[:, 1])
+    )
 
     def mean_abs_resid(policy):
         bond, cap = jax.vmap(euler_residuals, in_axes=(0, 0, None, None))(
@@ -1374,7 +1238,7 @@ def matlab_comparison(model, state_0_test, test_exo, directory, p):
 
     ours_resid = mean_abs_resid(model)
     ref_resid = mean_abs_resid(ref_policy)
-    return {
+    results = {
         "matlab_coverage": coverage,
         "matlab_states": int(inside.sum()),
         "matlab_q_abs_mean": float(q_err.mean()),
@@ -1385,6 +1249,27 @@ def matlab_comparison(model, state_0_test, test_exo, directory, p):
         "matlab_resid_mean_ref": ref_resid,
         "matlab_ref_ratio": ours_resid / max(ref_resid, 1e-300),
     }
+
+    # Reference policy and its Euler residuals at each saved test row, under the same
+    # residual code as our policy; NaN outside the grid.
+    kk = np.asarray(test_df["k"], float)
+    bb = np.asarray(test_df["b"], float)
+    s_idx = np.asarray(test_df["s_idx"]).astype(int)
+    col_states = jnp.concatenate(
+        [jnp.stack([jnp.asarray(kk), jnp.asarray(bb)], axis=1), p.states[s_idx]], axis=1
+    )
+    col_policy = jax.vmap(ref_policy)(col_states)
+    bond, cap = jax.vmap(euler_residuals, in_axes=(0, 0, None, None))(
+        col_states, jnp.asarray(s_idx), ref_policy, p
+    )
+    inside_col = in_grid(kk, bb)
+    columns = {
+        "q_matlab": np.where(inside_col, np.asarray(col_policy[:, 0]), np.nan),
+        "lam_matlab": np.where(inside_col, np.asarray(col_policy[:, 1]), np.nan),
+        "euler_bond_matlab": np.where(inside_col, np.asarray(bond), np.nan),
+        "euler_cap_matlab": np.where(inside_col, np.asarray(cap), np.nan),
+    }
+    return results, columns
 
 
 if __name__ == "__main__":

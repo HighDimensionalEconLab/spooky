@@ -470,7 +470,7 @@ def mv_red_2020_rbc_continuous(
     # other seeds still converge, sometimes via the num_attempts retry.
     seed: int = 6,
     # Structural parameters: exact values of the MATLAB FiPIT
-    # mv2020_rbc_default export (metadata.json); beta * R_bar = 1.
+    # mv2020_rbc reference solve; beta * R_bar = 1.
     sigma: float = 2.0,
     omega: float = 1.8461,
     beta: float = 0.92,

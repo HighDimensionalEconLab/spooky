@@ -68,9 +68,10 @@ uv run python asset_pricing_sequential.py --config config.yaml --seed 2     # ..
 For interactive exploration — plots, diagnostics, and inline training videos — use the driver
 notebooks under [`notebooks/`](notebooks/README.md).
 
-Reference MATLAB solutions for the MV (RED 2020) RBC model live in `mv_red_2020_reference/`
-(originals under `original_matlab_code/`); the discrete run compares against
-`param_sets/mv2020_rbc_default`.
+The discrete MV (RED 2020) RBC run compares against a MATLAB FiPIT reference solution
+committed at `mv_red_2020_reference/mv2020_rbc_reference.npz`. The RED MATLAB source is
+**not** redistributed here; to regenerate the reference (needs MATLAB + internet) see
+[`mv_red_2020_reference/README.md`](mv_red_2020_reference/README.md).
 
 ## License
 
