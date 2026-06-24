@@ -120,7 +120,8 @@ def make_params(alpha, beta, delta, g, sigma, z_0, k_0, a, b1, b2, k_thr, dtype)
     )
 
 
-# z_t = z_0 (1+g)^t  (deterministic productivity path)
+# Productivity DGP  z_t = z_0 (1+g)^t.  Fills data["z_t"]/["z_tp1"] and the diagnostics; the ML
+# solver only ever sees those precomputed values, never g.
 def z(t, p):
     return p.z_0 * (1.0 + p.g) ** t
 
@@ -166,40 +167,29 @@ def training_residual(k, data, p):
     return resid / jnp.sqrt(resid.size)
 
 
-# TVC: |beta^t (1+g)^{t(1-sigma)} (c/z)^{-sigma} kappa_{t+1}| -> 0
-def tvc_residual(t, k, p):
+# Natural-log transversality (no-bubble) residual at one (large) horizon t:
+#   log( beta^t u'(c_t) k_{t+1} ) = t*log(beta) - sigma*log(c_t) + log(k_{t+1}),   u'(c)=c^{-sigma}.
+# The TVC requires this -> -inf; a converged solution sits well below 0 (~ -20 at t=200), while an
+# over-accumulation (capital bubble) drives it positive. Computed in logs for numerical stability
+# (never forms beta^t or c^{-sigma}); uses c(t)/k(t+1) directly, so g enters only via z_t inside
+# consumption().
+def log_tvc_residual(t, k, p):
     t = jnp.asarray(t)
-    z_t = z(t, p)
-    z_tp1 = z(t + 1.0, p)
-    c_t = consumption(z_t, k(t), k(t + 1.0), p)
-    c_tilde_t = jnp.maximum(c_t / z_t, 1e-12)
-    kappa_tp1 = k(t + 1.0) / z_tp1
-    discount = (p.beta * (1.0 + p.g) ** (1.0 - p.sigma)) ** t
-    return jnp.abs(discount * c_tilde_t ** (-p.sigma) * kappa_tp1)
+    c_t = consumption(z(t, p), k(t), k(t + 1.0), p)
+    return t * jnp.log(p.beta) - p.sigma * jnp.log(c_t) + jnp.log(k(t + 1.0))
 
 
-# Detrended economics, kappa = k/z.
+# Detrended economics (kappa = k/z), for the shooting baseline + the c_bar diagnostic.
 def fhat(kappa, p):
     base = kappa**p.alpha
     return p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-def fhat_k(kappa, p):
-    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
-    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
-
-
+# Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'. Used by
+# shooting_baseline's euler_det and to build the c_bar diagnostic in benchmark() only.
 def c_tilde(kappa, kappa_next, p):
     return jnp.maximum(
         fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
-    )
-
-
-def euler_detrended(kappa, kappa_next, kappa_next2, p):
-    c_t = c_tilde(kappa, kappa_next, p)
-    c_next = c_tilde(kappa_next, kappa_next2, p)
-    return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-        p.beta * (1.0 - p.delta + fhat_k(kappa_next, p))
     )
 
 
@@ -210,6 +200,16 @@ def shooting_baseline(
     dtype = jnp.float64 if use_float64 else jnp.float32
     p = make_params(alpha, beta, delta, g, sigma, 1.0, 1.0, a, b1, b2, k_thr, dtype)
 
+    # Detrended Euler residual (used only here): c_tilde + the marginal product fhat_k inlined.
+    def euler_det(kappa, kappa_next, kappa_next2):
+        c_t = c_tilde(kappa, kappa_next, p)
+        c_next = c_tilde(kappa_next, kappa_next2, p)
+        base = p.a * p.alpha * kappa_next ** (p.alpha - 1.0)
+        fhat_k_next = jnp.where(kappa_next > p.k_thr, p.b1 * base, base)
+        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
+            p.beta * (1.0 - p.delta + fhat_k_next)
+        )
+
     def residual(interior, _batch):
         path = jnp.concatenate(
             [
@@ -218,9 +218,9 @@ def shooting_baseline(
                 jnp.array([kappa_ss], dtype=dtype),
             ]
         )
-        return jax.vmap(
-            lambda i: euler_detrended(path[i], path[i + 1], path[i + 2], p)
-        )(jnp.arange(n - 1))
+        return jax.vmap(lambda i: euler_det(path[i], path[i + 1], path[i + 2]))(
+            jnp.arange(n - 1)
+        )
 
     solver = UnderdeterminedLevenbergMarquardt(residual, jac="vjp", init_damping=1e-3)
 
@@ -291,6 +291,8 @@ def growth_sequential(
     output_rescaling: str = "none",  # "none" | "exponential" | "linear"
     use_float64: bool = True,
     matmul_highest: bool = True,
+    # Reject (solution_accepted=False) if the log-TVC residual exceeds this (good runs are << 0).
+    log_tvc_threshold: float = 1.0,
     data_set: DataSettings = DataSettings(),
     opt_set: OptimizerSettings = DEFAULT_OPTIMIZER_SETTINGS,
     verbose: bool = True,
@@ -561,9 +563,14 @@ def growth_sequential(
     interpolation_abs_relative_k_error = float(interp["k_abs_rel_error"].mean())
     interpolation_abs_relative_c_error = float(interp["c_abs_rel_error"].mean())
 
-    transversality_residual = float(
-        tvc_residual(jnp.asarray(data_set.test_tvc_T, dtype=dtype), k, p)
+    log_tvc = float(
+        log_tvc_residual(jnp.asarray(data_set.test_tvc_T, dtype=dtype), k, p)
     )
+    # TVC holds when log(beta^t u'(c) k') -> -inf; reject an over-accumulation (capital bubble),
+    # which drives it positive. A collapse goes very negative and is (correctly) not rejected --
+    # that is an Euler/feasibility failure, not a transversality one.
+    transversality_ok = bool(log_tvc < log_tvc_threshold)
+    accepted = accepted and transversality_ok
 
     results = {
         "k_0": k_0,
@@ -584,7 +591,8 @@ def growth_sequential(
         "interpolation_abs_relative_k_error": interpolation_abs_relative_k_error,
         "interpolation_abs_relative_c_error": interpolation_abs_relative_c_error,
         "baseline_loss": baseline_loss,
-        "transversality_residual": transversality_residual,
+        "log_tvc_residual": log_tvc,
+        "transversality_ok": transversality_ok,
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
