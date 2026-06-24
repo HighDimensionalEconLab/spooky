@@ -85,14 +85,13 @@ class SequentialMLP(nnx.Module):
                     rngs=rngs,
                 )
             )
-        # Final layer is often special because you want control over the
-        # affine (bias) term and its initialization.
+        # Small head kernel so the untrained output starts near last_activation(0) * output_scale
+        # (a near-flat init at the problem's natural level). The bias uses nnx's default zero init.
         self.head = nnx.Linear(
             settings.mlp_width,
             1,
             use_bias=settings.last_bias,
-            kernel_init=nnx.initializers.normal(1e-4),
-            bias_init=nnx.initializers.zeros_init(),
+            kernel_init=nnx.initializers.normal(1e-3),
             dtype=dtype,
             param_dtype=dtype,
             rngs=rngs,

@@ -121,8 +121,7 @@ class HomotheticPolicyMLP(nnx.Module):
         self.head = nnx.Linear(
             settings.mlp_width,
             1,
-            kernel_init=nnx.initializers.normal(1e-4),
-            bias_init=nnx.initializers.zeros_init(),
+            kernel_init=nnx.initializers.normal(1e-3),
             dtype=dtype,
             param_dtype=dtype,
             rngs=rngs,
