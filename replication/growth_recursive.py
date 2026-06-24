@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import jsonargparse
+import numpy as np
+import pandas as pd
 
 import growth_recursive
 from replication.utilities import enable_compilation_cache, ensemble, save_experiment
 
 enable_compilation_cache()
 
+# Same butterfly k_0 range as the sequential package (spans both basins, crosses the kink).
+BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX = 0.4, 4.2
+
 
 def run(
     use_float64: bool = True,
     n_seeds: int = 100,
+    butterfly: bool = False,  # recursive butterfly basin grid is off by default
     verbose: bool = False,
 ):
     output_dir = ".results" if use_float64 else ".results_float32"
@@ -20,9 +26,7 @@ def run(
         delta=0.1,
         sigma=1.0,
         z_0=1.0,
-        mlp_width=16,
-        mlp_depth=3,
-        hidden_activation="silu",
+        hc_set=dict(mlp_width=16, mlp_depth=3, hidden_activation="silu"),
         use_float64=use_float64,
         verbose=verbose,
         measure_compilation=False,
@@ -42,12 +46,67 @@ def run(
 
     std_stop = dict(
         val_loss_threshold=1e-9 if use_float64 else 3e-8,
-        test_euler_mean_abs_threshold=1e-4 if use_float64 else 2e-4,
         max_epochs=100,
         max_train_time=30.0,
     )
     go("g0", k_0=0.4, g=0.0, stop_set=std_stop)  # capital -> steady state
     go("g_positive", k_0=0.4, g=0.02, stop_set=std_stop)  # balanced growth path
+
+    # Butterfly basin outcome (correct / false-positive / failed) over the k_0 grid.
+    # Euler-only training (no transversality trajectory): the softplus(0) flat init at k_0
+    # starts each IC on the correct side of the kink, which selects the basin on its own.
+    def butterfly_grid(name, g, seeds, num_attempts, n_points):
+        grid = np.linspace(BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX, n_points)
+        bf_stop = dict(
+            num_attempts=num_attempts,
+            max_epochs=80,
+            max_train_time=3.0,
+            val_loss_threshold=1e-9 if use_float64 else 3e-8,
+        )
+        rows, trajs = [], []
+        for k0 in grid:
+            results_df, frames = ensemble(
+                growth_recursive.growth_recursive,
+                seeds,
+                options={
+                    **common,
+                    "a": 0.5,
+                    "b_1": 3.0,
+                    "b_2": 2.5,
+                    "k_0": float(k0),
+                    "g": g,
+                    "hc_set": dict(mlp_width=16, mlp_depth=4, hidden_activation="silu"),
+                    "data_set": dict(settle_T=400),
+                    "stop_set": bf_stop,
+                },
+            )
+            rows.append(results_df)
+            if seeds == 1:  # keep the single trajectory per IC for the basin plot
+                trajs.append(
+                    frames["test_df"].assign(
+                        k_0=float(k0),
+                        basin_correct=bool(results_df["basin_correct"].iloc[0]),
+                        false_positive=bool(results_df["false_positive"].iloc[0]),
+                    )
+                )
+            print(
+                f"{name} k_0={k0:.3f}: P(correct)={results_df['basin_correct'].mean():.2f}"
+            )
+        frames_out = {"test_df": pd.concat(trajs, ignore_index=True)} if trajs else {}
+        save_experiment(
+            name,
+            pd.concat(rows, ignore_index=True),
+            frames_out,
+            output_dir,
+            dict(use_float64=use_float64, n_seeds=seeds),
+            prefix="growth_recursive",
+        )
+
+    # One seed per initial condition; dense g=0 grid crossing the kink (retried until it
+    # converges -- these solve fast or not at all). Off by default (the sequential growth
+    # butterfly figure already covers this); enable with --butterfly true.
+    if butterfly:
+        butterfly_grid("butterfly_g0", g=0.0, seeds=1, num_attempts=10, n_points=200)
 
 
 if __name__ == "__main__":

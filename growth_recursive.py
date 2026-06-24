@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import functools
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +16,8 @@ from nlls_gram import UnderdeterminedLevenbergMarquardt
 
 from utilities import OptimizerSettings
 
-# Deterministic recursive neoclassical-growth solver.
+# Deterministic recursive neoclassical-growth solver: learn a homothetic policy k'(z, k),
+# roll it forward, and (for butterfly production) classify which steady state it settles to.
 
 ACTIVATIONS = {
     "tanh": jnp.tanh,
@@ -28,7 +30,7 @@ ACTIVATIONS = {
 
 
 @struct.dataclass
-class Params:
+class StructuralParameters:
     alpha: jax.Array
     beta: jax.Array
     delta: jax.Array
@@ -39,42 +41,151 @@ class Params:
     b2: jax.Array
     k_thr: jax.Array
 
+    # Build by casting every field to `dtype` (generic; reusable across these classes).
+    @classmethod
+    def create(cls, dtype, **kwargs):
+        return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
 
+    # Hashable by value to key the lru_cache'd shooting_baseline (auto __eq__ stays exact).
+    def __hash__(self):
+        return hash(tuple(float(getattr(self, f)) for f in self.__dataclass_fields__))
+
+
+@dataclass
+class DataSettings:
+    train_T: int = 40
+    train_tvc_T: int = 200  # rollout horizon for the transversality accept/retry check
+    num_train_trajectories: int = 1
+    test_T: int = 50
+    num_test_trajectories: int = 1
+    settle_T: int = 400
+    baseline_T: int = 200
+    policy_grid_size: int = 100
+
+
+# Model-specific stopping / acceptance criteria (override via stop_set).
+@dataclass(frozen=True)
+class StoppingCriteria:
+    max_epochs: int = 50
+    max_train_time: float = 15.0
+    train_steps_per_epoch: int = 16
+    num_attempts: int = 3
+    val_loss_threshold: float = 1e-9  # accept when the training Euler MSE clears this
+    log_tvc_threshold: float = (
+        1.0  # reject if the log-TVC exceeds this (a capital bubble)
+    )
+
+
+# Bespoke architecture settings for PolicyMLP (override via hc_set). Mirrors the
+# SequentialMLP / SequentialMLPSettings pattern, kept local to this model: the prominent fields
+# are pinned in the driver signature; the runtime-derived k_scale / kappa_center / kappa_scale are
+# folded in with replace() before construction.
+@dataclass(frozen=True)
+class PolicyMLPSettings:
+    mlp_width: int = 16
+    mlp_depth: int = 3
+    hidden_activation: str = "silu"
+    k_scale: float = 1.0
+    kappa_center: float = 0.0
+    kappa_scale: float = 1.0
+
+
+# Homothetic policy net: state [z, k] -> next-period capital k'(z, k). The input is detrended to
+# kappa = k/z and normalized; the output is z * k_scale * softplus(head), preserving homogeneity.
+class PolicyMLP(nnx.Module):
+    def __init__(self, settings: PolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
+        self.k_scale = settings.k_scale
+        self.kappa_center = settings.kappa_center
+        self.kappa_scale = settings.kappa_scale
+        self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
+        self.layers = nnx.List(
+            [
+                nnx.Linear(
+                    1, settings.mlp_width, dtype=dtype, param_dtype=dtype, rngs=rngs
+                )
+            ]
+        )
+        for _ in range(settings.mlp_depth - 1):
+            self.layers.append(
+                nnx.Linear(
+                    settings.mlp_width,
+                    settings.mlp_width,
+                    dtype=dtype,
+                    param_dtype=dtype,
+                    rngs=rngs,
+                )
+            )
+        self.head = nnx.Linear(
+            settings.mlp_width,
+            1,
+            kernel_init=nnx.initializers.normal(1e-4),
+            bias_init=nnx.initializers.zeros_init(),
+            dtype=dtype,
+            param_dtype=dtype,
+            rngs=rngs,
+        )
+
+    def __call__(self, state):
+        z, k = state[0], state[1]
+        kappa = k / z
+        h = jnp.atleast_1d((kappa - self.kappa_center) / self.kappa_scale)
+        for lyr in self.layers:
+            h = self.hidden_activation(lyr(h))
+        raw = self.head(h)[0]
+        return z * self.k_scale * jax.nn.softplus(raw)
+
+
+# Stopping criterion: stop on the training Euler MSE only.
+def stop_reason(train_loss, diverged, elapsed, stop_set):
+    if train_loss < stop_set.val_loss_threshold:
+        return "early_stopping_met"
+    if diverged:
+        return "loss_divergence"
+    if elapsed > stop_set.max_train_time:
+        return "max_time_reached"
+    return None
+
+
+# Economic model functions (used by the solver below)
+# f(z,k) = z a max(kappa^alpha, b1 kappa^alpha - b2), kappa = k/z
 def production(z, k, p):
     kappa = k / z
     base = kappa**p.alpha
     return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-def mpk(z, k, p):  # marginal product of capital, f'(k)
+# f'(k): marginal product of capital, kinked at kappa = k_thr
+def mpk(z, k, p):
     kappa = k / z
     base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
     return jnp.where(kappa > p.k_thr, p.b1 * base, base)
 
 
+# c = f(z,k) + (1-delta) k - k'  (floored at 1e-12)
 def consumption(z, k, k_next, p):
-    # Budget identity, clamped strictly positive.
     return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
 
 
-def euler_residual(state, model, p):
+# Single-period Euler residual: sigma log(c'/c) - log(beta (1 - delta + f'(k'))).
+# `policy` is the learned map state -> next capital; the state is [z, k].
+def euler_residual(state, policy, p):
     z, k = state[0], state[1]
-    k_next = model(state)
+    k_next = policy(state)
     c_t = consumption(z, k, k_next, p)
     z_next = (1.0 + p.g) * z
     state_next = jnp.array([z_next, k_next])
-    k_next2 = model(state_next)
+    k_next2 = policy(state_next)
     c_next = consumption(z_next, k_next, k_next2, p)
     return p.sigma * jnp.log(c_next / c_t) - jnp.log(
         p.beta * (1.0 - p.delta + mpk(z_next, k_next, p))
     )
 
 
-def simulate(state0s, T, model, p):
-    # state0s (n, 2) -> trajectories (n, T, 2) and terminal states (n, 2).
+# Roll the policy forward: state0s (n, 2) -> trajectories (n, T, 2) and terminal states (n, 2).
+def simulate(state0s, T, policy, p):
     def one_trajectory(state0):
         def step(state, _):
-            k_next = model(state)
+            k_next = policy(state)
             z_next = (1.0 + p.g) * state[0]
             return jnp.array([z_next, k_next]), state
 
@@ -84,15 +195,15 @@ def simulate(state0s, T, model, p):
     return jax.vmap(one_trajectory)(state0s)
 
 
-def euler_residuals_on_rollout(state0s, T, model, p):
-    traj, _ = simulate(state0s, T, model, p)
+def euler_residuals_on_rollout(state0s, T, policy, p):
+    traj, _ = simulate(state0s, T, policy, p)
     flat = traj.reshape(-1, 2)
-    return jax.vmap(lambda s: euler_residual(s, model, p))(flat)
+    return jax.vmap(lambda s: euler_residual(s, policy, p))(flat)
 
 
-def rollout_df(state0s, T, model, p):
-    traj, _ = simulate(state0s, T, model, p)
-    k_next = jax.vmap(jax.vmap(model))(traj)
+def rollout_df(state0s, T, policy, p):
+    traj, _ = simulate(state0s, T, policy, p)
+    k_next = jax.vmap(jax.vmap(policy))(traj)
     z = traj[..., 0]
     k = traj[..., 1]
     arrays = jax.device_get(
@@ -114,154 +225,57 @@ def rollout_df(state0s, T, model, p):
     )
 
 
-class PolicyMLP(nnx.Module):
-    # Homothetic policy net state [z, k] -> next-period capital k'(z, k).
-    def __init__(
-        self,
-        *,
-        width,
-        depth,
-        k_scale,
-        kappa_center,
-        kappa_scale,
-        hidden_activation,
-        dtype,
-        rngs: nnx.Rngs,
-    ):
-        self.k_scale = k_scale
-        self.kappa_center = kappa_center
-        self.kappa_scale = kappa_scale
-        self.hidden_activation = ACTIVATIONS[hidden_activation]
-        self.layers = nnx.List(
-            [nnx.Linear(1, width, dtype=dtype, param_dtype=dtype, rngs=rngs)]
-        )
-        for _ in range(depth - 1):
-            self.layers.append(
-                nnx.Linear(width, width, dtype=dtype, param_dtype=dtype, rngs=rngs)
-            )
-        self.head = nnx.Linear(
-            width,
-            1,
-            kernel_init=nnx.initializers.normal(1e-4),
-            bias_init=nnx.initializers.zeros_init(),
-            dtype=dtype,
-            param_dtype=dtype,
-            rngs=rngs,
-        )
-
-    def __call__(self, state):
-        z, k = state[0], state[1]
-        kappa = k / z
-        h = jnp.atleast_1d((kappa - self.kappa_center) / self.kappa_scale)
-        for lyr in self.layers:
-            h = self.hidden_activation(lyr(h))
-        raw = self.head(h)[0]
-        return z * self.k_scale * jax.nn.softplus(raw)
+# Natural-log transversality (no-bubble) residual at the rolled-out horizon T, per initial
+# state: log[ beta^T (1+g)^{T(1-sigma)} c_tilde_T^{-sigma} kappa_{T+1} / k_scale ] -> -inf.
+# Kept in logs and never exponentiated, so the accept/reject test (log_tvc < threshold)
+# matches growth_sequential: a capital bubble drives the log positive and is rejected.
+def log_tvc_residual(state0s, T, policy, p, k_scale):
+    _, final = simulate(state0s, T, policy, p)
+    z_T, k_T = final[:, 0], final[:, 1]
+    k_Tp1 = jax.vmap(policy)(final)
+    c_tilde_T = jnp.maximum(consumption(z_T, k_T, k_Tp1, p) / z_T, 1e-12)
+    kappa_Tp1 = k_Tp1 / ((1.0 + p.g) * z_T)
+    log_discount = T * (jnp.log(p.beta) + (1.0 - p.sigma) * jnp.log(1.0 + p.g))
+    return (
+        log_discount
+        - p.sigma * jnp.log(c_tilde_T)
+        + jnp.log(kappa_Tp1)
+        - jnp.log(k_scale)
+    )
 
 
-@dataclass
-class DataSettings:
-    train_T: int = 40
-    train_tvc_T: int = 200
-    num_train_trajectories: int = 1
-    num_train_tvc_trajectories: int = 0
-    num_val_trajectories: int = 0  # 0 => train-as-val (no separate validation)
-    test_T: int = 50
-    num_test_trajectories: int = 1
-    settle_T: int = 400
-    redraw_ic: bool = False
-    k0_min: float = 0.4
-    k0_max: float = 2.5
-    z0_min: float = 1.0
-    z0_max: float = 1.0
-    num_train_draws: int = 16
-    baseline_k_min: float = 0.4
-    baseline_k_max: float = 25.0
-    baseline_grid_size: int = 128
-    baseline_T: int = 200
-    policy_grid_size: int = 100
-
-
-# Model-specific stopping / acceptance criteria (defaults baked in, like DataSettings; override
-# via the `stop_set` argument). The LM optimizer knobs live in utilities.OptimizerSettings
-# (the `opt_set` argument); the TVC penalty weight is the top-level `tvc_penalty` argument.
-@dataclass(frozen=True)
-class StoppingCriteria:
-    max_epochs: int = 50
-    max_train_time: float = 15.0
-    train_steps_per_epoch: int = 16
-    num_attempts: int = 3
-    val_loss_threshold: float = 1e-9
-    val_tvc_threshold: float = 1e-6
-    test_euler_mean_abs_threshold: float = 1e-4
-    transversality_residual_threshold: float = 1e-6
-
-
-# Detrended (kappa = k/z) economics and baselines.
+# Detrended economics (kappa = k/z), for the shooting baseline + the c_bar/mpk_bar diagnostics.
 def fhat(kappa, p):
     base = kappa**p.alpha
     return p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-def fhat_k(kappa, p):
+def fhat_k(kappa, p):  # detrended marginal product, kinked at kappa = k_thr
     base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
     return jnp.where(kappa > p.k_thr, p.b1 * base, base)
 
 
+# Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'.
 def c_tilde(kappa, kappa_next, p):
     return jnp.maximum(
         fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
     )
 
 
-def euler_detrended(kappa, kappa_next, kappa_next2, p):
-    c_t = c_tilde(kappa, kappa_next, p)
-    c_next = c_tilde(kappa_next, kappa_next2, p)
-    return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-        p.beta * (1.0 - p.delta + fhat_k(kappa_next, p))
-    )
-
-
-def solve_least_squares(residual, x0, *, max_iter=400, tol=1e-22, init_damping=1e-3):
-    solver = UnderdeterminedLevenbergMarquardt(
-        residual, jac="vjp", linear_solver="cholesky", init_damping=init_damping
-    )
-
-    @jax.jit
-    def step(x, state):
-        return solver.update(x, state, None)
-
-    x = x0
-    state = solver.init(x.dtype)
-    loss = float("inf")
-    for _ in range(max_iter):
-        x, state, info = step(x, state)
-        loss = float(info.loss)
-        if loss < tol:
-            break
-    return x, loss
-
-
-def make_params(alpha, beta, delta, g, sigma, a, b1, b2, k_thr, dtype):
-    return Params(
-        alpha=jnp.asarray(alpha, dtype=dtype),
-        beta=jnp.asarray(beta, dtype=dtype),
-        delta=jnp.asarray(delta, dtype=dtype),
-        g=jnp.asarray(g, dtype=dtype),
-        sigma=jnp.asarray(sigma, dtype=dtype),
-        a=jnp.asarray(a, dtype=dtype),
-        b1=jnp.asarray(b1, dtype=dtype),
-        b2=jnp.asarray(b2, dtype=dtype),
-        k_thr=jnp.asarray(k_thr, dtype=dtype),
-    )
-
-
 @functools.lru_cache(maxsize=None)
-def shooting_baseline(econ, kappa_0, kappa_ss, N, use_float64):
-    # Shooting two-point BVP for the detrended path kappa_0..kappa_N, terminal
-    # anchored at kappa_ss; unknowns are the interior nodes.
+def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
+    # Detrended kappa-space; reads only p's production params (z_0/k_0 unused).
     dtype = jnp.float64 if use_float64 else jnp.float32
-    p = make_params(*econ, dtype)
+
+    # Detrended Euler residual (used only here): c_tilde + the marginal product fhat_k inlined.
+    def euler_det(kappa, kappa_next, kappa_next2):
+        c_t = c_tilde(kappa, kappa_next, p)
+        c_next = c_tilde(kappa_next, kappa_next2, p)
+        base = p.a * p.alpha * kappa_next ** (p.alpha - 1.0)
+        fhat_k_next = jnp.where(kappa_next > p.k_thr, p.b1 * base, base)
+        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
+            p.beta * (1.0 - p.delta + fhat_k_next)
+        )
 
     def residual(interior, _batch):
         path = jnp.concatenate(
@@ -271,41 +285,31 @@ def shooting_baseline(econ, kappa_0, kappa_ss, N, use_float64):
                 jnp.array([kappa_ss], dtype=dtype),
             ]
         )
-        return jax.vmap(
-            lambda i: euler_detrended(path[i], path[i + 1], path[i + 2], p)
-        )(jnp.arange(N - 1))
+        return jax.vmap(lambda i: euler_det(path[i], path[i + 1], path[i + 2]))(
+            jnp.arange(n - 1)
+        )
 
-    interior0 = jnp.linspace(kappa_0, kappa_ss, N + 1, dtype=dtype)[1:-1]
-    interior, loss = solve_least_squares(residual, interior0)
+    solver = UnderdeterminedLevenbergMarquardt(residual, jac="vjp", init_damping=1e-3)
+
+    @jax.jit
+    def step(x, state):
+        return solver.update(x, state, None)
+
+    x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
+    state = solver.init(dtype)
+    loss = float("inf")
+    for _ in range(400):
+        x, state, info = step(x, state)
+        loss = float(info.loss)
+        if loss < 1e-22:
+            break
     path = jnp.concatenate(
-        [
-            jnp.array([kappa_0], dtype=dtype),
-            interior,
-            jnp.array([kappa_ss], dtype=dtype),
-        ]
+        [jnp.array([kappa_0], dtype=dtype), x, jnp.array([kappa_ss], dtype=dtype)]
     )
     return np.asarray(path), loss
 
 
-@functools.lru_cache(maxsize=None)
-def collocation_baseline(econ, kappa_min, kappa_max, grid_size, use_float64):
-    # 1-D detrended Euler collocation for the homothetic policy phi(kappa) = kappa'.
-    dtype = jnp.float64 if use_float64 else jnp.float32
-    p = make_params(*econ, dtype)
-    nodes = jnp.linspace(kappa_min, kappa_max, grid_size, dtype=dtype)
-
-    def residual(phi_vals, _batch):
-        phi_next = jnp.interp(phi_vals, nodes, phi_vals)
-        c_t = c_tilde(nodes, phi_vals, p)
-        c_next = c_tilde(phi_vals, phi_next, p)
-        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-            p.beta * (1.0 - p.delta + fhat_k(phi_vals, p))
-        )
-
-    phi_vals, loss = solve_least_squares(residual, nodes)
-    return np.asarray(nodes), np.asarray(phi_vals), loss
-
-
+# Re-trend a detrended shooting path back into a (z, k) DataFrame baseline aligned on t.
 def path_summary(kappa_path, z_0, g, p):
     T = len(kappa_path) - 1
     z = z_0 * (1.0 + g) ** np.arange(T)
@@ -324,40 +328,6 @@ def path_summary(kappa_path, z_0, g, p):
     )
 
 
-def collocation_summary(test_ics_np, nodes, phi_vals, T, g, p):
-    rows = []
-    for i in range(test_ics_np.shape[0]):
-        z_t, k_t = test_ics_np[i, 0], test_ics_np[i, 1]
-        for t in range(T):
-            kappa = k_t / z_t
-            kappa_next = float(np.interp(kappa, nodes, phi_vals))
-            z_next = (1.0 + g) * z_t
-            k_next = z_next * kappa_next
-            rows.append(
-                {
-                    "trajectory": i,
-                    "t": t,
-                    "z": z_t,
-                    "k": k_t,
-                    "k_next": k_next,
-                    "c": z_t * float(c_tilde(kappa, kappa_next, p)),
-                    "mpk": float(fhat_k(kappa, p)),
-                }
-            )
-            z_t, k_t = z_next, k_next
-    return pd.DataFrame(rows)
-
-
-def stop_reason(val_mse, val_tvc, diverged, elapsed, stop_set):
-    if val_mse < stop_set.val_loss_threshold and val_tvc < stop_set.val_tvc_threshold:
-        return "early_stopping_met"
-    if diverged:
-        return "loss_divergence"
-    if elapsed > stop_set.max_train_time:
-        return "max_time_reached"
-    return None
-
-
 def growth_recursive(
     k_0: float = 0.4,
     z_0: float = 1.0,
@@ -371,16 +341,18 @@ def growth_recursive(
     a: float | None = None,
     b_1: float | None = None,
     b_2: float | None = None,
-    k_scale: float | None = None,
-    mlp_width: int = 16,
-    mlp_depth: int = 3,
-    hidden_activation: str = "silu",
     use_float64: bool = True,
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
+    # Prominent MLP fields pinned inline so a default change won't silently shift them; the runtime
+    # k_scale / kappa_center / kappa_scale are folded in with replace() below.
+    hc_set: PolicyMLPSettings = PolicyMLPSettings(
+        mlp_width=16,
+        mlp_depth=3,
+        hidden_activation="silu",
+    ),
     # Optimizer settings (shared utilities.OptimizerSettings): this gram-lm-only driver overrides
-    # just the LM fields inline with its tuned values and ignores the rest (optimizer/adam/lbfgs);
-    # jsonargparse merges partial --opt_set overrides over this instance.
+    # just the LM fields inline and ignores the rest; --opt_set merges partial overrides.
     opt_set: OptimizerSettings = OptimizerSettings(
         init_damping=2.2e-6,
         damping_decrease=0.352,
@@ -388,11 +360,7 @@ def growth_recursive(
         geodesic_acceleration=True,
         geodesic_acceptance_ratio=0.897,
     ),
-    # Stopping / acceptance criteria (defaults baked into the struct; override via --stop_set).
     stop_set: StoppingCriteria = StoppingCriteria(),
-    # Weight on the transversality penalty row in the training residual (used when
-    # data_set.num_train_tvc_trajectories > 0, e.g. the butterfly experiments).
-    tvc_penalty: float = 4.23,
     verbose: bool = True,
     record_trajectories: bool = False,
     measure_compilation: bool = True,
@@ -402,15 +370,27 @@ def growth_recursive(
         jax.config.update("jax_default_matmul_precision", "highest")
 
     dtype = jnp.float64 if use_float64 else jnp.float32
+    # Butterfly (two steady states) is enabled exactly when all of a, b_1, b_2 are given.
     butterfly = not (a is None or b_1 is None or b_2 is None)
     if butterfly:
         a_v, b1_v, b2_v = float(a), float(b_1), float(b_2)
         k_thr = (b2_v / (b1_v - 1.0)) ** (1.0 / alpha)
     else:
         a_v, b1_v, b2_v, k_thr = 1.0, 1.0, 0.0, float("inf")
-    econ = (alpha, beta, delta, g, sigma, a_v, b1_v, b2_v, k_thr)
-    p = make_params(*econ, dtype)
+    p = StructuralParameters.create(
+        dtype,
+        alpha=alpha,
+        beta=beta,
+        delta=delta,
+        g=g,
+        sigma=sigma,
+        a=a_v,
+        b1=b1_v,
+        b2=b2_v,
+        k_thr=k_thr,
+    )
 
+    # Steady-state MPK from the Euler eq: beta (1 - delta + f'(k_ss)) = (1+g)^sigma
     growth_wedge = (1.0 + g) ** sigma / beta - (1.0 - delta)
     mpk_ss = growth_wedge
 
@@ -432,62 +412,38 @@ def growth_recursive(
         kappa_center = kappa_ss
         kappa_scale = kappa_ss
 
-    k_scale = k_0 if k_scale is None else k_scale
+    # Fold the runtime-derived output scaling / input normalization into the hypothesis class,
+    # then construct PolicyMLP directly from hc_set (a fresh random init per rngs).
+    # The head inits near zero, so the untrained output is a flat line at z * k_scale *
+    # softplus(0) = z * k_scale * ln 2; dividing k_0 by ln 2 lifts that flat start to k_0
+    # (mirrors growth_sequential's output_scale), so the butterfly starts on the correct
+    # side of the kink.
+    k_scale = k_0 / math.log(2.0)
+    hc_set = replace(
+        hc_set, k_scale=k_scale, kappa_center=kappa_center, kappa_scale=kappa_scale
+    )
     rngs = nnx.Rngs(seed)
 
-    def make_model(rngs):
-        return PolicyMLP(
-            width=mlp_width,
-            depth=mlp_depth,
-            k_scale=k_scale,
-            kappa_center=kappa_center,
-            kappa_scale=kappa_scale,
-            hidden_activation=hidden_activation,
-            dtype=dtype,
-            rngs=rngs,
-        )
+    # Fixed graphdef for the hypothesis class so the trainable weights theta are all differentiable.
+    graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    graphdef = nnx.split(make_model(nnx.Rngs(0)), nnx.Param)[0]
-
-    ic_rng = np.random.default_rng(seed)
     single_ic = jnp.array([[z_0, k_0]], dtype=dtype)
 
     def draw_ics(n):
-        if not data_set.redraw_ic:
-            return jnp.broadcast_to(single_ic, (n, 2))
-        k = ic_rng.uniform(data_set.k0_min, data_set.k0_max, n)
-        z = ic_rng.uniform(data_set.z0_min, data_set.z0_max, n)
-        return jnp.asarray(np.stack([z, k], axis=1), dtype=dtype)
+        return jnp.broadcast_to(single_ic, (n, 2))
 
-    num_euler_ic = (
-        data_set.num_train_draws
-        if data_set.redraw_ic
-        else data_set.num_train_trajectories
-    )
-    num_tvc_ic = (
-        data_set.num_train_draws
-        if data_set.redraw_ic
-        else data_set.num_train_tvc_trajectories
-    )
+    num_euler_ic = data_set.num_train_trajectories
     train_T = data_set.train_T
-    train_tvc_T = data_set.train_tvc_T
+    train_tvc_T = data_set.train_tvc_T  # post-hoc transversality diagnostic only
 
-    def residual_fn(params, batch):
-        m = nnx.merge(graphdef, params)
-        euler_ics, tvc_ics = batch
-        euler = euler_residuals_on_rollout(euler_ics, train_T, m, p)
-        resid = euler / jnp.sqrt(euler.size)
-        if num_tvc_ic == 0:
-            return resid
-        _, final = simulate(tvc_ics, train_tvc_T, m, p)
-        z_T, k_T = final[:, 0], final[:, 1]
-        k_Tp1 = jax.vmap(m)(final)
-        c_T = consumption(z_T, k_T, k_Tp1, p)
-        c_tilde_T = jnp.maximum(c_T / z_T, 1e-12)
-        kappa_Tp1 = k_Tp1 / ((1.0 + p.g) * z_T)
-        discount = (p.beta * (1.0 + p.g) ** (1.0 - p.sigma)) ** train_tvc_T
-        tvc = discount * c_tilde_T ** (-p.sigma) * kappa_Tp1 / k_scale
-        return jnp.concatenate([resid, jnp.sqrt(tvc_penalty) * tvc])
+    # Training residual: Euler rows on the rolled-out trajectory, scaled by 1/sqrt(size).
+    # The softplus(0) flat init (z*k_scale*softplus(0) = z*k_0) selects the butterfly basin,
+    # so no transversality penalty row is needed in training; the log-TVC enters only at the
+    # accept/retry gate below.
+    def residual_fn(theta, batch):
+        policy = nnx.merge(graphdef, theta)
+        euler = euler_residuals_on_rollout(batch, train_T, policy, p)
+        return euler / jnp.sqrt(euler.size)
 
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
@@ -501,103 +457,55 @@ def growth_recursive(
     )
 
     @jax.jit
-    def train_step(params, lm_state, batch):
-        return solver.update(params, lm_state, batch)
-
-    @jax.jit
-    def euler_metrics_jit(state0s, m):
-        r = euler_residuals_on_rollout(state0s, train_T, m, p)
-        return {"euler_mse": jnp.mean(r**2), "euler_mean_abs": jnp.mean(jnp.abs(r))}
-
-    def euler_metrics(state0s, m):
-        return jax.tree.map(lambda x: x.item(), euler_metrics_jit(state0s, m))
-
-    @jax.jit
-    def tvc_residual_jit(state0s, m):
-        _, final = simulate(state0s, train_tvc_T, m, p)
-        z_T, k_T = final[:, 0], final[:, 1]
-        k_Tp1 = jax.vmap(m)(final)
-        c_tilde_T = jnp.maximum(consumption(z_T, k_T, k_Tp1, p) / z_T, 1e-12)
-        kappa_Tp1 = k_Tp1 / ((1.0 + p.g) * z_T)
-        discount = (p.beta * (1.0 + p.g) ** (1.0 - p.sigma)) ** train_tvc_T
-        return jnp.mean(
-            jnp.abs(discount * c_tilde_T ** (-p.sigma) * kappa_Tp1 / k_scale)
-        )
-
-    def tvc_residual(state0s, m):
-        return tvc_residual_jit(state0s, m).item()
+    def train_step(theta, lm_state, batch):
+        return solver.update(theta, lm_state, batch)
 
     frames = []
 
-    def record_frame(attempt, epoch, step, params, ics):
-        df = rollout_df(ics, train_T, nnx.merge(graphdef, params), p)
+    def record_frame(attempt, epoch, step, theta, ics):
+        df = rollout_df(ics, train_T, nnx.merge(graphdef, theta), p)
         df.insert(0, "frame", len(frames))
         df.insert(1, "attempt", attempt)
         df.insert(2, "epoch", epoch)
         df.insert(3, "step", step)
         frames.append(df)
 
+    test_ics = draw_ics(data_set.num_test_trajectories)
     accepted = False
     compile_time = np.nan
-    validate = data_set.num_val_trajectories > 0
     for attempt in range(1, stop_set.num_attempts + 1):
-        model = make_model(rngs)
-        _, params = nnx.split(model, nnx.Param)
+        policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
+        _, theta = nnx.split(policy, nnx.Param)
         lm_state = solver.init(dtype)
-        batch = (draw_ics(num_euler_ic), draw_ics(num_tvc_ic))
+        batch = draw_ics(num_euler_ic)
 
         if measure_compilation:
-            # Warm up the jits once to isolate compile time.
+            # Warm up train_step once to isolate its compile time (the only jit in the loop).
             compile_start = time.perf_counter()
-            warm_params, warm_lm_state, warm_info = train_step(params, lm_state, batch)
-            warm_model = nnx.merge(graphdef, warm_params)
-            warm_val_ics = (
-                draw_ics(data_set.num_val_trajectories) if validate else batch[0]
-            )
-            jax.block_until_ready(
-                (
-                    warm_params,
-                    warm_lm_state,
-                    float(warm_info.loss),
-                    euler_metrics(warm_val_ics, warm_model),
-                    tvc_residual(warm_val_ics, warm_model),
-                )
-            )
+            warm_theta, warm_lm_state, _ = train_step(theta, lm_state, batch)
+            jax.block_until_ready((warm_theta, warm_lm_state))
             compile_time = time.perf_counter() - compile_start
 
         start_time = time.perf_counter()
         stopping_reason = "max_epochs"
-        val_metrics = {"euler_mse": np.nan, "euler_mean_abs": np.nan}
-        val_tvc = train_loss = np.nan
-        epoch = -1
+        train_loss = np.nan
         for epoch in range(stop_set.max_epochs):
             for step in range(stop_set.train_steps_per_epoch):
                 if record_trajectories:
-                    record_frame(attempt, epoch, step, params, batch[0])
-                params, lm_state, info = train_step(params, lm_state, batch)
+                    record_frame(attempt, epoch, step, theta, batch)
+                theta, lm_state, info = train_step(theta, lm_state, batch)
             train_loss = float(info.loss)
             if not np.isfinite(train_loss):
                 train_loss = float(info.loss_old)
 
-            model = nnx.merge(graphdef, params)
-            check_ics = (
-                draw_ics(data_set.num_val_trajectories) if validate else batch[0]
-            )
-            val_metrics = euler_metrics(check_ics, model)
-            val_tvc = tvc_residual(check_ics, model)
             if verbose:
                 print(
-                    f"attempt {attempt}, epoch {epoch}: train_ssq={train_loss:.3e} "
-                    f"val={val_metrics['euler_mse']:.3e} val_tvc={val_tvc:.1e} "
+                    f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
                     f"damping={float(lm_state.damping):.1e}"
                 )
             diverged = not np.isfinite(float(info.loss_candidate))
-            diverged = diverged or not (
-                np.isfinite(val_metrics["euler_mse"]) and np.isfinite(val_tvc)
-            )
             reason = stop_reason(
-                val_metrics["euler_mse"],
-                val_tvc,
+                train_loss,
                 diverged,
                 time.perf_counter() - start_time,
                 stop_set,
@@ -605,48 +513,41 @@ def growth_recursive(
             if reason:
                 stopping_reason = reason
                 break
-            if data_set.redraw_ic:
-                batch = (draw_ics(num_euler_ic), draw_ics(num_tvc_ic))
-                lm_state = solver.init(dtype)
         train_time = time.perf_counter() - start_time
-        model = nnx.merge(graphdef, params)
+        policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, params, batch[0])
+            record_frame(attempt, epoch + 1, 0, theta, batch)
 
-        test_ics = draw_ics(data_set.num_test_trajectories)
-        test_metrics = euler_metrics(test_ics, model)
-        transversality_residual = tvc_residual(test_ics, model)
-        accepted = (
-            test_metrics["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
-            and transversality_residual < stop_set.transversality_residual_threshold
+        # Accept when training converged (Euler) AND the long-horizon transversality holds.
+        # The short-horizon training Euler can pass for a bubble path, so the log-TVC rolled
+        # out to train_tvc_T is what rejects it and triggers a retry. Unlike the path-fitting
+        # growth_sequential (whose Euler residual already sees a bubble, so its TVC is a single
+        # post-hoc check), the recursive policy needs the TVC inside the accept loop. Logs only.
+        log_tvc = float(
+            jnp.max(log_tvc_residual(test_ics, train_tvc_T, policy, p, k_scale))
         )
+        transversality_ok = bool(log_tvc < stop_set.log_tvc_threshold)
+        accepted = stopping_reason == "early_stopping_met" and transversality_ok
         if accepted:
             break
 
-    # NN test rollout and baseline, aligned on (trajectory, t).
-    nn_test = rollout_df(test_ics, data_set.test_T, model, p)
+    # Test Euler metrics on the final policy, computed once for reporting (not a gate).
+    test_resid = euler_residuals_on_rollout(test_ics, train_T, policy, p)
+    test_loss = float(jnp.mean(test_resid**2))
+    test_euler_mean_abs = float(jnp.mean(jnp.abs(test_resid)))
+
+    # NN test rollout and shooting baseline, aligned on (trajectory, t).
+    nn_test = rollout_df(test_ics, data_set.test_T, policy, p)
     test_ics_np = np.asarray(test_ics)
-    if data_set.redraw_ic and not butterfly:
-        kappa_min = data_set.baseline_k_min / data_set.z0_max
-        kappa_max = data_set.baseline_k_max / data_set.z0_min
-        nodes, phi_vals, baseline_loss = collocation_baseline(
-            econ,
-            float(kappa_min),
-            float(kappa_max),
-            data_set.baseline_grid_size,
-            use_float64,
-        )
-        base = collocation_summary(test_ics_np, nodes, phi_vals, data_set.test_T, g, p)
-    else:
-        kappa_path, baseline_loss = shooting_baseline(
-            econ, k_0 / z_0, float(kappa_ss), data_set.baseline_T, use_float64
-        )
-        one = path_summary(kappa_path, z_0, g, p).iloc[: data_set.test_T]
-        base = pd.concat(
-            [one.assign(trajectory=i) for i in range(test_ics_np.shape[0])],
-            ignore_index=True,
-        )
+    kappa_path, baseline_loss = shooting_baseline(
+        p, k_0 / z_0, float(kappa_ss), data_set.baseline_T, use_float64
+    )
+    one = path_summary(kappa_path, z_0, g, p).iloc[: data_set.test_T]
+    base = pd.concat(
+        [one.assign(trajectory=i) for i in range(test_ics_np.shape[0])],
+        ignore_index=True,
+    )
 
     test_df = nn_test.merge(
         base[["trajectory", "t", "k", "k_next", "c", "mpk"]],
@@ -663,25 +564,26 @@ def growth_recursive(
     test_df["c_abs_rel_error"] = test_df["c_rel_error"].abs()
     test_abs_relative_policy_error = float(test_df["k_abs_rel_error"].mean())
 
-    # Detrended policy function kappa'(kappa): trained net vs the collocation policy,
-    # detrended by z' = (1+g) so the 45-degree fixed points are the steady states.
+    # Detrended policy kappa'(kappa): trained net vs the shooting-path policy (consecutive path
+    # points trace the optimal policy), detrended by z' = (1+g) so the 45-degree fixed points are
+    # the steady states.
     lo, hi = sorted((k_0 / z_0, float(kappa_ss)))
     margin = 0.05 * (hi - lo) + 1e-6
     kappa_grid = np.linspace(lo - margin, hi + margin, data_set.policy_grid_size)
     states = jnp.asarray(
         np.stack([np.ones_like(kappa_grid), kappa_grid], axis=1), dtype=dtype
     )
-    kappa_next_nn = np.asarray(jax.vmap(model)(states)) / (1.0 + g)
-    kappa_lo = float(data_set.baseline_k_min)
-    kappa_hi = float(data_set.baseline_k_max)
-    nodes, phi_vals, _ = collocation_baseline(
-        econ, float(kappa_lo), float(kappa_hi), data_set.baseline_grid_size, use_float64
-    )
+    kappa_next_nn = np.asarray(jax.vmap(policy)(states)) / (1.0 + g)
+    path_kappa = np.asarray(kappa_path[:-1])
+    path_kappa_next = np.asarray(kappa_path[1:])
+    order = np.argsort(path_kappa)
     policy_df = pd.DataFrame(
         {
             "kappa": kappa_grid,
             "kappa_next_nn": kappa_next_nn,
-            "kappa_next_bar": np.interp(kappa_grid, nodes, phi_vals),
+            "kappa_next_bar": np.interp(
+                kappa_grid, path_kappa[order], path_kappa_next[order]
+            ),
         }
     )
 
@@ -696,20 +598,19 @@ def growth_recursive(
         "mpk_ss": mpk_ss,
         "seed": seed,
         "train_loss": train_loss,
-        "val_loss": val_metrics["euler_mse"],
-        "val_tvc": val_tvc,
-        "test_loss": test_metrics["euler_mse"],
-        "test_euler_mean_abs": test_metrics["euler_mean_abs"],
+        "test_loss": test_loss,
+        "test_euler_mean_abs": test_euler_mean_abs,
         "test_abs_relative_policy_error": test_abs_relative_policy_error,
         "baseline_loss": baseline_loss,
-        "transversality_residual": transversality_residual,
+        "log_tvc_residual": log_tvc,
+        "transversality_ok": transversality_ok,
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
         "train_time": train_time,
         "train_time_success": train_time if accepted else np.nan,
         "compile_time": compile_time,
-        "total_params": int(ravel_pytree(nnx.state(model, nnx.Param))[0].size),
+        "total_params": int(ravel_pytree(nnx.state(policy, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
         "train_T": train_T,
         "test_T": int(data_set.test_T),
@@ -718,7 +619,7 @@ def growth_recursive(
     if butterfly:
         # Forward-iterate the trained policy to settle_T and classify the basin it
         # reaches; tolerance is 5% of the kink.
-        _, final = simulate(single_ic, data_set.settle_T, model, p)
+        _, final = simulate(single_ic, data_set.settle_T, policy, p)
         kappa_final = float(final[0, 1] / final[0, 0])
         tol = 0.05 * k_thr
         correct_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
@@ -746,7 +647,7 @@ def growth_recursive(
             print(f"  {name}: {value}")
     df_trajectories = pd.concat(frames, ignore_index=True) if frames else None
     return results, {
-        "model": model,
+        "model": policy,
         "test_df": test_df,
         "policy_df": policy_df,
         "trajectories": df_trajectories,

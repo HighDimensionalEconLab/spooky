@@ -51,14 +51,15 @@ $\kappa$-centering / scaling that encodes balanced-growth invariance.*
 
 ## Optimizer
 
-*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`), the Euler
-residual on the rollout, and the transversality penalty term.*
+*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`) and the Euler
+residual on the rollout. Training is Euler-only — the homothetic `softplus(0)` flat init
+(flat at `k_0`) selects the butterfly basin, so the transversality condition is only
+monitored post-hoc, not penalized in the loss.*
 
 ## Solve
 
 *TODO: build the training initial conditions and rollout horizon, run training
-with retries, and collect per-step rollout snapshots; baselines via shooting /
-collocation.*
+with retries, and collect per-step rollout snapshots; baseline via shooting.*
 
 ## Diagnostics
 

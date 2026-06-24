@@ -28,7 +28,12 @@ from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
 
-from growth_recursive import DataSettings, StoppingCriteria, growth_recursive
+from growth_recursive import (
+    DataSettings,
+    PolicyMLPSettings,
+    StoppingCriteria,
+    growth_recursive,
+)
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 ```
@@ -38,8 +43,8 @@ Two helpers reused across the runs below.
 `plot_run` — a 2×2 figure. The top row and bottom-left show the test rollout for
 capital, consumption, and MPK (the learned policy `NN` in C0 over the shooting
 `baseline` in dashed C1), with dotted steady-state reference lines. The
-bottom-right shows the detrended policy $\kappa'(\kappa)$ against the collocation
-baseline with the 45° line, whose crossings are the steady states.
+bottom-right shows the detrended policy $\kappa'(\kappa)$ against the shooting-path
+policy baseline with the 45° line, whose crossings are the steady states.
 
 ```{python}
 def plot_run(test_df, policy_df, title, k_lines=(), c_lines=(), mpk_line=None, kappa_lines=()):
@@ -191,14 +196,12 @@ opposite steady states.
 
 ```{python}
 butterfly = dict(
-    a=0.5, b_1=3.0, b_2=2.5, mlp_depth=4,
-    data_set=DataSettings(train_T=30, train_tvc_T=200, num_train_tvc_trajectories=1, settle_T=400),
+    a=0.5, b_1=3.0, b_2=2.5, hc_set=PolicyMLPSettings(mlp_depth=4),
+    data_set=DataSettings(settle_T=400),
     stop_set=StoppingCriteria(
-        num_attempts=6, max_train_time=6.0, max_epochs=80,
-        val_loss_threshold=1e-9, val_tvc_threshold=1e-6,
-        test_euler_mean_abs_threshold=3e-5, transversality_residual_threshold=1e-6,
+        num_attempts=8, max_train_time=4.0, max_epochs=80,
+        val_loss_threshold=1e-9,
     ),
-    tvc_penalty=4.0,
 )
 results_lo, frames_lo = growth_recursive(k_0=1.2, g=0.0, record_trajectories=True, verbose=False, **butterfly)
 results_hi, frames_hi = growth_recursive(k_0=2.8, g=0.0, record_trajectories=False, verbose=False, **butterfly)
