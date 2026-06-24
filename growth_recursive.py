@@ -76,27 +76,30 @@ class StoppingCriteria:
     )
 
 
-# Bespoke architecture settings for PolicyMLP (override via hc_set). Mirrors the
+# Bespoke architecture settings for HomotheticPolicyMLP (override via hc_set). Mirrors the
 # SequentialMLP / SequentialMLPSettings pattern, kept local to this model: the prominent fields
-# are pinned in the driver signature; the runtime-derived k_scale / kappa_center / kappa_scale are
-# folded in with replace() before construction.
+# are pinned in the driver signature; the runtime-derived k_scale and kappa_0 (both from the
+# initial condition k_0 / z_0 only, never the solution) are folded in with replace() before
+# construction.
 @dataclass(frozen=True)
-class PolicyMLPSettings:
+class HomotheticPolicyMLPSettings:
     mlp_width: int = 16
     mlp_depth: int = 3
     hidden_activation: str = "silu"
     k_scale: float = 1.0
-    kappa_center: float = 0.0
-    kappa_scale: float = 1.0
+    kappa_0: float = (
+        1.0  # initial detrended capital k_0 / z_0; input normalization reference
+    )
 
 
-# Homothetic policy net: state [z, k] -> next-period capital k'(z, k). The input is detrended to
-# kappa = k/z and normalized; the output is z * k_scale * softplus(head), preserving homogeneity.
-class PolicyMLP(nnx.Module):
-    def __init__(self, settings: PolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
+# Homothetic-by-construction policy net: state [z, k] -> next-period capital k'(z, k). The input is
+# the detrended state kappa = k/z, normalized only by the initial condition kappa_0 = k_0/z_0 (no
+# solution-derived centering/scaling); the output is z * k_scale * softplus(head), so k'(z, k) is
+# homogeneous of degree one in (z, k).
+class HomotheticPolicyMLP(nnx.Module):
+    def __init__(self, settings: HomotheticPolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
         self.k_scale = settings.k_scale
-        self.kappa_center = settings.kappa_center
-        self.kappa_scale = settings.kappa_scale
+        self.kappa_0 = settings.kappa_0
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         self.layers = nnx.List(
             [
@@ -128,7 +131,7 @@ class PolicyMLP(nnx.Module):
     def __call__(self, state):
         z, k = state[0], state[1]
         kappa = k / z
-        h = jnp.atleast_1d((kappa - self.kappa_center) / self.kappa_scale)
+        h = jnp.atleast_1d((kappa - self.kappa_0) / self.kappa_0)
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
         raw = self.head(h)[0]
@@ -154,7 +157,10 @@ def production(z, k, p):
     return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-# f'(k): marginal product of capital, kinked at kappa = k_thr
+# f'(k): marginal product of capital, kinked at kappa = k_thr. The kink is intrinsic to the model
+# -- it is the discontinuity in the FOC where the kinked production function switches branches, not
+# a solution-derived hint -- so it legitimately enters the Euler residual and the net only ever
+# feels it through that residual, never as an input.
 def mpk(z, k, p):
     kappa = k / z
     base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
@@ -345,8 +351,8 @@ def growth_recursive(
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
     # Prominent MLP fields pinned inline so a default change won't silently shift them; the runtime
-    # k_scale / kappa_center / kappa_scale are folded in with replace() below.
-    hc_set: PolicyMLPSettings = PolicyMLPSettings(
+    # k_scale and kappa_0 (both from the initial condition k_0 / z_0) are folded in with replace().
+    hc_set: HomotheticPolicyMLPSettings = HomotheticPolicyMLPSettings(
         mlp_width=16,
         mlp_depth=3,
         hidden_activation="silu",
@@ -397,35 +403,36 @@ def growth_recursive(
     def kappa_star(branch_factor):
         return (growth_wedge / (alpha * branch_factor)) ** (1.0 / (alpha - 1.0))
 
+    # Steady states (and, under butterfly, the kink/basin split) -- EX-POST ONLY. These feed the
+    # shooting-baseline target, the basin classification, and the results dict; nothing here
+    # touches hc_set or the training / acceptance path, so the net carries no notion of the
+    # solution or of multiplicity.
     if butterfly:
         k_ss_low = kappa_star(a_v)
         k_ss_high = kappa_star(a_v * b1_v)
         kappa_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
         c_ss_low = float(fhat(k_ss_low, p) - (delta + g) * k_ss_low)
         c_ss_high = float(fhat(k_ss_high, p) - (delta + g) * k_ss_high)
-        kappa_center = k_thr
-        kappa_scale = max(k_thr, 1.0)
     else:
         k_ss = kappa_star(a_v)
         kappa_ss = k_ss
         c_ss = float(fhat(k_ss, p) - (delta + g) * k_ss)
-        kappa_center = kappa_ss
-        kappa_scale = kappa_ss
 
-    # Fold the runtime-derived output scaling / input normalization into the hypothesis class,
-    # then construct PolicyMLP directly from hc_set (a fresh random init per rngs).
-    # The head inits near zero, so the untrained output is a flat line at z * k_scale *
-    # softplus(0) = z * k_scale * ln 2; dividing k_0 by ln 2 lifts that flat start to k_0
-    # (mirrors growth_sequential's output_scale), so the butterfly starts on the correct
-    # side of the kink.
+    # Output scaling and input normalization, both from the initial condition only, folded into the
+    # hypothesis class; then construct HomotheticPolicyMLP from hc_set (a fresh random init per
+    # rngs). The head inits near zero, so the untrained output is the flat line
+    # z * k_scale * softplus(0) = z * k_scale * ln 2; dividing k_0 by ln 2 lifts that flat start to
+    # k_0 (mirrors growth_sequential's output_scale). The input is normalized to (kappa - kappa_0) /
+    # kappa_0 with kappa_0 = k_0 / z_0 -- a per-trajectory rescale that depends only on the initial
+    # condition, so no steady state or kink enters the net.
     k_scale = k_0 / math.log(2.0)
-    hc_set = replace(
-        hc_set, k_scale=k_scale, kappa_center=kappa_center, kappa_scale=kappa_scale
-    )
+    hc_set = replace(hc_set, k_scale=k_scale, kappa_0=k_0 / z_0)
     rngs = nnx.Rngs(seed)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are all differentiable.
-    graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
+    graphdef, _ = nnx.split(
+        HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
+    )
 
     single_ic = jnp.array([[z_0, k_0]], dtype=dtype)
 
@@ -474,7 +481,7 @@ def growth_recursive(
     accepted = False
     compile_time = np.nan
     for attempt in range(1, stop_set.num_attempts + 1):
-        policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
+        policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
         lm_state = solver.init(dtype)
         batch = draw_ics(num_euler_ic)

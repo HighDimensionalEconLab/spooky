@@ -30,7 +30,7 @@ from IPython.display import HTML
 
 from growth_recursive import (
     DataSettings,
-    PolicyMLPSettings,
+    HomotheticPolicyMLPSettings,
     StoppingCriteria,
     growth_recursive,
 )
@@ -196,7 +196,7 @@ opposite steady states.
 
 ```{python}
 butterfly = dict(
-    a=0.5, b_1=3.0, b_2=2.5, hc_set=PolicyMLPSettings(mlp_depth=4),
+    a=0.5, b_1=3.0, b_2=2.5, hc_set=HomotheticPolicyMLPSettings(mlp_depth=4),
     data_set=DataSettings(settle_T=400),
     stop_set=StoppingCriteria(
         num_attempts=8, max_train_time=4.0, max_epochs=80,
