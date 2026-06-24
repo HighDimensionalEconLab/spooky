@@ -13,10 +13,9 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
-from utilities import OptimizerSettings, SequentialMLP
+from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
 
-# Configuration dataclasses (OptimizerSettings is shared from utilities.py)
 @struct.dataclass
 class StructuralParameters:
     beta: jax.Array
@@ -24,6 +23,11 @@ class StructuralParameters:
     g: jax.Array
     c: jax.Array
     H: jax.Array
+
+    # Build by casting every field to `dtype` (generic; reusable across these classes).
+    @classmethod
+    def create(cls, dtype, **kwargs):
+        return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
 
 
 @dataclass
@@ -35,6 +39,16 @@ class DataSettings:
     train_t_values: list[int] | None = None
     test_T: int = 29
     test_tvc_T: int = 200
+
+
+# Stopping / training-loop criteria (override via stop_set).
+@dataclass(frozen=True)
+class StoppingCriteria:
+    max_epochs: int = 50
+    max_train_time: float = 15.0
+    train_steps_per_epoch: int = 5
+    train_loss_threshold: float = 1e-12
+    num_attempts: int = 3
 
 
 # Helpers: training grid construction and the stopping criterion
@@ -55,12 +69,12 @@ def make_train_t_grid(data_set, dtype):
     return jnp.asarray(vals, dtype=dtype)
 
 
-def stop_reason(train_loss, diverged, elapsed, opt_set):
-    if train_loss < opt_set.train_loss_threshold:
+def stop_reason(train_loss, diverged, elapsed, stop_set):
+    if train_loss < stop_set.train_loss_threshold:
         return "early_stopping_met"
     if diverged:
         return "loss_divergence"
-    if elapsed > opt_set.max_train_time:
+    if elapsed > stop_set.max_train_time:
         return "max_time_reached"
     return None
 
@@ -113,38 +127,18 @@ def asset_pricing_sequential(
     beta: float = 0.9,
     g: float = -0.1,
     c: float = 0.01,
-    mlp_width: int = 32,
-    mlp_depth: int = 3,
-    hidden_activation: str = "tanh",
-    last_activation: str = "softplus",
-    hidden_bias: bool = True,
-    last_bias: bool = True,
-    output_rescaling: str = "none",  # "none" | "exponential" | "linear"
     use_float64: bool = True,
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
-    # Driver-specific optimizer defaults: the shared OptimizerSettings has no field
-    # defaults, so every default lives here and partial overrides merge over it.
-    opt_set: OptimizerSettings = OptimizerSettings(
-        max_epochs=50,
-        max_train_time=15.0,
-        train_steps_per_epoch=5,
-        train_loss_threshold=1e-12,
-        num_attempts=3,
-        optimizer="gram-lm",  # "gram-lm" | "adam" | "lbfgs"
-        init_damping=1e-5,
-        damping_decrease=0.35,
-        damping_increase=8.0,
-        geodesic_acceleration=True,
-        geodesic_acceptance_ratio=0.8,
-        lr=1e-3,
-        decay_rate=0.99,
-        decay_steps=100,
-        adam_b1=0.9,
-        adam_b2=0.999,
-        lbfgs_memory_size=100,
-        lbfgs_linesearch_steps=20,
+    # Prominent MLP fields pinned inline so a default change won't silently shift them.
+    hc_set: SequentialMLPSettings = SequentialMLPSettings(
+        mlp_width=32,
+        mlp_depth=3,
+        hidden_activation="tanh",
+        last_activation="softplus",
     ),
+    opt_set: OptimizerSettings = OptimizerSettings(),
+    stop_set: StoppingCriteria = StoppingCriteria(),
     verbose: bool = True,
     record_snapshots: bool = False,
     measure_compilation: bool = True,
@@ -161,13 +155,7 @@ def asset_pricing_sequential(
     H = jnp.linalg.solve((jnp.eye(2, dtype=dtype) - beta_a * A).T, G)
 
     # Build the structural parameters (sp) and the training/test grids
-    sp = StructuralParameters(
-        beta=beta_a,
-        y_0=jnp.asarray(y_0, dtype=dtype),
-        g=jnp.asarray(g, dtype=dtype),
-        c=jnp.asarray(c, dtype=dtype),
-        H=H,
-    )
+    sp = StructuralParameters.create(dtype, beta=beta, y_0=y_0, g=g, c=c, H=H)
     t_train = make_train_t_grid(data_set, dtype)
     y_train = y(t_train, sp)
     train_data = {
@@ -179,20 +167,6 @@ def asset_pricing_sequential(
     y_test = y(t_test, sp)
     test_data = {"t": t_test, "y": y_test, "p_f": sp.H[0] + sp.H[1] * y_test}
     rngs = nnx.Rngs(seed)
-
-    # Build a fresh approximation with a new random init.
-    def make_function_approximation(rngs):
-        return SequentialMLP(
-            width=mlp_width,
-            depth=mlp_depth,
-            hidden_activation=hidden_activation,
-            last_activation=last_activation,
-            hidden_bias=hidden_bias,
-            last_bias=last_bias,
-            output_rescaling=output_rescaling,
-            dtype=dtype,
-            rngs=rngs,
-        )
 
     # The LM has a different iteration interface than the optax optimizers
     if opt_set.optimizer != "gram-lm":
@@ -212,7 +186,9 @@ def asset_pricing_sequential(
             )
             tx = optax.adam(schedule, b1=opt_set.adam_b1, b2=opt_set.adam_b2)
 
-        graphdef, _ = nnx.split(make_function_approximation(nnx.Rngs(0)), nnx.Param)
+        graphdef, _ = nnx.split(
+            SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
+        )
 
         @nnx.jit
         def train_step(p, optimizer):
@@ -232,16 +208,16 @@ def asset_pricing_sequential(
         if measure_compilation:
             # Warmup only triggers/times JIT compilation; Rngs(0) since the random
             # draw is discarded.
-            warm_p = make_function_approximation(nnx.Rngs(0))
+            warm_p = SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0))
             warm_opt = nnx.Optimizer(warm_p, tx, wrt=nnx.Param)
             compile_start = time.perf_counter()
             jax.block_until_ready(train_step(warm_p, warm_opt))
             compile_time = time.perf_counter() - compile_start
 
-        # Solve with up to opt_set.num_attempts random draws of the initial conditions.
+        # Solve with up to stop_set.num_attempts random draws of the initial conditions.
         accepted = False
-        for attempt in range(1, opt_set.num_attempts + 1):
-            p = make_function_approximation(rngs)
+        for attempt in range(1, stop_set.num_attempts + 1):
+            p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             optimizer = nnx.Optimizer(p, tx, wrt=nnx.Param)
             # Optionally create snapshots at every step for later analysis.
             snapshots = [snapshot(test_data, p, sp, 0)] if record_snapshots else []
@@ -251,8 +227,8 @@ def asset_pricing_sequential(
             train_loss = np.nan
             step_idx = 0
             # An "epoch" here is just a block of train steps between stopping checks
-            for epoch in range(opt_set.max_epochs):
-                for _ in range(opt_set.train_steps_per_epoch):
+            for epoch in range(stop_set.max_epochs):
+                for _ in range(stop_set.train_steps_per_epoch):
                     loss = train_step(p, optimizer)
                     step_idx += 1
                     if record_snapshots:
@@ -266,7 +242,7 @@ def asset_pricing_sequential(
                     train_loss,
                     not np.isfinite(train_loss),
                     time.perf_counter() - start_time,
-                    opt_set,
+                    stop_set,
                 )
                 if reason:
                     stopping_reason = reason
@@ -279,7 +255,9 @@ def asset_pricing_sequential(
     else:  # gram-lm
         # Fix the graphdef for the hypothesis class so the trainable weights theta
         # are all differentiable.
-        graphdef, _ = nnx.split(make_function_approximation(nnx.Rngs(0)), nnx.Param)
+        graphdef, _ = nnx.split(
+            SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
+        )
 
         def residual_fn(theta, data):
             p = nnx.merge(graphdef, theta)
@@ -307,15 +285,15 @@ def asset_pricing_sequential(
             # Warmup only triggers/times JIT compilation; Rngs(0) since the random
             # draw is discarded.
             _, warm_theta = nnx.split(
-                make_function_approximation(nnx.Rngs(0)), nnx.Param
+                SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
             )
             compile_start = time.perf_counter()
             jax.block_until_ready(train_step(warm_theta, solver.init(dtype)))
             compile_time = time.perf_counter() - compile_start
 
         accepted = False
-        for attempt in range(1, opt_set.num_attempts + 1):
-            p = make_function_approximation(rngs)
+        for attempt in range(1, stop_set.num_attempts + 1):
+            p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             # Get the initial trainable weights theta of the approximation
             _, theta = nnx.split(p, nnx.Param)
             lm_state = solver.init(dtype)
@@ -325,8 +303,8 @@ def asset_pricing_sequential(
             stopping_reason = "max_epochs"
             train_loss = np.nan
             step_idx = 0
-            for epoch in range(opt_set.max_epochs):
-                for _ in range(opt_set.train_steps_per_epoch):
+            for epoch in range(stop_set.max_epochs):
+                for _ in range(stop_set.train_steps_per_epoch):
                     # Step returns updated weights theta, LM solver state, and step info
                     theta, lm_state, info = train_step(theta, lm_state)
                     step_idx += 1
@@ -348,7 +326,7 @@ def asset_pricing_sequential(
                     train_loss,
                     not np.isfinite(float(info.loss_candidate)),
                     time.perf_counter() - start_time,
-                    opt_set,
+                    stop_set,
                 )
                 if reason:
                     stopping_reason = reason
@@ -411,13 +389,13 @@ def asset_pricing_sequential(
     }
 
     # Extract learned rescaling if appropriate
-    if output_rescaling == "exponential":
+    if hc_set.output_rescaling == "exponential":
         w = float(p.rescale_weight.value)
         results["rescale_weight"] = w
         results["learned_g"] = float(np.expm1(w))
         if abs(g) > 1e-12:
             results["rescale_rel_error"] = float((w - np.log1p(g)) / np.log1p(g))
-    elif output_rescaling == "linear":
+    elif hc_set.output_rescaling == "linear":
         results["rescale_bias"] = float(p.rescale_bias.value)
 
     if verbose:

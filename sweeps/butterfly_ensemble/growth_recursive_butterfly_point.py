@@ -12,6 +12,7 @@ from growth_recursive import (  # noqa: E402
     DataSettings,
     OptimizerSettings,
     Params,
+    StoppingCriteria,
     growth_recursive,
     simulate,
 )
@@ -56,7 +57,15 @@ def butterfly_point(
     mlp_depth: int = 4,
     use_float64: bool = True,
     data_set: DataSettings = DataSettings(),
-    opt_set: OptimizerSettings = OptimizerSettings(),
+    opt_set: OptimizerSettings = OptimizerSettings(
+        init_damping=2.2e-6,
+        damping_decrease=0.352,
+        damping_increase=9.57,
+        geodesic_acceleration=True,
+        geodesic_acceptance_ratio=0.897,
+    ),
+    stop_set: StoppingCriteria = StoppingCriteria(),
+    tvc_penalty: float = 4.23,
 ):
     k_thr = (b_2 / (b_1 - 1.0)) ** (1.0 / alpha)
     gw = 1.0 / beta - (1.0 - delta)
@@ -88,6 +97,8 @@ def butterfly_point(
         use_float64=use_float64,
         data_set=data_set,
         opt_set=opt_set,
+        stop_set=stop_set,
+        tvc_penalty=tvc_penalty,
         verbose=False,
     )
     accepted = bool(res["solution_accepted"])

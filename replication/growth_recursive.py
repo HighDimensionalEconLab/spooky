@@ -40,14 +40,14 @@ def run(
             name, results_df, frames, output_dir, meta, prefix="growth_recursive"
         )
 
-    std_opt = dict(
+    std_stop = dict(
         val_loss_threshold=1e-9 if use_float64 else 3e-8,
         test_euler_mean_abs_threshold=1e-4 if use_float64 else 2e-4,
         max_epochs=100,
         max_train_time=30.0,
     )
-    go("g0", k_0=0.4, g=0.0, opt_set=std_opt)  # capital -> steady state
-    go("g_positive", k_0=0.4, g=0.02, opt_set=std_opt)  # balanced growth path
+    go("g0", k_0=0.4, g=0.0, stop_set=std_stop)  # capital -> steady state
+    go("g_positive", k_0=0.4, g=0.02, stop_set=std_stop)  # balanced growth path
 
 
 if __name__ == "__main__":

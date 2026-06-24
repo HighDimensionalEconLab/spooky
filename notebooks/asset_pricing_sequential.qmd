@@ -28,7 +28,7 @@ from IPython.display import HTML
 
 from asset_pricing_sequential import (
     DataSettings,
-    OptimizerSettings,
+    SequentialMLPSettings,
     asset_pricing_sequential,
 )
 
@@ -192,7 +192,7 @@ it learns. This is the paper's `g_positive` setting.
 
 ```{python}
 results_g, frames_g = asset_pricing_sequential(
-    g=0.02, c=0.0, output_rescaling="exponential",
+    g=0.02, c=0.0, hc_set=SequentialMLPSettings(output_rescaling="exponential"),
     data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=49),
     record_snapshots=True,
     verbose=False,

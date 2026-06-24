@@ -16,80 +16,70 @@ ACTIVATIONS = {
 }
 
 
-# Optimizer settings shared by the sequential drivers (gram-lm, adam, lbfgs).
-# Intentionally has NO field defaults: each driver supplies its own defaults inline
-# via an `OptimizerSettings(...)` instance in its signature, and jsonargparse merges
-# partial overrides (CLI dicts or replication option dicts) over that instance.
-@dataclass
+# Optimizer settings shared across solvers; gram-lm-only drivers read just the LM subset.
+@dataclass(frozen=True)
 class OptimizerSettings:
-    max_epochs: int
-    max_train_time: float
-    train_steps_per_epoch: int
-    train_loss_threshold: float
-    num_attempts: int
-    optimizer: str  # "gram-lm" | "adam" | "lbfgs"
+    optimizer: str = "gram-lm"  # "gram-lm" | "adam" | "lbfgs"
     # LM settings
-    init_damping: float
-    damping_decrease: float
-    damping_increase: float
-    geodesic_acceleration: bool
-    geodesic_acceptance_ratio: float
+    init_damping: float = 1e-5
+    damping_decrease: float = 0.35
+    damping_increase: float = 8.0
+    geodesic_acceleration: bool = True
+    geodesic_acceptance_ratio: float = 0.8
     # Adam settings
-    lr: float
-    decay_rate: float
-    decay_steps: int
-    adam_b1: float
-    adam_b2: float
+    lr: float = 1e-3
+    decay_rate: float = 0.99
+    decay_steps: int = 100
+    adam_b1: float = 0.9
+    adam_b2: float = 0.999
     # L-BFGS settings
-    lbfgs_memory_size: int
-    lbfgs_linesearch_steps: int
+    lbfgs_memory_size: int = 100
+    lbfgs_linesearch_steps: int = 20
 
 
-# Flexible sequential approximation shared across the sequential solvers (e.g.,
-# asset pricing and growth). Maps a scalar input to a scalar output with a
-# configurable architecture, activations, and output rescaling.
+# MLP architecture / output settings for SequentialMLP (override via hc_set).
+@dataclass(frozen=True)
+class SequentialMLPSettings:
+    mlp_width: int = 32
+    mlp_depth: int = 3
+    hidden_activation: str = "tanh"
+    last_activation: str = "softplus"
+    hidden_bias: bool = True
+    last_bias: bool = True
+    output_rescaling: str = "none"  # "none" | "exponential" | "linear"
+    output_scale: float = 1.0
+
+
+# Scalar-in / scalar-out MLP shared by the sequential solvers; built from a SequentialMLPSettings.
 class SequentialMLP(nnx.Module):
-    def __init__(
-        self,
-        *,
-        width,
-        depth,
-        hidden_activation,
-        last_activation,
-        hidden_bias,
-        last_bias,
-        output_rescaling,
-        output_scale=1.0,
-        dtype,
-        rngs: nnx.Rngs,
-    ):
-        self.hidden_activation = ACTIVATIONS[hidden_activation]
-        self.last_activation = ACTIVATIONS[last_activation]
-        self.output_rescaling = output_rescaling
+    def __init__(self, settings: SequentialMLPSettings, *, dtype, rngs: nnx.Rngs):
+        self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
+        self.last_activation = ACTIVATIONS[settings.last_activation]
+        self.output_rescaling = settings.output_rescaling
         # Scales the raw output so the near-zero-init path sits at the problem's
         # natural level rather than at last_activation(0). Defaults to 1.0, which
         # leaves the output untouched (e.g., asset pricing).
-        self.output_scale = output_scale
+        self.output_scale = settings.output_scale
 
         # Setup the linear layers of the approximation, starting with the scalar input.
         self.layers = nnx.List(
             [
                 nnx.Linear(
                     1,
-                    width,
-                    use_bias=hidden_bias,
+                    settings.mlp_width,
+                    use_bias=settings.hidden_bias,
                     dtype=dtype,
                     param_dtype=dtype,
                     rngs=rngs,
                 )
             ]
         )
-        for _ in range(depth - 1):
+        for _ in range(settings.mlp_depth - 1):
             self.layers.append(
                 nnx.Linear(
-                    width,
-                    width,
-                    use_bias=hidden_bias,
+                    settings.mlp_width,
+                    settings.mlp_width,
+                    use_bias=settings.hidden_bias,
                     dtype=dtype,
                     param_dtype=dtype,
                     rngs=rngs,
@@ -98,9 +88,9 @@ class SequentialMLP(nnx.Module):
         # Final layer is often special because you want control over the
         # affine (bias) term and its initialization.
         self.head = nnx.Linear(
-            width,
+            settings.mlp_width,
             1,
-            use_bias=last_bias,
+            use_bias=settings.last_bias,
             kernel_init=nnx.initializers.normal(1e-4),
             bias_init=nnx.initializers.zeros_init(),
             dtype=dtype,
@@ -108,9 +98,9 @@ class SequentialMLP(nnx.Module):
             rngs=rngs,
         )
         # Add "learnable" parameters for the exponential and linear growth cases.
-        if output_rescaling == "exponential":
+        if settings.output_rescaling == "exponential":
             self.rescale_weight = nnx.Param(jnp.zeros((), dtype=dtype))
-        elif output_rescaling == "linear":
+        elif settings.output_rescaling == "linear":
             self.rescale_bias = nnx.Param(jnp.ones((), dtype=dtype))
 
     # Application of the approximation steps

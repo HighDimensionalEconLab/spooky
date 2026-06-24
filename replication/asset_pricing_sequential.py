@@ -11,19 +11,21 @@ enable_compilation_cache()
 def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     output_dir = ".results" if use_float64 else ".results_float32"
     train_loss_threshold = 1e-12 if use_float64 else 1e-7
-    common = dict(
-        beta=0.9,
-        y_0=0.08,
+    mlp = dict(
         mlp_depth=4,
         mlp_width=128,
         hidden_activation="tanh",
         last_activation="softplus",
         hidden_bias=True,
         last_bias=True,
+    )
+    common = dict(
+        beta=0.9,
+        y_0=0.08,
         use_float64=use_float64,
         verbose=verbose,
         measure_compilation=False,
-        opt_set=dict(
+        stop_set=dict(
             train_loss_threshold=train_loss_threshold,
             max_epochs=200,
             max_train_time=60.0,
@@ -35,12 +37,16 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         n_seeds=n_seeds,
     )
 
-    def go(name, **experiment):
+    def go(name, output_rescaling="none", **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
         results_df, frames = ensemble(
             asset_pricing_sequential.asset_pricing_sequential,
             n_seeds,
-            options={**common, **experiment},
+            options={
+                **common,
+                **experiment,
+                "hc_set": {**mlp, "output_rescaling": output_rescaling},
+            },
         )
         save_experiment(
             name,

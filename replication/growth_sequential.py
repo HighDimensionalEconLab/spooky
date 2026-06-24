@@ -16,6 +16,14 @@ BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX = 0.4, 4.2
 def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     output_dir = ".results" if use_float64 else ".results_float32"
     train_loss_threshold = 1e-12 if use_float64 else 1e-7
+    mlp = dict(
+        mlp_depth=4,
+        mlp_width=128,
+        hidden_activation="tanh",
+        last_activation="softplus",
+        hidden_bias=True,
+        last_bias=True,
+    )
     common = dict(
         beta=0.9,
         k_0=0.4,
@@ -23,16 +31,10 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         alpha=1.0 / 3.0,
         delta=0.1,
         sigma=1.0,
-        mlp_depth=4,
-        mlp_width=128,
-        hidden_activation="tanh",
-        last_activation="softplus",
-        hidden_bias=True,
-        last_bias=True,
         use_float64=use_float64,
         verbose=verbose,
         measure_compilation=False,
-        opt_set=dict(
+        stop_set=dict(
             train_loss_threshold=train_loss_threshold,
             max_epochs=200,
             max_train_time=60.0,
@@ -44,12 +46,16 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         n_seeds=n_seeds,
     )
 
-    def go(name, **experiment):
+    def go(name, output_rescaling="none", **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
         results_df, frames = ensemble(
             growth_sequential.growth_sequential,
             n_seeds,
-            options={**common, **experiment},
+            options={
+                **common,
+                **experiment,
+                "hc_set": {**mlp, "output_rescaling": output_rescaling},
+            },
         )
         save_experiment(
             name, results_df, frames, output_dir, meta, prefix="growth_sequential"
@@ -130,7 +136,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         bf_data = dict(
             train_t_min=0, train_t_max=29, test_T=50, test_tvc_T=200, settle_T=50
         )
-        bf_opt = dict(
+        bf_stop = dict(
             num_attempts=num_attempts,
             max_epochs=200,
             max_train_time=5.0,
@@ -149,9 +155,9 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
                     "b_2": 2.5,
                     "k_0": float(k0),
                     "g": g,
-                    "output_rescaling": output_rescaling,
+                    "hc_set": {**mlp, "output_rescaling": output_rescaling},
                     "data_set": bf_data,
-                    "opt_set": bf_opt,
+                    "stop_set": bf_stop,
                 },
             )
             rows.append(results_df)

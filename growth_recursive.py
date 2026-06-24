@@ -13,6 +13,8 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
+from utilities import OptimizerSettings
+
 # Deterministic recursive neoclassical-growth solver.
 
 ACTIVATIONS = {
@@ -180,20 +182,17 @@ class DataSettings:
     policy_grid_size: int = 100
 
 
-@dataclass
-class OptimizerSettings:
+# Model-specific stopping / acceptance criteria (defaults baked in, like DataSettings; override
+# via the `stop_set` argument). The LM optimizer knobs live in utilities.OptimizerSettings
+# (the `opt_set` argument); the TVC penalty weight is the top-level `tvc_penalty` argument.
+@dataclass(frozen=True)
+class StoppingCriteria:
     max_epochs: int = 50
     max_train_time: float = 15.0
     train_steps_per_epoch: int = 16
+    num_attempts: int = 3
     val_loss_threshold: float = 1e-9
     val_tvc_threshold: float = 1e-6
-    num_attempts: int = 3
-    tvc_penalty: float = 4.23
-    init_damping: float = 2.2e-6
-    damping_decrease: float = 0.352
-    damping_increase: float = 9.57
-    geodesic_acceleration: bool = True
-    geodesic_acceptance_ratio: float = 0.897
     test_euler_mean_abs_threshold: float = 1e-4
     transversality_residual_threshold: float = 1e-6
 
@@ -349,12 +348,12 @@ def collocation_summary(test_ics_np, nodes, phi_vals, T, g, p):
     return pd.DataFrame(rows)
 
 
-def stop_reason(val_mse, val_tvc, diverged, elapsed, opt_set):
-    if val_mse < opt_set.val_loss_threshold and val_tvc < opt_set.val_tvc_threshold:
+def stop_reason(val_mse, val_tvc, diverged, elapsed, stop_set):
+    if val_mse < stop_set.val_loss_threshold and val_tvc < stop_set.val_tvc_threshold:
         return "early_stopping_met"
     if diverged:
         return "loss_divergence"
-    if elapsed > opt_set.max_train_time:
+    if elapsed > stop_set.max_train_time:
         return "max_time_reached"
     return None
 
@@ -379,7 +378,21 @@ def growth_recursive(
     use_float64: bool = True,
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
-    opt_set: OptimizerSettings = OptimizerSettings(),
+    # Optimizer settings (shared utilities.OptimizerSettings): this gram-lm-only driver overrides
+    # just the LM fields inline with its tuned values and ignores the rest (optimizer/adam/lbfgs);
+    # jsonargparse merges partial --opt_set overrides over this instance.
+    opt_set: OptimizerSettings = OptimizerSettings(
+        init_damping=2.2e-6,
+        damping_decrease=0.352,
+        damping_increase=9.57,
+        geodesic_acceleration=True,
+        geodesic_acceptance_ratio=0.897,
+    ),
+    # Stopping / acceptance criteria (defaults baked into the struct; override via --stop_set).
+    stop_set: StoppingCriteria = StoppingCriteria(),
+    # Weight on the transversality penalty row in the training residual (used when
+    # data_set.num_train_tvc_trajectories > 0, e.g. the butterfly experiments).
+    tvc_penalty: float = 4.23,
     verbose: bool = True,
     record_trajectories: bool = False,
     measure_compilation: bool = True,
@@ -474,7 +487,7 @@ def growth_recursive(
         kappa_Tp1 = k_Tp1 / ((1.0 + p.g) * z_T)
         discount = (p.beta * (1.0 + p.g) ** (1.0 - p.sigma)) ** train_tvc_T
         tvc = discount * c_tilde_T ** (-p.sigma) * kappa_Tp1 / k_scale
-        return jnp.concatenate([resid, jnp.sqrt(opt_set.tvc_penalty) * tvc])
+        return jnp.concatenate([resid, jnp.sqrt(tvc_penalty) * tvc])
 
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
@@ -527,7 +540,7 @@ def growth_recursive(
     accepted = False
     compile_time = np.nan
     validate = data_set.num_val_trajectories > 0
-    for attempt in range(1, opt_set.num_attempts + 1):
+    for attempt in range(1, stop_set.num_attempts + 1):
         model = make_model(rngs)
         _, params = nnx.split(model, nnx.Param)
         lm_state = solver.init(dtype)
@@ -557,8 +570,8 @@ def growth_recursive(
         val_metrics = {"euler_mse": np.nan, "euler_mean_abs": np.nan}
         val_tvc = train_loss = np.nan
         epoch = -1
-        for epoch in range(opt_set.max_epochs):
-            for step in range(opt_set.train_steps_per_epoch):
+        for epoch in range(stop_set.max_epochs):
+            for step in range(stop_set.train_steps_per_epoch):
                 if record_trajectories:
                     record_frame(attempt, epoch, step, params, batch[0])
                 params, lm_state, info = train_step(params, lm_state, batch)
@@ -587,7 +600,7 @@ def growth_recursive(
                 val_tvc,
                 diverged,
                 time.perf_counter() - start_time,
-                opt_set,
+                stop_set,
             )
             if reason:
                 stopping_reason = reason
@@ -605,8 +618,8 @@ def growth_recursive(
         test_metrics = euler_metrics(test_ics, model)
         transversality_residual = tvc_residual(test_ics, model)
         accepted = (
-            test_metrics["euler_mean_abs"] < opt_set.test_euler_mean_abs_threshold
-            and transversality_residual < opt_set.transversality_residual_threshold
+            test_metrics["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
+            and transversality_residual < stop_set.transversality_residual_threshold
         )
         if accepted:
             break

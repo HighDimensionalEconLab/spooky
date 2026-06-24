@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -15,10 +15,9 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
-from utilities import OptimizerSettings, SequentialMLP
+from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
 
-# Configuration dataclasses (OptimizerSettings is shared from utilities.py)
 @struct.dataclass
 class StructuralParameters:
     alpha: jax.Array
@@ -32,6 +31,15 @@ class StructuralParameters:
     b1: jax.Array
     b2: jax.Array
     k_thr: jax.Array
+
+    # Build by casting every field to `dtype` (generic; reusable across these classes).
+    @classmethod
+    def create(cls, dtype, **kwargs):
+        return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
+
+    # Hashable by value to key the lru_cache'd shooting_baseline (auto __eq__ stays exact).
+    def __hash__(self):
+        return hash(tuple(float(getattr(self, f)) for f in self.__dataclass_fields__))
 
 
 @dataclass
@@ -50,29 +58,14 @@ class DataSettings:
     settle_T: int = 50
 
 
-# The shared OptimizerSettings has no field defaults, so this driver's full set of
-# defaults lives here. Importable for callers (e.g. notebooks) that want to override
-# a few fields via dataclasses.replace(DEFAULT_OPTIMIZER_SETTINGS, ...).
-DEFAULT_OPTIMIZER_SETTINGS = OptimizerSettings(
-    max_epochs=50,
-    max_train_time=15.0,
-    train_steps_per_epoch=5,
-    train_loss_threshold=1e-12,
-    num_attempts=3,
-    optimizer="gram-lm",  # "gram-lm" | "adam" | "lbfgs"
-    init_damping=1e-5,
-    damping_decrease=0.35,
-    damping_increase=8.0,
-    geodesic_acceleration=True,
-    geodesic_acceptance_ratio=0.8,
-    lr=1e-3,
-    decay_rate=0.99,
-    decay_steps=100,
-    adam_b1=0.9,
-    adam_b2=0.999,
-    lbfgs_memory_size=100,
-    lbfgs_linesearch_steps=20,
-)
+# Stopping / training-loop criteria (override via stop_set).
+@dataclass(frozen=True)
+class StoppingCriteria:
+    max_epochs: int = 50
+    max_train_time: float = 15.0
+    train_steps_per_epoch: int = 5
+    train_loss_threshold: float = 1e-12
+    num_attempts: int = 3
 
 
 # Helpers: training grid construction and the stopping criterion
@@ -93,31 +86,17 @@ def make_train_t_grid(data_set, dtype):
     return jnp.asarray(vals, dtype=dtype)
 
 
-def stop_reason(train_loss, diverged, elapsed, opt_set):
-    if train_loss < opt_set.train_loss_threshold:
+def stop_reason(train_loss, diverged, elapsed, stop_set):
+    if train_loss < stop_set.train_loss_threshold:
         return "early_stopping_met"
     if diverged:
         return "loss_divergence"
-    if elapsed > opt_set.max_train_time:
+    if elapsed > stop_set.max_train_time:
         return "max_time_reached"
     return None
 
 
 # Economic model functions (used by the solver below)
-def make_params(alpha, beta, delta, g, sigma, z_0, k_0, a, b1, b2, k_thr, dtype):
-    return StructuralParameters(
-        alpha=jnp.asarray(alpha, dtype=dtype),
-        beta=jnp.asarray(beta, dtype=dtype),
-        delta=jnp.asarray(delta, dtype=dtype),
-        g=jnp.asarray(g, dtype=dtype),
-        sigma=jnp.asarray(sigma, dtype=dtype),
-        z_0=jnp.asarray(z_0, dtype=dtype),
-        k_0=jnp.asarray(k_0, dtype=dtype),
-        a=jnp.asarray(a, dtype=dtype),
-        b1=jnp.asarray(b1, dtype=dtype),
-        b2=jnp.asarray(b2, dtype=dtype),
-        k_thr=jnp.asarray(k_thr, dtype=dtype),
-    )
 
 
 # Productivity DGP  z_t = z_0 (1+g)^t.  Fills data["z_t"]/["z_tp1"] and the diagnostics; the ML
@@ -194,11 +173,9 @@ def c_tilde(kappa, kappa_next, p):
 
 
 @functools.lru_cache(maxsize=None)
-def shooting_baseline(
-    alpha, beta, delta, g, sigma, a, b1, b2, k_thr, kappa_0, kappa_ss, n, use_float64
-):
+def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
+    # Detrended kappa-space; reads only p's production params (z_0/k_0 unused).
     dtype = jnp.float64 if use_float64 else jnp.float32
-    p = make_params(alpha, beta, delta, g, sigma, 1.0, 1.0, a, b1, b2, k_thr, dtype)
 
     # Detrended Euler residual (used only here): c_tilde + the marginal product fhat_k inlined.
     def euler_det(kappa, kappa_next, kappa_next2):
@@ -282,19 +259,20 @@ def growth_sequential(
     a: float | None = None,
     b_1: float | None = None,
     b_2: float | None = None,
-    mlp_width: int = 32,
-    mlp_depth: int = 3,
-    hidden_activation: str = "tanh",
-    last_activation: str = "softplus",
-    hidden_bias: bool = True,
-    last_bias: bool = True,
-    output_rescaling: str = "none",  # "none" | "exponential" | "linear"
     use_float64: bool = True,
     matmul_highest: bool = True,
     # Reject (solution_accepted=False) if the log-TVC residual exceeds this (good runs are << 0).
     log_tvc_threshold: float = 1.0,
     data_set: DataSettings = DataSettings(),
-    opt_set: OptimizerSettings = DEFAULT_OPTIMIZER_SETTINGS,
+    # Prominent MLP fields pinned inline so a default change won't silently shift them.
+    hc_set: SequentialMLPSettings = SequentialMLPSettings(
+        mlp_width=32,
+        mlp_depth=3,
+        hidden_activation="tanh",
+        last_activation="softplus",
+    ),
+    opt_set: OptimizerSettings = OptimizerSettings(),
+    stop_set: StoppingCriteria = StoppingCriteria(),
     verbose: bool = True,
     record_snapshots: bool = False,
     measure_compilation: bool = True,
@@ -312,8 +290,19 @@ def growth_sequential(
     else:
         butterfly = False
         a_v, b1_v, b2_v, k_thr = 1.0, 1.0, 0.0, float("inf")
-    p = make_params(
-        alpha, beta, delta, g, sigma, z_0, k_0, a_v, b1_v, b2_v, k_thr, dtype
+    p = StructuralParameters.create(
+        dtype,
+        alpha=alpha,
+        beta=beta,
+        delta=delta,
+        g=g,
+        sigma=sigma,
+        z_0=z_0,
+        k_0=k_0,
+        a=a_v,
+        b1=b1_v,
+        b2=b2_v,
+        k_thr=k_thr,
     )
 
     # Steady-state MPK from the Euler eq: beta (1 - delta + f'(k_ss)) = (1+g)^sigma
@@ -336,19 +325,7 @@ def growth_sequential(
         int(data_set.baseline_T), int(data_set.test_T) + 2, int(data_set.test_tvc_T) + 2
     )
     kappa_path, baseline_loss = shooting_baseline(
-        float(alpha),
-        float(beta),
-        float(delta),
-        float(g),
-        float(sigma),
-        a_v,
-        b1_v,
-        b2_v,
-        k_thr,
-        k_0 / z_0,
-        float(kappa_ss),
-        baseline_N,
-        use_float64,
+        p, k_0 / z_0, float(kappa_ss), baseline_N, use_float64
     )
 
     def benchmark(t_grid):
@@ -380,25 +357,13 @@ def growth_sequential(
     # from a plain softplus head); for the butterfly it starts a high initial
     # condition at k_0, above the kink, so it falls into the correct basin.
     output_scale = max(1.0, k_0 / math.log(2.0))
-
-    # Build a fresh approximation k(t) of the capital path (new random init).
-    def make_function_approximation(rngs):
-        return SequentialMLP(
-            width=mlp_width,
-            depth=mlp_depth,
-            hidden_activation=hidden_activation,
-            last_activation=last_activation,
-            hidden_bias=hidden_bias,
-            last_bias=last_bias,
-            output_rescaling=output_rescaling,
-            output_scale=output_scale,
-            dtype=dtype,
-            rngs=rngs,
-        )
+    hc_set = replace(hc_set, output_scale=output_scale)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are
     # all differentiable; shared by both optimizer interfaces below.
-    graphdef, _ = nnx.split(make_function_approximation(nnx.Rngs(0)), nnx.Param)
+    graphdef, _ = nnx.split(
+        SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
+    )
     accepted = False
 
     # The LM has a different iteration interface than the optax optimizers
@@ -437,14 +402,14 @@ def growth_sequential(
         if measure_compilation:
             # Warmup only triggers/times JIT compilation; Rngs(0) since the random
             # draw is discarded.
-            warm_k = make_function_approximation(nnx.Rngs(0))
+            warm_k = SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0))
             warm_opt = nnx.Optimizer(warm_k, tx, wrt=nnx.Param)
             compile_start = time.perf_counter()
             jax.block_until_ready(train_step(warm_k, warm_opt))
             compile_time = time.perf_counter() - compile_start
 
-        for attempt in range(1, opt_set.num_attempts + 1):
-            k = make_function_approximation(rngs)
+        for attempt in range(1, stop_set.num_attempts + 1):
+            k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             optimizer = nnx.Optimizer(k, tx, wrt=nnx.Param)
             snapshots = [snapshot(test_data, k, p, 0)] if record_snapshots else []
 
@@ -452,8 +417,8 @@ def growth_sequential(
             stopping_reason = "max_epochs"
             train_loss = np.nan
             step_idx = 0
-            for epoch in range(opt_set.max_epochs):
-                for _ in range(opt_set.train_steps_per_epoch):
+            for epoch in range(stop_set.max_epochs):
+                for _ in range(stop_set.train_steps_per_epoch):
                     loss = train_step(k, optimizer)
                     step_idx += 1
                     if record_snapshots:
@@ -467,7 +432,7 @@ def growth_sequential(
                     train_loss,
                     not np.isfinite(train_loss),
                     time.perf_counter() - start_time,
-                    opt_set,
+                    stop_set,
                 )
                 if reason:
                     stopping_reason = reason
@@ -502,14 +467,14 @@ def growth_sequential(
             # Warmup only triggers/times JIT compilation; Rngs(0) since the random
             # draw is discarded.
             _, warm_theta = nnx.split(
-                make_function_approximation(nnx.Rngs(0)), nnx.Param
+                SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
             )
             compile_start = time.perf_counter()
             jax.block_until_ready(train_step(warm_theta, solver.init(dtype)))
             compile_time = time.perf_counter() - compile_start
 
-        for attempt in range(1, opt_set.num_attempts + 1):
-            k = make_function_approximation(rngs)
+        for attempt in range(1, stop_set.num_attempts + 1):
+            k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             _, theta = nnx.split(k, nnx.Param)
             lm_state = solver.init(dtype)
             snapshots = [snapshot(test_data, k, p, 0)] if record_snapshots else []
@@ -518,8 +483,8 @@ def growth_sequential(
             stopping_reason = "max_epochs"
             train_loss = np.nan
             step_idx = 0
-            for epoch in range(opt_set.max_epochs):
-                for _ in range(opt_set.train_steps_per_epoch):
+            for epoch in range(stop_set.max_epochs):
+                for _ in range(stop_set.train_steps_per_epoch):
                     theta, lm_state, info = train_step(theta, lm_state)
                     step_idx += 1
                     if record_snapshots:
@@ -538,7 +503,7 @@ def growth_sequential(
                     train_loss,
                     not np.isfinite(float(info.loss_candidate)),
                     time.perf_counter() - start_time,
-                    opt_set,
+                    stop_set,
                 )
                 if reason:
                     stopping_reason = reason
@@ -636,13 +601,13 @@ def growth_sequential(
     else:
         results["k_ss"] = float(kappa_ss)
         results["c_ss"] = c_ss
-    if output_rescaling == "exponential":
+    if hc_set.output_rescaling == "exponential":
         w = float(k.rescale_weight.value)
         results["rescale_weight"] = w
         results["learned_g"] = float(np.expm1(w))
         if abs(g) > 1e-12:
             results["rescale_rel_error"] = float((w - np.log1p(g)) / np.log1p(g))
-    elif output_rescaling == "linear":
+    elif hc_set.output_rescaling == "linear":
         results["rescale_bias"] = float(k.rescale_bias.value)
 
     if verbose:
