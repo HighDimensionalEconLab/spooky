@@ -15,6 +15,7 @@ This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Ho
 
 ```{python}
 import sys
+from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
 
@@ -26,7 +27,7 @@ from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
 
-from growth_sequential import growth_sequential, DataSettings, OptimizerSettings
+from growth_sequential import growth_sequential, DataSettings, DEFAULT_OPTIMIZER_SETTINGS
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 ```
@@ -217,8 +218,12 @@ opposite steady states.
 butterfly = dict(
     a=0.5, b_1=3.0, b_2=2.5, mlp_depth=4,
     data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=50, test_tvc_T=200, settle_T=50),
-    opt_set=OptimizerSettings(
-        num_attempts=6, max_epochs=200, max_train_time=30.0, train_loss_threshold=1e-12
+    opt_set=replace(
+        DEFAULT_OPTIMIZER_SETTINGS,
+        num_attempts=6,
+        max_epochs=200,
+        max_train_time=30.0,
+        train_loss_threshold=1e-12,
     ),
 )
 results_lo, frames_lo = growth_sequential(k_0=1.2, g=0.0, record_snapshots=True, verbose=False, **butterfly)
