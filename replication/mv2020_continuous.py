@@ -8,7 +8,7 @@ from replication.utilities import enable_compilation_cache, ensemble, save_exper
 enable_compilation_cache()
 
 
-def run(use_float64: bool = True, verbose: bool = False):
+def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
     output_dir = ".results" if use_float64 else ".results_float32"
     common = dict(
         use_float64=use_float64,
@@ -16,13 +16,13 @@ def run(use_float64: bool = True, verbose: bool = False):
         measure_compilation=False,
         data_set=dict(num_test_trajectories=128),  # ensemble of stochastic paths
     )
-    meta = dict(use_float64=use_float64)
+    meta = dict(use_float64=use_float64, n_seeds=n_seeds)
 
     def go(name, **experiment):
-        print(f"{name}: -> {output_dir}/")
+        print(f"{name}: {n_seeds} seeds -> {output_dir}/")
         results_df, frames = ensemble(
             mv_red_2020_rbc_continuous.mv_red_2020_rbc_continuous,
-            1,
+            n_seeds,
             options={**common, **experiment},
         )
         save_experiment(

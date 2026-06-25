@@ -6,7 +6,7 @@ import jsonargparse
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from replication.utilities import style
+from replication.utilities import style, write_summary
 
 
 def fig_stochastic(test_df, path):
@@ -55,6 +55,7 @@ def figures(output_dir: str = ".results"):
     out = pathlib.Path(output_dir)
     test_df = pd.read_parquet(out / "mv2020_continuous_stochastic_test_df.parquet")
     fig_stochastic(test_df, str(out / "mv2020_continuous_stochastic.pdf"))
+    write_summary(out, "mv2020_continuous")
     print(f"wrote mv2020_continuous figures to {output_dir}/")
 
 
