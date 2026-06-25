@@ -16,8 +16,8 @@ def fig_stochastic(test_df, path):
     # optimality residuals stand in for the discrete relative policy error. Each
     # trajectory drawn translucently; x-axis is t throughout.
     df = test_df.assign(
-        bond_res=test_df["euler_bond"].abs(),
-        cap_res=test_df["euler_cap"].abs(),
+        bond_res=test_df["euler_b"].abs(),
+        cap_res=test_df["euler_k"].abs(),
     )
     paths = df.groupby(["seed", "trajectory"])
     alpha = 0.15
