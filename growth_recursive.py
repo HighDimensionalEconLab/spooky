@@ -55,9 +55,7 @@ class StructuralParameters:
 class DataSettings:
     train_T: int = 40
     train_tvc_T: int = 200  # rollout horizon for the transversality accept/retry check
-    num_train_trajectories: int = 1
     test_T: int = 50
-    num_test_trajectories: int = 1
     settle_T: int = 400
     baseline_T: int = 200
     policy_grid_size: int = 100
@@ -334,8 +332,10 @@ def path_summary(kappa_path, z_0, g, p):
 
 
 def growth_recursive(
-    k_0: float = 0.4,
+    k_0: float | list[float] = 0.4,
     z_0: float = 1.0,
+    # Optional held-out test initial capital(s); defaults to the train set (k_0) when None.
+    test_k_0: float | list[float] | None = None,
     seed: int = 0,
     beta: float = 0.9,
     alpha: float = 1.0 / 3.0,
@@ -403,29 +403,51 @@ def growth_recursive(
         return (growth_wedge / (alpha * branch_factor)) ** (1.0 / (alpha - 1.0))
 
     # Steady states (and, under butterfly, the kink/basin split) -- EX-POST ONLY. These feed the
-    # shooting-baseline target, the basin classification, and the results dict; nothing here
-    # touches hc_set or the training / acceptance path, so the net carries no notion of the
-    # solution or of multiplicity.
+    # per-IC shooting-baseline targets, the basin classification, and the results dict; nothing
+    # here touches hc_set or the training / acceptance path, so the net carries no notion of the
+    # solution or of multiplicity. target_ss(kappa0) is the steady state an IC starting at kappa0
+    # shoots to (butterfly: the side of the kink it starts on).
     if butterfly:
         k_ss_low = kappa_star(a_v)
         k_ss_high = kappa_star(a_v * b1_v)
-        kappa_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
         c_ss_low = float(fhat(k_ss_low, p) - (delta + g) * k_ss_low)
         c_ss_high = float(fhat(k_ss_high, p) - (delta + g) * k_ss_high)
+
+        def target_ss(kappa0):
+            return k_ss_low if kappa0 < k_thr else k_ss_high
     else:
         k_ss = kappa_star(a_v)
-        kappa_ss = k_ss
         c_ss = float(fhat(k_ss, p) - (delta + g) * k_ss)
+
+        def target_ss(kappa0):
+            return k_ss
+
+    # Train / test initial conditions: each a set of detrended capitals sharing z_0. A scalar k_0
+    # reproduces the single-trajectory case; test_k_0 defaults to the train set. The IC count is
+    # just the list length -- the deterministic policy gets distinct trajectories only from
+    # distinct ICs. Training and the accept gate use train_ics; the ex-post diagnostics use
+    # test_ics.
+    k_0s = np.atleast_1d(np.asarray(k_0, dtype=float))
+    test_k_0s = (
+        k_0s if test_k_0 is None else np.atleast_1d(np.asarray(test_k_0, dtype=float))
+    )
+    train_ics = jnp.asarray(
+        np.stack([np.full_like(k_0s, z_0), k_0s], axis=1), dtype=dtype
+    )
+    test_ics = jnp.asarray(
+        np.stack([np.full_like(test_k_0s, z_0), test_k_0s], axis=1), dtype=dtype
+    )
 
     # Output scaling and input normalization, both from the initial condition only, folded into the
     # hypothesis class; then construct HomotheticPolicyMLP from hc_set (a fresh random init per
     # rngs). The head inits near zero, so the untrained output is the flat line
-    # z * k_scale * softplus(0) = z * k_scale * ln 2; dividing k_0 by ln 2 lifts that flat start to
-    # k_0 (mirrors growth_sequential's output_scale). The input is normalized to (kappa - kappa_0) /
-    # kappa_0 with kappa_0 = k_0 / z_0 -- a per-trajectory rescale that depends only on the initial
-    # condition, so no steady state or kink enters the net.
-    k_scale = k_0 / math.log(2.0)
-    hc_set = replace(hc_set, k_scale=k_scale, kappa_0=k_0 / z_0)
+    # z * k_scale * softplus(0) = z * k_scale * ln 2; dividing the representative k_0 by ln 2 lifts
+    # that flat start to k_0 (mirrors growth_sequential's output_scale). The input is normalized to
+    # (kappa - kappa_0) / kappa_0 with kappa_0 = k_0_ref / z_0 -- a single rescale from the mean
+    # train IC only, so no steady state or kink enters the net.
+    k_0_ref = float(np.mean(k_0s))
+    k_scale = k_0_ref / math.log(2.0)
+    hc_set = replace(hc_set, k_scale=k_scale, kappa_0=k_0_ref / z_0)
     rngs = nnx.Rngs(seed)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are all differentiable.
@@ -433,14 +455,8 @@ def growth_recursive(
         HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
     )
 
-    single_ic = jnp.array([[z_0, k_0]], dtype=dtype)
-
-    def draw_ics(n):
-        return jnp.broadcast_to(single_ic, (n, 2))
-
-    num_euler_ic = data_set.num_train_trajectories
     train_T = data_set.train_T
-    train_tvc_T = data_set.train_tvc_T  # post-hoc transversality diagnostic only
+    train_tvc_T = data_set.train_tvc_T  # transversality accept/retry rollout horizon
 
     # Training residual: Euler rows on the rolled-out trajectory, scaled by 1/sqrt(size).
     # The softplus(0) flat init (z*k_scale*softplus(0) = z*k_0) selects the butterfly basin,
@@ -476,14 +492,13 @@ def growth_recursive(
         df.insert(3, "step", step)
         frames.append(df)
 
-    test_ics = draw_ics(data_set.num_test_trajectories)
     accepted = False
     compile_time = np.nan
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
         lm_state = solver.init(dtype)
-        batch = draw_ics(num_euler_ic)
+        batch = train_ics
 
         if measure_compilation:
             # Warm up train_step once to isolate its compile time (the only jit in the loop).
@@ -531,7 +546,7 @@ def growth_recursive(
         # growth_sequential (whose Euler residual already sees a bubble, so its TVC is a single
         # post-hoc check), the recursive policy needs the TVC inside the accept loop. Logs only.
         log_tvc = float(
-            jnp.max(log_tvc_residual(test_ics, train_tvc_T, policy, p, k_scale))
+            jnp.max(log_tvc_residual(train_ics, train_tvc_T, policy, p, k_scale))
         )
         transversality_ok = bool(log_tvc < stop_set.log_tvc_threshold)
         accepted = stopping_reason == "early_stopping_met" and transversality_ok
@@ -543,17 +558,32 @@ def growth_recursive(
     test_loss = float(jnp.mean(test_resid**2))
     test_euler_mean_abs = float(jnp.mean(jnp.abs(test_resid)))
 
-    # NN test rollout and shooting baseline, aligned on (trajectory, t).
+    # NN test rollout and per-IC shooting baseline, aligned on (trajectory, t). Each test IC
+    # shoots to its own target steady state (butterfly: the side of the kink it starts on); the
+    # cached shooting_baseline dedupes repeated ICs across seeds. We also accumulate the path
+    # points and grid bounds for the detrended-policy plot below.
     nn_test = rollout_df(test_ics, data_set.test_T, policy, p)
-    test_ics_np = np.asarray(test_ics)
-    kappa_path, baseline_loss = shooting_baseline(
-        p, k_0 / z_0, float(kappa_ss), data_set.baseline_T, use_float64
-    )
-    one = path_summary(kappa_path, z_0, g, p).iloc[: data_set.test_T]
-    base = pd.concat(
-        [one.assign(trajectory=i) for i in range(test_ics_np.shape[0])],
-        ignore_index=True,
-    )
+    kappa_0_test = test_k_0s / z_0
+    base_pieces, baseline_losses = [], []
+    path_kappa_all, path_kappa_next_all = [], []
+    grid_lo, grid_hi = np.inf, -np.inf
+    for i, kappa0 in enumerate(kappa_0_test):
+        target = float(target_ss(kappa0))
+        kappa_path, loss_i = shooting_baseline(
+            p, float(kappa0), target, data_set.baseline_T, use_float64
+        )
+        base_pieces.append(
+            path_summary(kappa_path, z_0, g, p)
+            .iloc[: data_set.test_T]
+            .assign(trajectory=i)
+        )
+        baseline_losses.append(loss_i)
+        path_kappa_all.append(np.asarray(kappa_path[:-1]))
+        path_kappa_next_all.append(np.asarray(kappa_path[1:]))
+        grid_lo = min(grid_lo, float(kappa0), target)
+        grid_hi = max(grid_hi, float(kappa0), target)
+    base = pd.concat(base_pieces, ignore_index=True)
+    baseline_loss = float(np.max(baseline_losses))
 
     test_df = nn_test.merge(
         base[["trajectory", "t", "k", "k_next", "c", "mpk"]],
@@ -572,16 +602,17 @@ def growth_recursive(
 
     # Detrended policy kappa'(kappa): trained net vs the shooting-path policy (consecutive path
     # points trace the optimal policy), detrended by z' = (1+g) so the 45-degree fixed points are
-    # the steady states.
-    lo, hi = sorted((k_0 / z_0, float(kappa_ss)))
-    margin = 0.05 * (hi - lo) + 1e-6
-    kappa_grid = np.linspace(lo - margin, hi + margin, data_set.policy_grid_size)
+    # the steady states. The grid spans every test IC's (kappa_0, steady state).
+    margin = 0.05 * (grid_hi - grid_lo) + 1e-6
+    kappa_grid = np.linspace(
+        grid_lo - margin, grid_hi + margin, data_set.policy_grid_size
+    )
     states = jnp.asarray(
         np.stack([np.ones_like(kappa_grid), kappa_grid], axis=1), dtype=dtype
     )
     kappa_next_nn = np.asarray(jax.vmap(policy)(states)) / (1.0 + g)
-    path_kappa = np.asarray(kappa_path[:-1])
-    path_kappa_next = np.asarray(kappa_path[1:])
+    path_kappa = np.concatenate(path_kappa_all)
+    path_kappa_next = np.concatenate(path_kappa_next_all)
     order = np.argsort(path_kappa)
     policy_df = pd.DataFrame(
         {
@@ -623,26 +654,43 @@ def growth_recursive(
         "butterfly": butterfly,
     }
     if butterfly:
-        # Forward-iterate the trained policy to settle_T and classify the basin it
-        # reaches; tolerance is 5% of the kink.
-        _, final = simulate(single_ic, data_set.settle_T, policy, p)
-        kappa_final = float(final[0, 1] / final[0, 0])
+        # Forward-iterate the trained policy from each test IC to settle_T and classify the basin
+        # it reaches; tolerance is 5% of the kink.
+        _, final = simulate(test_ics, data_set.settle_T, policy, p)
+        kappa_final = np.asarray(final[:, 1] / final[:, 0])
         tol = 0.05 * k_thr
-        correct_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
-        other_ss = k_ss_high if (k_0 / z_0) < k_thr else k_ss_low
-        basin_correct = abs(kappa_final - correct_ss) < tol
-        false_positive = (not basin_correct) and abs(kappa_final - other_ss) < tol
+        correct_ss = np.where(kappa_0_test < k_thr, k_ss_low, k_ss_high)
+        other_ss = np.where(kappa_0_test < k_thr, k_ss_high, k_ss_low)
+        per_correct = np.abs(kappa_final - correct_ss) < tol
+        per_fp = (~per_correct) & (np.abs(kappa_final - other_ss) < tol)
+        per_failed = ~(per_correct | per_fp)
         results.update(
             k_ss_low=k_ss_low,
             k_ss_high=k_ss_high,
             c_ss_low=c_ss_low,
             c_ss_high=c_ss_high,
             k_thr=k_thr,
-            kappa_settled=kappa_final,
-            basin_correct=bool(basin_correct and accepted),
-            false_positive=bool(false_positive and accepted),
-            basin_failed=bool(not (basin_correct or false_positive) or not accepted),
         )
+        if (
+            test_k_0s.size == 1
+        ):  # scalar results, identical to the single-trajectory case
+            results.update(
+                kappa_settled=float(kappa_final[0]),
+                basin_correct=bool(per_correct[0] and accepted),
+                false_positive=bool(per_fp[0] and accepted),
+                basin_failed=bool(per_failed[0] or not accepted),
+            )
+        else:  # per-IC outcomes into test_df; aggregate fractions into results
+            traj = test_df["trajectory"].to_numpy()
+            test_df["k_0"] = test_k_0s[traj]
+            test_df["kappa_settled"] = kappa_final[traj]
+            test_df["basin_correct"] = per_correct[traj] & accepted
+            test_df["false_positive"] = per_fp[traj] & accepted
+            results.update(
+                frac_basin_correct=float(np.mean(per_correct)) if accepted else 0.0,
+                frac_false_positive=float(np.mean(per_fp)) if accepted else 0.0,
+                frac_basin_failed=float(np.mean(per_failed)) if accepted else 1.0,
+            )
     else:
         results["k_ss"] = k_ss
         results["c_ss"] = c_ss
