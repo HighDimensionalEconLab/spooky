@@ -126,17 +126,14 @@ def fig_policy(policy_df, kappa_ss, path):
 
 def fig_butterfly_trajectories(test_df, results_df, path):
     # Capital k over time from each initial condition (the ICs sit on the t=0 axis).
-    # Correct basin in grey, wrong basin in red; non-converged ICs are counted but not
-    # plotted. The dashed lines are the two steady states k_ss*z(t), the dotted line the
-    # kink k_thr*z(t) that splits the basins.
+    # Correct basin in grey, wrong basin in red; non-converged ICs are not plotted. The title
+    # reports how many of the total landed in the correct basin. The dashed lines are the two
+    # steady states k_ss*z(t), the dotted line the kink k_thr*z(t) that splits the basins.
     k_low = float(results_df["k_ss_low"].iloc[0])
     k_high = float(results_df["k_ss_high"].iloc[0])
     k_thr = float(results_df["k_thr"].iloc[0])
     correct = test_df.groupby("k_0")["basin_correct"].first()
-    wrong = test_df.groupby("k_0")["false_positive"].first()
-    n_total = int(correct.size)
-    n_correct, n_wrong = int(correct.sum()), int(wrong.sum())
-    n_failed = n_total - n_correct - n_wrong
+    n_total, n_correct = int(correct.size), int(correct.sum())
     z = test_df.groupby("t")["z"].first()
     style((7, 5))
     ax = plt.gca()
@@ -153,8 +150,7 @@ def fig_butterfly_trajectories(test_df, results_df, path):
     ax.set_ylabel(r"$k_t$")
     ax.set_title(
         f"Capital trajectories by initial condition\n"
-        f"({n_correct} correct, {n_wrong} wrong, {n_failed} did not converge "
-        f"of {n_total})"
+        f"({n_correct}/{n_total} in correct basin)"
     )
     plt.tight_layout()
     plt.savefig(path)
@@ -213,7 +209,7 @@ def fig_generalization(test_df, path):
     plt.close()
 
 
-def figures(output_dir: str = ".results", butterfly: bool = False):
+def figures(output_dir: str = ".results", butterfly: bool = True):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
 

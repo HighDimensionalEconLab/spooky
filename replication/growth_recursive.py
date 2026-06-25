@@ -16,7 +16,7 @@ BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX = 0.4, 4.2
 def run(
     use_float64: bool = True,
     n_seeds: int = 100,
-    butterfly: bool = False,  # recursive butterfly basin grid is off by default
+    butterfly: bool = True,  # recursive butterfly basin grids (g0 dense + g_positive)
     verbose: bool = False,
 ):
     output_dir = ".results" if use_float64 else ".results_float32"
@@ -134,9 +134,9 @@ def run(
         )
 
     # One seed per initial condition; grids crossing the kink (retried until they converge --
-    # these solve fast or not at all). Off by default; enable with --butterfly true. The g=0 grid
-    # is dense (200 pts); the positive-growth grid matches the sequential package's 50 points, to
-    # check whether the flat-init basin selection holds along a balanced-growth path.
+    # these solve fast or not at all, ~0.9s/point). On by default; disable with --butterfly false.
+    # The g=0 grid is dense (200 pts); the positive-growth grid matches the sequential package's
+    # 50 points, to check whether the flat-init basin selection holds along a balanced-growth path.
     if butterfly:
         butterfly_grid("butterfly_g0", g=0.0, seeds=1, num_attempts=10, n_points=200)
         butterfly_grid(
