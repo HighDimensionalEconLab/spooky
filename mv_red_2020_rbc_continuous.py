@@ -22,8 +22,8 @@ from utilities import ACTIVATIONS, OptimizerSettings
 # expectations, so the state is the 5-vector (k, b, z_A, z_R, z_p). A policy net
 # maps that state -> (q, lambda); the allocation is recovered in closed form, the
 # log-form bond and capital Euler residuals (quadrature expectation over z') are
-# enforced on the policy's own rollout, and two discounted transversality rows on
-# longer auxiliary rollouts select the saddle path. Each training step is a
+# enforced on the policy's own rollout, and one discounted bond transversality row on
+# longer auxiliary rollouts selects the saddle path. Each training step is a
 # gram-form Levenberg-Marquardt update; one epoch is one data lifetime (fixed
 # exogenous trajectories, resampled at the epoch boundary).
 
@@ -241,19 +241,14 @@ def euler_residuals_on_rollout(state_0, exo, policy, p):
     return jnp.concatenate([bond, cap])
 
 
-# Discounted transversality training rows from the terminal states only (n_tvc, 5): the bond row
-# b_T / (R_bar^T b_scale) normalizes the unit-root net-foreign-asset instability (beta R_bar = 1),
-# the capital row beta^T lambda_T k'_T / (lambda_scale k_scale) the discounted capital value. These
-# are normalization heuristics (each tames a different instability), not the exact multiplier TVC;
-# the interface is end-points only so an exact form could be swapped in without touching callers.
-def tvc_train_residuals(T, final, policy, p, b_scale, k_scale):
-    b_row = final[:, 1] / (p.R_bar**T * b_scale)
-    policy_T = jax.vmap(policy)(final)
-    kps = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
-        final, policy_T, p
-    ).x_next[:, 0]
-    k_row = p.beta**T * policy_T[:, 1] * kps / (policy.lambda_scale * k_scale)
-    return b_row, k_row
+# Discounted transversality training row from the terminal bonds only (n_tvc,): b_T / (R_bar^T b_scale)
+# normalizes the unit-root net-foreign-asset instability (beta R_bar = 1) into an order-1 saddle-pinning
+# signal -- the 1/R_bar^T factor supplies the gradient; the exact multiplier beta^T lambda_T b is ~1e-10
+# on and off the saddle and carries none. No capital row is needed: capital has a stabilizing Tobin-q
+# adjustment-cost FOC and its Euler is enforced on the rollout, so it stays on the saddle on its own (an
+# ablation accepts 14/14 without it). End-points only, so an exact form could be swapped in later.
+def tvc_train_residuals(T, final, p, b_scale):
+    return final[:, 1] / (p.R_bar**T * b_scale)
 
 
 # Exact discounted transversality residuals in logs from the terminal states only (n_tvc, 5), pure
@@ -334,7 +329,7 @@ class DataSettings:
     num_val_tvc_trajectories: int = 8
     test_T: int = 50
     num_test_trajectories: int = 50
-    tvc_penalty: float = 4.23  # weight on both discounted TVC rows
+    tvc_penalty: float = 4.23  # weight on the discounted bond TVC row
 
 
 # Model-specific stopping / acceptance criteria (override via stop_set).
@@ -588,25 +583,25 @@ def mv_red_2020_rbc_continuous(
     # Fixed policy architecture as a graphdef; the trained weights theta live in the Param pytree.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Euler rows on the policy's own rollout (/sqrt(n)), plus the two discounted transversality
-    # rows on the auxiliary rollouts (bond and capital), each weighted by sqrt(tvc_penalty).
+    # Euler rows on the policy's own rollout (/sqrt(n)), plus one discounted bond transversality
+    # row on the auxiliary rollouts, weighted by sqrt(tvc_penalty).
     def residual_fn(theta, batch):
         policy = nnx.merge(graphdef, theta)
         exo, exo_tvc = batch
         euler = euler_residuals_on_rollout(state_0_train, exo, policy, p)
         resid = euler / jnp.sqrt(euler.size)
-        # num_train_tvc_trajectories=0 drops the TVC rows (Euler-only). The bond TVC pins the
+        # num_train_tvc_trajectories=0 drops the TVC row (Euler-only). The bond TVC pins the
         # otherwise-free net-foreign-asset level (beta*R_bar=1 makes bonds a unit root), so
         # Euler-only is not expected to select the saddle path here.
         if data_set.num_train_tvc_trajectories == 0:
             return resid
-        # Discounted transversality rows on the terminal states only (end-points, not the full
-        # trajectory), each weighted by sqrt(tvc_penalty); simulate(...) discards traj here.
+        # Discounted transversality row on the terminal bonds only (end-points, not the full
+        # trajectory), weighted by sqrt(tvc_penalty); simulate(...) discards traj here.
         T = exo_tvc.shape[1] - 1
         _, final = simulate(state_0_train_tvc, exo_tvc[:, 1:], policy, p)
-        b_row, k_row = tvc_train_residuals(T, final, policy, p, hc_set.b_scale, k_scale)
+        b_row = tvc_train_residuals(T, final, p, hc_set.b_scale)
         w = jnp.sqrt(data_set.tvc_penalty)
-        return jnp.concatenate([resid, w * b_row, w * k_row])
+        return jnp.concatenate([resid, w * b_row])
 
     # Gram-form Levenberg-Marquardt: more parameters than rows, so the damped step factors the
     # small n x n dual system; a step is accepted iff the SSQ decreases. One architecture across
