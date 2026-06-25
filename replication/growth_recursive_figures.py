@@ -234,14 +234,15 @@ def figures(output_dir: str = ".results", butterfly: bool = False):
     if gen.exists():
         fig_generalization(pd.read_parquet(gen), path("generalization"))
 
-    # Single-seed butterfly basin grid (Euler-only, no transversality trajectory).
-    # Off by default; the sequential growth butterfly figure already covers this.
-    bf = out / "growth_recursive_butterfly_g0_test_df.parquet"
-    if butterfly and bf.exists():
-        results = pd.read_parquet(out / "growth_recursive_butterfly_g0_results.parquet")
-        fig_butterfly_trajectories(
-            pd.read_parquet(bf), results, path("butterfly_g0_trajectories")
-        )
+    # Single-seed butterfly basin grids (Euler-only, no transversality trajectory). Off by
+    # default; g0 is the dense grid, g_positive checks basin selection on a balanced-growth path.
+    for bname in ("butterfly_g0", "butterfly_g_positive"):
+        bf = out / f"growth_recursive_{bname}_test_df.parquet"
+        if butterfly and bf.exists():
+            results = pd.read_parquet(out / f"growth_recursive_{bname}_results.parquet")
+            fig_butterfly_trajectories(
+                pd.read_parquet(bf), results, path(f"{bname}_trajectories")
+            )
 
     write_summary(out, "growth_recursive")
     print(f"wrote figures + growth_recursive_summary.json to {output_dir}/")

@@ -133,11 +133,15 @@ def run(
             prefix="growth_recursive",
         )
 
-    # One seed per initial condition; dense g=0 grid crossing the kink (retried until it
-    # converges -- these solve fast or not at all). Off by default (the sequential growth
-    # butterfly figure already covers this); enable with --butterfly true.
+    # One seed per initial condition; grids crossing the kink (retried until they converge --
+    # these solve fast or not at all). Off by default; enable with --butterfly true. The g=0 grid
+    # is dense (200 pts); the positive-growth grid matches the sequential package's 50 points, to
+    # check whether the flat-init basin selection holds along a balanced-growth path.
     if butterfly:
         butterfly_grid("butterfly_g0", g=0.0, seeds=1, num_attempts=10, n_points=200)
+        butterfly_grid(
+            "butterfly_g_positive", g=0.02, seeds=1, num_attempts=10, n_points=50
+        )
 
 
 if __name__ == "__main__":
