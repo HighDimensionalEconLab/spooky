@@ -18,8 +18,8 @@ def fig_stochastic(test_df, path):
     # trajectory drawn translucently; x-axis is t throughout. Mirrors the continuous
     # figure.
     df = test_df.assign(
-        bond_res=test_df["euler_bond"].abs(),
-        cap_res=test_df["euler_cap"].abs(),
+        bond_res=test_df["euler_b"].abs(),
+        cap_res=test_df["euler_k"].abs(),
     )
     paths = df.groupby(["seed", "trajectory"])
     alpha = 0.15
@@ -61,11 +61,11 @@ def fig_stochastic_matlab(test_df, path):
     # MATLAB's local inaccuracy), bottom row = points where MATLAB wins (gray; the
     # NN's). Every point falls in exactly one of the two bottom rows. Columns are
     # bond/lambda (left) and capital/q (right); the four error panes share a log y.
-    ig = test_df[test_df["euler_bond_matlab"].notna()].assign(
+    ig = test_df[test_df["euler_b_matlab"].notna()].assign(
         q_err=lambda d: ((d["q"] - d["q_matlab"]) / d["q_matlab"]).abs(),
         lam_err=lambda d: ((d["lam"] - d["lam_matlab"]) / d["lam_matlab"]).abs(),
-        cap_better=lambda d: d["euler_cap"].abs() < d["euler_cap_matlab"].abs(),
-        bond_better=lambda d: d["euler_bond"].abs() < d["euler_bond_matlab"].abs(),
+        cap_better=lambda d: d["euler_k"].abs() < d["euler_k_matlab"].abs(),
+        bond_better=lambda d: d["euler_b"].abs() < d["euler_b_matlab"].abs(),
     )
     share = ig.groupby("t")[["bond_better", "cap_better"]].mean()
     style((10, 11))
@@ -162,13 +162,13 @@ def fig_deterministic(case_dfs, path):
 
     ax_e = plt.subplot(223, sharex=ax)
     for (label, color), df in case_dfs:
-        plt.plot(df["t"], df["euler_cap"].abs(), color=color, label=label)
+        plt.plot(df["t"], df["euler_k"].abs(), color=color, label=label)
     plt.yscale("log")
     plt.title(r"Abs. capital Euler residual")
     plt.xlabel(r"Time($t$)")
     plt.subplot(224, sharex=ax, sharey=ax_e)
     for (label, color), df in case_dfs:
-        plt.plot(df["t"], df["euler_bond"].abs(), color=color, label=label)
+        plt.plot(df["t"], df["euler_b"].abs(), color=color, label=label)
     plt.yscale("log")
     plt.title(r"Abs. bond Euler residual")
     plt.xlabel(r"Time($t$)")
