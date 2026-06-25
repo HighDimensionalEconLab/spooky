@@ -241,34 +241,34 @@ def euler_residuals_on_rollout(state_0, exo, policy, p):
     return jnp.concatenate([bond, cap])
 
 
-# Discounted transversality training row from the terminal bonds only (n_tvc,): b_T / (R_bar^T b_scale)
-# normalizes the unit-root net-foreign-asset instability (beta R_bar = 1) into an order-1 saddle-pinning
-# signal -- the 1/R_bar^T factor supplies the gradient; the exact multiplier beta^T lambda_T b is ~1e-10
-# on and off the saddle and carries none. No capital row is needed: capital has a stabilizing Tobin-q
-# adjustment-cost FOC and its Euler is enforced on the rollout, so it stays on the saddle on its own (an
-# ablation accepts 14/14 without it). End-points only, so an exact form could be swapped in later.
-def tvc_train_residuals(T, final, p, b_scale):
-    return final[:, 1] / (p.R_bar**T * b_scale)
+# Exact bond transversality residual in logs (n_tvc,): log(beta^T lambda_T |b_T|) -> -inf on the
+# saddle path. Evaluated at the predetermined bond b_T = final[:, 1], which makes it R-free -- the
+# bond Euler lambda_T = beta R_T E[lambda_{T+1}] has already absorbed the gross rate. (On the chosen
+# b_{T+1} it would carry a 1/R_T; the two differ only by a bounded flow that vanishes for large T.)
+def log_b_tvc(T, final, policy, p):
+    lam_T = jax.vmap(policy)(final)[:, 1]
+    return (
+        T * jnp.log(p.beta)
+        + jnp.log(jnp.maximum(lam_T, 1e-30))
+        + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    )
 
 
-# Exact discounted transversality residuals in logs from the terminal states only (n_tvc, 5), pure
-# multiplier form with no input-normalization scales: the bond TVC beta^T lambda_T |b_{T+1}| -> 0 and
-# the capital TVC beta^T lambda_T q_T |k_{T+1}| -> 0 select the saddle path. Kept in logs (each log
-# arg floored) so beta^T is never formed and the accept/reject test log_bond < threshold is stable.
-def log_tvc_residuals(T, final, policy, p):
+# Exact capital transversality residual in logs (n_tvc,): log(beta^T lambda_T q_T |k_{T+1}|) -> -inf
+# on the saddle path; the chosen capital k_{T+1} is priced at its Tobin-q shadow price q_T. Gated
+# alongside the bond TVC, though capital self-stabilizes (adjustment-cost FOC) so it rarely binds.
+def log_k_tvc(T, final, policy, p):
     policy_T = jax.vmap(policy)(final)
     q_T, lam_T = policy_T[:, 0], policy_T[:, 1]
-    x_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
+    k_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
         final, policy_T, p
-    ).x_next
-    log_discount = T * jnp.log(p.beta) + jnp.log(jnp.maximum(lam_T, 1e-30))
-    log_bond = log_discount + jnp.log(jnp.maximum(jnp.abs(x_next[:, 1]), 1e-30))
-    log_cap = (
-        log_discount
+    ).x_next[:, 0]
+    return (
+        T * jnp.log(p.beta)
+        + jnp.log(jnp.maximum(lam_T, 1e-30))
         + jnp.log(jnp.maximum(q_T, 1e-6))
-        + jnp.log(jnp.maximum(jnp.abs(x_next[:, 0]), 1e-30))
+        + jnp.log(jnp.maximum(jnp.abs(k_next), 1e-30))
     )
-    return log_bond, log_cap
 
 
 # Tensor-product Gauss-Hermite cubature over u ~ N(0, I_3): a 1-D rule rescaled to N(0,1)
@@ -329,7 +329,11 @@ class DataSettings:
     num_val_tvc_trajectories: int = 8
     test_T: int = 50
     num_test_trajectories: int = 50
-    tvc_penalty: float = 4.23  # weight on the discounted bond TVC row
+    # Direct multiplier on the exact bond TVC row beta^T lambda_T |b_T| (no sqrt: just a relative
+    # weight). The row is tiny off-saddle, so the multiplier carries the scale; the accept rate is
+    # flat across a broad band (too weak leaves bonds off-saddle). Roughly tuned -- the cluster HPO
+    # sweeps it; occasional fast failures are fine (num_attempts restarts).
+    tvc_penalty: float = 100.0
 
 
 # Model-specific stopping / acceptance criteria (override via stop_set).
@@ -345,12 +349,12 @@ class StoppingCriteria:
     val_loss_threshold: float = 2e-8
     # End-of-attempt acceptance threshold on fresh test data (retry with a reseeded net on failure).
     test_euler_mean_abs_threshold: float = 2e-4
-    # Raw log-domain bar on the exact discounted bond TVC (max-in-log over trajectories): accept and
-    # early-stop both require log_bond < this. Converged solutions sit near -20 (worst ~-17.3),
-    # off-saddle iterates near -7, so the bar sits in the gap with O(1) slack (~2.3 above the worst
-    # accepted, ~8 below off-saddle). The capital TVC is pinned ~-20 regardless of the solution, so
-    # it is reported (log_cap_tvc) but never gated.
-    log_bond_tvc_threshold: float = -15.0
+    # Raw log-domain bars on the exact discounted TVCs (max-in-log over trajectories): accept and
+    # early-stop require both log_b_tvc and log_k_tvc below their bar. Off-saddle the bond TVC sits
+    # near -7 and converged near -16..-21, so -10 separates them with margin; capital self-stabilizes
+    # and rarely binds. Kept deliberately loose -- drop toward -15 only if bad solutions slip through.
+    log_b_tvc_threshold: float = -10.0
+    log_k_tvc_threshold: float = -10.0
 
 
 # Architecture / scale settings for PolicyMLP (override via hc_set). The runtime-derived
@@ -429,12 +433,13 @@ class PolicyMLP(nnx.Module):
 
 
 # Per-epoch stop reason: the joint validation early-stop, else divergence or the max-time cap.
-# val_log_bond is the exact bond transversality (max-in-log), compared against the raw log bar.
-def stop_reason(val_metrics, val_log_bond, diverged, elapsed, validate, stop_set):
+# Early-stop needs the Euler MSE and both exact transversality residuals (max-in-log) below their bars.
+def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     if (
         validate
         and val_metrics["euler_mse"] < stop_set.val_loss_threshold
-        and val_log_bond < stop_set.log_bond_tvc_threshold
+        and val_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
+        and val_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
     ):
         return "early_stopping_met"
     if diverged:
@@ -583,25 +588,22 @@ def mv_red_2020_rbc_continuous(
     # Fixed policy architecture as a graphdef; the trained weights theta live in the Param pytree.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Euler rows on the policy's own rollout (/sqrt(n)), plus one discounted bond transversality
-    # row on the auxiliary rollouts, weighted by sqrt(tvc_penalty).
+    # Euler rows on the policy's own rollout (/sqrt(n)), plus the bond transversality row on the
+    # longer auxiliary rollout (weighted by tvc_penalty).
     def residual_fn(theta, batch):
         policy = nnx.merge(graphdef, theta)
         exo, exo_tvc = batch
         euler = euler_residuals_on_rollout(state_0_train, exo, policy, p)
         resid = euler / jnp.sqrt(euler.size)
-        # num_train_tvc_trajectories=0 drops the TVC row (Euler-only). The bond TVC pins the
-        # otherwise-free net-foreign-asset level (beta*R_bar=1 makes bonds a unit root), so
-        # Euler-only is not expected to select the saddle path here.
-        if data_set.num_train_tvc_trajectories == 0:
-            return resid
-        # Discounted transversality row on the terminal bonds only (end-points, not the full
-        # trajectory), weighted by sqrt(tvc_penalty); simulate(...) discards traj here.
+        # Exact bond transversality row from the terminal states: beta^T lambda_T |b_T| -> 0 on the
+        # saddle path. tvc_penalty multiplies it directly (just a relative weight). lambda_T is
+        # stop_gradient'd: the Euler rows already pin lambda, so the TVC's job is to drive the bond
+        # LEVEL b_T -- gradient through b_T only (same residual and fixed point, better conditioned).
         T = exo_tvc.shape[1] - 1
         _, final = simulate(state_0_train_tvc, exo_tvc[:, 1:], policy, p)
-        b_row = tvc_train_residuals(T, final, p, hc_set.b_scale)
-        w = jnp.sqrt(data_set.tvc_penalty)
-        return jnp.concatenate([resid, w * b_row])
+        lam_T = jax.lax.stop_gradient(jax.vmap(policy)(final)[:, 1])
+        b_row = p.beta**T * lam_T * jnp.abs(final[:, 1])
+        return jnp.concatenate([resid, data_set.tvc_penalty * b_row])
 
     # Gram-form Levenberg-Marquardt: more parameters than rows, so the damped step factors the
     # small n x n dual system; a step is accepted iff the SSQ decreases. One architecture across
@@ -621,20 +623,29 @@ def mv_red_2020_rbc_continuous(
     def train_step(theta, lm_state, batch):
         return solver.update(theta, lm_state, batch)
 
-    # Euler MSE / mean-abs over the policy's own rollout (device dict; tree_to_scalars at callsites).
+    # Validation/test diagnostics: Euler MSE / mean-abs on the (short) Euler rollout, plus the exact
+    # bond/capital transversality (max-in-log) on the (long) TVC rollout. trajectory_metrics returns
+    # plain host floats, so callers read scalars directly.
     @jax.jit
-    def euler_metrics(state_0, exo, policy, p):
-        r = euler_residuals_on_rollout(state_0, exo, policy, p)
-        return {"euler_mse": jnp.mean(r**2), "euler_mean_abs": jnp.mean(jnp.abs(r))}
+    def trajectory_metrics_device(
+        euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
+    ):
+        r = euler_residuals_on_rollout(euler_state_0, euler_exo, policy, p)
+        T = tvc_exo.shape[1] - 1
+        _, final = simulate(tvc_state_0, tvc_exo[:, 1:], policy, p)
+        return {
+            "euler_mse": jnp.mean(r**2),
+            "euler_mean_abs": jnp.mean(jnp.abs(r)),
+            "log_b_tvc": jnp.max(log_b_tvc(T, final, policy, p)),
+            "log_k_tvc": jnp.max(log_k_tvc(T, final, policy, p)),
+        }
 
-    # Exact discounted bond/capital transversality, aggregated max-in-log over the trajectories
-    # (device scalars; float() at callsites). End-points only, no input-normalization scales.
-    @jax.jit
-    def exact_log_tvc(state_0, exo, policy, p):
-        T = exo.shape[1] - 1
-        _, final = simulate(state_0, exo[:, 1:], policy, p)
-        log_bond, log_cap = log_tvc_residuals(T, final, policy, p)
-        return jnp.max(log_bond), jnp.max(log_cap)
+    def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
+        return tree_to_scalars(
+            trajectory_metrics_device(
+                euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
+            )
+        )
 
     # Optional per-step recorder for the training video: one DataFrame frame per LM step.
     frames = []
@@ -698,7 +709,7 @@ def mv_red_2020_rbc_continuous(
         # ensembles (first real step compiles inline, compile_time NaN).
         if measure_compilation:
             compile_start = time.perf_counter()
-            warmup = [train_step(theta, lm_state, batch)]
+            warmup = train_step(theta, lm_state, batch)
             if validate:
                 warmup_val_exo = simulate_exo(
                     exo_0_val, p.rho, L_shock, data_set.train_T, rngs
@@ -706,20 +717,26 @@ def mv_red_2020_rbc_continuous(
                 warmup_val_tvc_exo = simulate_exo(
                     exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
                 )
-                warmup.append(euler_metrics(state_0_val, warmup_val_exo, policy, p))
-                warmup.append(
-                    exact_log_tvc(state_0_val_tvc, warmup_val_tvc_exo, policy, p)
+                # trajectory_metrics blocks internally (returns host floats), compiling its path.
+                trajectory_metrics(
+                    state_0_val,
+                    warmup_val_exo,
+                    state_0_val_tvc,
+                    warmup_val_tvc_exo,
+                    policy,
+                    p,
                 )
-            jax.block_until_ready(tuple(warmup))
+            jax.block_until_ready(warmup)
             compile_time = time.perf_counter() - compile_start
 
         # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime; then, when
         # validating, rebuild the policy and test early stopping, else draw fresh data.
         start_time = time.perf_counter()
         stopping_reason = "max_epochs"
-        val_metrics = {"euler_mse": np.nan, "euler_mean_abs": np.nan}
+        val_metrics = dict.fromkeys(
+            ["euler_mse", "euler_mean_abs", "log_b_tvc", "log_k_tvc"], np.nan
+        )
         train_loss = np.nan
-        val_log_bond = val_log_cap = np.nan
         epoch = -1
         for epoch in range(stop_set.max_epochs):
             for step in range(stop_set.train_steps_per_epoch):
@@ -739,17 +756,14 @@ def mv_red_2020_rbc_continuous(
                 val_tvc_exo = simulate_exo(
                     exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
                 )
-                val_metrics = tree_to_scalars(
-                    euler_metrics(state_0_val, val_exo, policy, p)
+                val_metrics = trajectory_metrics(
+                    state_0_val, val_exo, state_0_val_tvc, val_tvc_exo, policy, p
                 )
-                val_log_bond, val_log_cap = exact_log_tvc(
-                    state_0_val_tvc, val_tvc_exo, policy, p
-                )
-                val_log_bond, val_log_cap = float(val_log_bond), float(val_log_cap)
             if verbose:
                 val_str = (
                     f"val={val_metrics['euler_mse']:.3e} "
-                    f"log_bond={val_log_bond:.1f} log_cap={val_log_cap:.1f} "
+                    f"log_b_tvc={val_metrics['log_b_tvc']:.1f} "
+                    f"log_k_tvc={val_metrics['log_k_tvc']:.1f} "
                     if validate
                     else ""
                 )
@@ -762,11 +776,11 @@ def mv_red_2020_rbc_continuous(
             diverged = not np.isfinite(float(info.loss_candidate))
             if validate:
                 diverged = diverged or not (
-                    np.isfinite(val_metrics["euler_mse"]) and np.isfinite(val_log_bond)
+                    np.isfinite(val_metrics["euler_mse"])
+                    and np.isfinite(val_metrics["log_b_tvc"])
                 )
             reason = stop_reason(
                 val_metrics,
-                val_log_bond,
                 diverged,
                 time.perf_counter() - start_time,
                 validate,
@@ -794,21 +808,18 @@ def mv_red_2020_rbc_continuous(
             record_frame(attempt, epoch + 1, 0, theta, batch[0])
         test_exo = simulate_exo(exo_0_test, p.rho, L_shock, data_set.test_T, rngs)
         test_df = summary_rollout("test", state_0_test, test_exo, policy, p)
-        test_metrics = tree_to_scalars(euler_metrics(state_0_test, test_exo, policy, p))
-        # Accept on the exact bond TVC (max-in-log); the capital TVC is reported but never gated.
+        # Euler on fresh test data, bond/capital TVC on a fresh long rollout. Accept on the Euler
+        # mean-abs and both exact transversality residuals.
         attempt_tvc_exo = simulate_exo(
             exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
         )
-        attempt_log_bond, attempt_log_cap = exact_log_tvc(
-            state_0_val_tvc, attempt_tvc_exo, policy, p
-        )
-        attempt_log_bond, attempt_log_cap = (
-            float(attempt_log_bond),
-            float(attempt_log_cap),
+        test_metrics = trajectory_metrics(
+            state_0_test, test_exo, state_0_val_tvc, attempt_tvc_exo, policy, p
         )
         accepted = (
             test_metrics["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
-            and attempt_log_bond < stop_set.log_bond_tvc_threshold
+            and test_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
+            and test_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
         )
         if accepted:
             break
@@ -821,14 +832,14 @@ def mv_red_2020_rbc_continuous(
         "seed": seed,
         "train_loss": train_loss,
         "val_loss": val_metrics["euler_mse"],
-        # Last-epoch validation exact TVCs (max-in-log); val_log_bond gates the early-stop.
-        "val_log_bond": val_log_bond,
-        "val_log_cap": val_log_cap,
+        # Last-epoch validation exact TVCs (max-in-log); val log_b_tvc gates the early-stop.
+        "val_log_b_tvc": val_metrics["log_b_tvc"],
+        "val_log_k_tvc": val_metrics["log_k_tvc"],
         "test_loss": test_metrics["euler_mse"],
         "test_euler_mean_abs": test_metrics["euler_mean_abs"],
-        # Attempt-end exact discounted bond/capital TVCs (max-in-log); log_bond_tvc gates accept.
-        "log_bond_tvc": attempt_log_bond,
-        "log_cap_tvc": attempt_log_cap,
+        # Attempt-end exact discounted bond/capital TVCs (max-in-log); log_b_tvc gates accept.
+        "log_b_tvc": test_metrics["log_b_tvc"],
+        "log_k_tvc": test_metrics["log_k_tvc"],
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
