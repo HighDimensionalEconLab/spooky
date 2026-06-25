@@ -161,6 +161,58 @@ def fig_butterfly_trajectories(test_df, results_df, path):
     plt.close()
 
 
+def fig_generalization(test_df, path):
+    # Two panels for the train-on-two / test-on-six generalization experiment, each line the
+    # median over seeds for one test IC. Left: capital from each initial condition; the dotted
+    # horizontals mark the two TRAIN ICs, so the band between them is the interpolation region
+    # and outside it is extrapolation. Right: |relative policy error| on a log scale -- the two
+    # extrapolation ICs (started outside the training range) are visibly worse.
+    cat_color = {"train": "black", "between": "C0", "outside": "C3"}
+    train_ics = sorted(test_df.loc[test_df["category"] == "train", "k_0"].unique())
+    style((11, 4.5))
+
+    ax_k = plt.subplot(121)
+    for k0, grp in test_df.groupby("k_0"):
+        med = grp.groupby("t")["k"].median()
+        ax_k.plot(
+            med.index,
+            med.values,
+            color=cat_color[grp["category"].iloc[0]],
+            label=grp["category"].iloc[0],
+        )
+    for j, k_train in enumerate(train_ics):
+        ax_k.axhline(
+            k_train,
+            color="0.5",
+            linestyle=":",
+            linewidth=1.0,
+            label="training $k_0$" if j == 0 else None,
+        )
+    ax_k.set_xlabel(r"Time($t$)")
+    ax_k.set_ylabel(r"$k_t$")
+    ax_k.set_title("Capital by initial condition")
+    dedup_legend(ax_k, prop={"size": plt.rcParams["font.size"]})
+
+    ax_e = plt.subplot(122)
+    for k0, grp in test_df.groupby("k_0"):
+        med = grp.groupby("t")["k_abs_rel_error"].median().clip(lower=1e-12)
+        ax_e.plot(
+            med.index,
+            med.values,
+            color=cat_color[grp["category"].iloc[0]],
+            label=grp["category"].iloc[0],
+        )
+    ax_e.set_yscale("log")
+    ax_e.set_xlabel(r"Time($t$)")
+    ax_e.set_ylabel(r"$|\varepsilon_k(t)|$")
+    ax_e.set_title("Relative policy error")
+    dedup_legend(ax_e, prop={"size": plt.rcParams["font.size"]})
+
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close()
+
+
 def figures(output_dir: str = ".results", butterfly: bool = False):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
@@ -176,6 +228,11 @@ def figures(output_dir: str = ".results", butterfly: bool = False):
         kappa_ss = [float(results["k_ss"].iloc[0])]
         fig_fan_kc(test, train_T, path(name))
         fig_policy(policy, kappa_ss, path(f"{name}_policy"))
+
+    # Train-on-two / test-on-six generalization: interpolation vs extrapolation policy error.
+    gen = out / "growth_recursive_generalization_test_df.parquet"
+    if gen.exists():
+        fig_generalization(pd.read_parquet(gen), path("generalization"))
 
     # Single-seed butterfly basin grid (Euler-only, no transversality trajectory).
     # Off by default; the sequential growth butterfly figure already covers this.

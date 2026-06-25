@@ -52,6 +52,37 @@ def run(
     go("g0", k_0=0.4, g=0.0, stop_set=std_stop)  # capital -> steady state
     go("g_positive", k_0=0.4, g=0.02, stop_set=std_stop)  # balanced growth path
 
+    # Generalization: train on two ICs bracketing the steady state (one below, one above), then
+    # test on six -- the two training ICs, two interpolation points between them, and two
+    # extrapolation points just outside the training range. Each test IC is scored against its
+    # own shooting baseline, so the figure can contrast interpolation vs extrapolation error.
+    gen_test_k0 = [0.3, 0.4, 1.2, 2.8, 3.6, 4.0]
+    gen_test_cat = ["outside", "train", "between", "between", "train", "outside"]
+    print(f"generalization: {n_seeds} seeds -> {output_dir}/")
+    gen_results, gen_frames = ensemble(
+        growth_recursive.growth_recursive,
+        n_seeds,
+        options={
+            **common,
+            "k_0": [0.4, 3.6],  # one below the steady state, one above
+            "test_k_0": gen_test_k0,
+            "g": 0.0,
+            "stop_set": std_stop,
+        },
+    )
+    gen_td = gen_frames["test_df"]  # tag each test trajectory with its IC and category
+    gen_td["k_0"] = gen_td["trajectory"].map(dict(enumerate(gen_test_k0)))
+    gen_td["category"] = gen_td["trajectory"].map(dict(enumerate(gen_test_cat)))
+    gen_frames["test_df"] = gen_td
+    save_experiment(
+        "generalization",
+        gen_results,
+        gen_frames,
+        output_dir,
+        meta,
+        prefix="growth_recursive",
+    )
+
     # Butterfly basin outcome (correct / false-positive / failed) over the k_0 grid.
     # Euler-only training (no transversality trajectory): the softplus(0) flat init at k_0
     # starts each IC on the correct side of the kink, which selects the basin on its own.
