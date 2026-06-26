@@ -4,75 +4,545 @@ title: "Growth Recursive — Annotated"
 
 > **Self-contained / annotated edition.** The
 > [driver notebook](growth_recursive.qmd) calls the top-level
-> `growth_recursive.py` solver. This version instead inlines the model,
-> hypothesis class, and optimizer next to the math, so the whole method reads
-> end-to-end without leaving the notebook.
+> `growth_recursive.py` solver. This version instead inlines the model, the
+> hypothesis class, and the optimizer next to the math, so the whole method reads
+> end-to-end without leaving the notebook. It targets a reader who knows Python but
+> is new to [JAX](https://jax.readthedocs.io) and
+> [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
 >
-> *Structure only for now: the inlined code and the math prose are filled in a
-> later pass — the section skeleton below marks where each piece goes.*
+> Where the [sequential edition](growth_sequential_annotated.qmd) learned a capital
+> path $k(t)$ in **time**, here we learn a **policy of the state** $k' = \pi(z, k)$
+> and roll it forward. That one change buys two things we showcase below: **balanced
+> growth** (a homothetic policy handles trending productivity for free) and the
+> **butterfly** — two production branches, two steady states, and a learned policy
+> that falls into whichever basin its starting capital belongs to.
 
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul
+*before* creating any array, then import everything we need.
 
 ```{python}
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+import jax
+jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
 
+import math
+from typing import NamedTuple
+
+import jax.numpy as jnp
 import numpy as np
-import pandas as pd
-import matplotlib
 import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
-import imageio_ffmpeg
-from IPython.display import HTML
-
-matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+from flax import nnx
+from nlls_gram import UnderdeterminedLevenbergMarquardt
 ```
 
-## The recursive optimal-growth problem
+Structural parameters shared by every experiment. With $\sigma = 1$ the utility is
+log. Productivity growth $g$ and the butterfly production parameters vary per
+experiment, so we pass them in a small `Params` record rather than pinning them as
+globals.
 
-*TODO: math prose — the recursive Euler equation
-$u'(c_t) = \beta\,u'(c_{t+1})\,[f'(k_{t+1}) + 1 - \delta]$ for the policy
-$k' = \pi(z, k)$, the budget identity, the detrended state $\kappa = k/z$, and the
-transversality condition.*
+```{python}
+beta = 0.9          # discount factor
+alpha = 1.0 / 3.0   # capital share
+delta = 0.1         # depreciation rate
+sigma = 1.0         # CRRA curvature (sigma = 1 -> log utility)
+z_0 = 1.0           # initial productivity
+```
 
-## Butterfly production
+Parameters used for the algorithm.
 
-*TODO: the butterfly production $f(\kappa) = a\,\max(\kappa^\alpha,\,b_1
-\kappa^\alpha - b_2)$, the kink threshold $\kappa_{\mathrm{thr}}$, and the two
-steady states (low / high basin) it induces.*
+```{python}
+WIDTH = 16          # hidden width of the policy network
+SEED = 0
+TRAIN_T = 40        # rollout length the Euler equation is collocated on
+TEST_T = 50         # rollout length for evaluation / plotting
+TVC_T = 200         # long horizon for the post-hoc transversality check
+N_STEPS = 600       # Levenberg–Marquardt iterations for the policy
+BASELINE_T = 200    # terminal horizon of each shooting baseline
+BASELINE_STEPS = 400  # Levenberg–Marquardt iterations for the baseline
+```
 
-## Hypothesis class
+## The recursive growth model
 
-*TODO: inline the homothetic `PolicyMLP` $[z, k] \mapsto k'(z, k)$ and the
-$\kappa$-centering / scaling that encodes balanced-growth invariance.*
+A social planner maximizes discounted CRRA utility of consumption, whose marginal
+utility is $u'(c) = c^{-\sigma}$ (log utility when $\sigma = 1$, where $u'(c)=1/c$).
+Productivity grows deterministically, $z_{t+1} = (1+g)\,z_t$, and output is
+Cobb–Douglas in the **detrended** capital $\kappa = k/z$. We allow a kinked,
+two-branch "butterfly" production; plain Cobb–Douglas is the special case
+$a=1,\,b_1=1,\,b_2=0$:
 
-## Optimizer
+$$
+f(z, k) = z\,a\,\max\!\big(\kappa^{\alpha},\ b_1\kappa^{\alpha} - b_2\big),
+\qquad \kappa = k/z.
+$$
 
-*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`) and the Euler
-residual on the rollout. Training is Euler-only — the homothetic `softplus(0)` flat init
-(flat at `k_0`) selects the butterfly basin, so the transversality condition is only
-monitored post-hoc, not penalized in the loss.*
+The marginal product $f'(k)$ is kinked at $\kappa_{\mathrm{thr}} = (b_2/(b_1-1))^{1/\alpha}$,
+switching from the $a$ branch to the steeper $a b_1$ branch. Capital depreciates at
+rate $\delta$, so the resource constraint ties consumption to capital today and
+tomorrow,
 
-## Solve
+$$
+c_t = f(z_t, k_t) + (1-\delta)\,k_t - k_{t+1}.
+$$
 
-*TODO: build the training initial conditions and rollout horizon, run training
-with retries, and collect per-step rollout snapshots; baseline via shooting.*
+Rather than a path in time, the **recursive** solution is a stationary **policy**
+$k' = \pi(z, k)$ giving next-period capital as a function of the current state. The
+planner's optimum is characterized (for interior $c_t>0$) by the Euler equation,
 
-## Diagnostics
+$$
+\sigma\,\log\frac{c_{t+1}}{c_t}
+= \log\!\Big(\beta\,\big(1-\delta + f'(k_{t+1})\big)\Big),
+$$
 
-*TODO: capital / consumption / MPK vs. the baseline, the policy
-$\kappa'(\kappa)$, the relative errors, and the basin classification — the same
-panels as the driver, here paired with the math each one checks.*
+where the policy enters **twice** — once to step to $k_{t+1} = \pi(z_t, k_t)$, and
+again to step to $k_{t+2} = \pi(z_{t+1}, k_{t+1})$ so that $c_{t+1}$ can be formed.
+Setting consumption to grow at the balanced rate ($\kappa$ constant) pins the
+steady-state marginal product and the detrended steady state,
 
-## Experiments
+$$
+\mathrm{mpk}_{ss} = \frac{(1+g)^{\sigma}}{\beta} - (1-\delta),
+\qquad
+\kappa_{ss}(\text{branch}) = \left(\frac{\mathrm{mpk}_{ss}}{\alpha\,\text{branch}}\right)^{1/(\alpha-1)}.
+$$
 
-*TODO: the butterfly two-basin comparison and positive balanced growth
-($g=0.02$).*
+The butterfly has **two** such steady states — a low one on the $a$ branch and a
+high one on the $ab_1$ branch — separated by the kink. The economics is carried by a
+few elementwise functions; `euler_step` is the single-period residual above, taking
+a state and the policy.
 
-## Training video
+```{python}
+class Params(NamedTuple):
+    alpha: float; beta: float; delta: float; g: float; sigma: float
+    a: float; b1: float; b2: float; k_thr: float
 
-*TODO: animate the per-step rollout snapshots and embed inline via
-`HTML(anim.to_html5_video())`.*
+def make_params(g, a=1.0, b1=1.0, b2=0.0):
+    k_thr = float("inf") if b1 <= 1.0 else (b2 / (b1 - 1.0)) ** (1.0 / alpha)
+    return Params(alpha, beta, delta, g, sigma, a, b1, b2, k_thr)
+
+def production(z, k, p):
+    base = (k / z) ** p.alpha
+    return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
+
+def mpk(z, k, p):  # f'(k), kinked at kappa = k_thr
+    base = p.a * p.alpha * (k / z) ** (p.alpha - 1.0)
+    return jnp.where(k / z > p.k_thr, p.b1 * base, base)
+
+def consumption(z, k, k_next, p):
+    return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
+
+def euler_step(state, policy, p):
+    z, k = state[0], state[1]
+    k_next = policy(state)
+    z_next = (1.0 + p.g) * z
+    k_next2 = policy(jnp.array([z_next, k_next]))
+    c_t = consumption(z, k, k_next, p)
+    c_next = consumption(z_next, k_next, k_next2, p)
+    return p.sigma * jnp.log(c_next / c_t) - jnp.log(
+        p.beta * (1.0 - p.delta + mpk(z_next, k_next, p))
+    )
+
+def kappa_star(branch, p):
+    mpk_ss = (1.0 + p.g) ** p.sigma / p.beta - (1.0 - p.delta)
+    return (mpk_ss / (p.alpha * branch)) ** (1.0 / (p.alpha - 1.0))
+```
+
+## Rolling out the policy
+
+A policy of the state only becomes a trajectory once we **iterate** it: from a state
+$(z_0, k_0)$, step $k_{t+1} = \pi(z_t, k_t)$ and $z_{t+1} = (1+g)\,z_t$, and repeat.
+The natural JAX tool for a carried-state loop is
+[`jax.lax.scan`](https://jax.readthedocs.io/en/latest/_autosummary/jax.lax.scan.html),
+which threads a `carry` (here the state) through `T` steps in one compiled,
+differentiable pass — preferable to a Python `for` loop, which JAX would have to
+unroll. We
+[`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html) over
+a batch of initial conditions to roll many trajectories at once. The Euler equation
+is then collocated on every state the rollout visits.
+
+```{python}
+def simulate(state0s, T, policy, p):
+    def one_trajectory(state0):
+        def step(state, _):
+            z, k = state[0], state[1]
+            return jnp.array([(1.0 + p.g) * z, policy(state)]), state
+        state_T, traj = jax.lax.scan(step, state0, None, length=T)
+        return traj, state_T
+    return jax.vmap(one_trajectory)(state0s)
+
+def rollout_residual(state0s, T, policy, p):
+    traj, _ = simulate(state0s, T, policy, p)
+    flat = traj.reshape(-1, 2)
+    return jax.vmap(lambda s: euler_step(s, policy, p))(flat)
+```
+
+## The hypothesis class $\pi_\theta$
+
+We approximate the policy with a network that is **homothetic by construction**: it
+reads only the detrended state $\kappa = k/z$ (centered and scaled by the initial
+$\kappa_0$) and multiplies its output by $z$,
+
+$$
+\pi_\theta(z, k) = z\,s\,\operatorname{softplus}\!\Big(\mathrm{NN}_\theta\big((\kappa-\kappa_0)/\kappa_0\big)\Big),
+\qquad \kappa = k/z .
+$$
+
+Because the output scales linearly with $z$, the policy is homogeneous of degree one
+in $(z, k)$ — exactly the balanced-growth invariance the model has, so the same
+detrended policy works at every productivity level. The `softplus` head keeps capital
+positive; the small head init means the untrained network is the flat line
+$z\,s\,\operatorname{softplus}(0) = z\,s\,\ln 2$, and choosing the scale $s = k_0/\ln 2$
+lifts that flat start to $\approx k_0$. For the butterfly this matters: the untrained
+policy sits near $k_0$, on the correct side of the kink, so the early rollout starts in
+that basin. We use `silu` activations (smooth, like `tanh` but unsaturating on one side).
+
+```{python}
+class PolicyMLP(nnx.Module):
+    def __init__(self, k_scale, kappa_0, *, rngs: nnx.Rngs):
+        self.k_scale = k_scale    # output level s; sets the flat-init capital
+        self.kappa_0 = kappa_0    # input centering (initial detrended capital)
+        self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH, 1, kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64, rngs=rngs,
+        )
+
+    def __call__(self, state):
+        z, k = state[0], state[1]
+        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jax.nn.silu(self.l1(h))
+        h = jax.nn.silu(self.l2(h))
+        h = jax.nn.silu(self.l3(h))
+        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+```
+
+### Splitting weights from structure
+
+JAX autodiff and JIT operate on *pytrees* — nested containers of arrays whose leaves
+they traverse. A Flax NNX `Module` bundles the trainable parameters $\theta$ (the
+affine weights and biases) with everything static (layer sizes, the `silu`/`softplus`
+forward pass). To hand the solver just the weights we
+[`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
+the module into a static **`graphdef`** and the **`theta`** pytree it optimizes;
+[`nnx.merge`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
+rebuilds an identical, callable policy from the two.
+
+## The optimizer
+
+Collocating the Euler equation on the rollout turns solving into nonlinear least
+squares over the weights $\theta$,
+
+$$
+\min_{\theta}\ \sum_i r_i(\theta)^2, \qquad
+r(\theta) = \frac{1}{\sqrt n}\,\big[\,\text{euler\_step at each rolled-out state}\,\big].
+$$
+
+There is **no initial-condition row**: the rollout is seeded at the state $(z_0, k_0)$
+by construction, so the start is pinned without a residual. The transversality
+(no-bubble) condition is *not* penalized either; we only **monitor** it afterward
+(`log_tvc` below). The production solver instead gates on the TVC and retries from fresh
+seeds; here the fixed seed lands on the saddle path directly, so a single solve suffices.
+We minimize with a Gram-form
+Levenberg–Marquardt solver
+([`nlls-gram`](https://pypi.org/project/nlls-gram/)), wrapped once as `solve_lm` and
+reused for both the policy weights and the shooting baseline. `x0` is any pytree —
+the weight pytree here, a plain array of detrended capital for the baseline.
+
+```{python}
+def solve_lm(residual_fn, x0, n_steps, init_damping=2.2e-6):
+    solver = UnderdeterminedLevenbergMarquardt(
+        residual_fn,
+        jac="vjp",
+        linear_solver="cholesky",
+        init_damping=init_damping,
+        damping_decrease=0.352,
+        damping_increase=9.57,
+        geodesic_acceleration=True,
+        geodesic_acceptance_ratio=0.897,
+    )
+
+    # The first call traces and compiles the LM step to XLA (slow); every later
+    # call reuses the compiled binary (fast).
+    @jax.jit
+    def step(x, state):
+        return solver.update(x, state, None)
+
+    x, state = x0, solver.init()
+    for _ in range(n_steps):
+        x, state, info = step(x, state)
+    return x, float(info.loss)
+```
+
+`train_policy` builds a fresh homothetic net from the initial conditions, splits out
+$\theta$, and runs `solve_lm` on the normalized rollout residual. The scale $s$ and
+centering $\kappa_0$ come only from the initial capital — never from a steady state.
+
+```{python}
+def train_policy(p, train_ics, seed, n_steps=N_STEPS):
+    z0 = float(train_ics[0, 0])
+    k_0_ref = float(jnp.mean(train_ics[:, 1]))
+    net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed))
+    graphdef, theta = nnx.split(net, nnx.Param)
+
+    def residual_fn(theta, _batch):
+        policy = nnx.merge(graphdef, theta)
+        r = rollout_residual(train_ics, TRAIN_T, policy, p)
+        return r / jnp.sqrt(r.size)
+
+    theta, loss = solve_lm(residual_fn, theta, n_steps)
+    return nnx.merge(graphdef, theta), k_0_ref / math.log(2.0), loss
+```
+
+The post-hoc transversality diagnostic — a normalized no-bubble term kept in logs and
+evaluated on a long rollout. A converged solution sits well below zero; a positive value
+would flag a capital bubble.
+
+```{python}
+def log_tvc(state0, T, policy, p, k_scale):
+    _, final = simulate(state0[None, :], T, policy, p)
+    z_T, k_T = final[0, 0], final[0, 1]
+    k_Tp1 = policy(final[0])
+    c_tilde_T = jnp.maximum(consumption(z_T, k_T, k_Tp1, p) / z_T, 1e-12)
+    kappa_Tp1 = k_Tp1 / ((1.0 + p.g) * z_T)
+    log_discount = T * (jnp.log(p.beta) + (1.0 - p.sigma) * jnp.log(1.0 + p.g))
+    return float(
+        log_discount - p.sigma * jnp.log(c_tilde_T) + jnp.log(kappa_Tp1) - jnp.log(k_scale)
+    )
+```
+
+## The shooting baseline
+
+For a high-accuracy reference we solve, in detrended $\kappa$-space, a two-point
+boundary value problem per initial condition: pin $\kappa(0) = \kappa_0$ and the
+terminal $\kappa(T) = \kappa_{ss}$, and choose the interior points so every detrended
+Euler triple is zero. This reuses `solve_lm` exactly as the network solve does. The
+detrended resource constraint is $\tilde c = \hat f(\kappa) + (1-\delta)\kappa - (1+g)\kappa'$.
+
+```{python}
+def fhat(kappa, p):
+    base = kappa ** p.alpha
+    return p.a * jnp.maximum(base, p.b1 * base - p.b2)
+
+def fhat_k(kappa, p):  # detrended marginal product, kinked at kappa = k_thr
+    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
+    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
+
+def c_tilde(kappa, kappa_next, p):
+    return jnp.maximum(
+        fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
+    )
+
+def baseline_path(p, kappa_0, kappa_ss, n=BASELINE_T):
+    def euler_det(kappa, kappa_next, kappa_next2):
+        c_t = c_tilde(kappa, kappa_next, p)
+        c_next = c_tilde(kappa_next, kappa_next2, p)
+        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
+            p.beta * (1.0 - p.delta + fhat_k(kappa_next, p))
+        )
+
+    def residual(interior, _batch):
+        path = jnp.concatenate([jnp.array([kappa_0]), interior, jnp.array([kappa_ss])])
+        return euler_det(path[:-2], path[1:-1], path[2:])
+
+    x0 = jnp.linspace(kappa_0, kappa_ss, n + 1)[1:-1]
+    interior, loss = solve_lm(residual, x0, BASELINE_STEPS, init_damping=1e-3)
+    return jnp.concatenate([jnp.array([kappa_0]), interior, jnp.array([kappa_ss])]), loss
+```
+
+Two small helpers assemble the diagnostics: `rollout_arrays` evaluates the learned
+policy along its rollout, and `baseline_arrays` re-trends a detrended shooting path
+back into $(z, k)$ aligned on $t$.
+
+```{python}
+def rollout_arrays(policy, ic, p, T):
+    traj, _ = simulate(ic[None, :], T, policy, p)
+    z, k = traj[0, :, 0], traj[0, :, 1]
+    k_next = jax.vmap(policy)(traj[0])
+    return {
+        "t": jnp.arange(T), "k": k, "c": consumption(z, k, k_next, p),
+        "mpk": mpk(z, k, p),
+    }
+
+def baseline_arrays(p, kappa_0, kappa_ss, T):
+    kpath, loss = baseline_path(p, kappa_0, kappa_ss)
+    t = jnp.arange(T)
+    z = z_0 * (1.0 + p.g) ** t
+    kappa, kappa_next = kpath[:T], kpath[1:T + 1]
+    arrays = {
+        "t": t, "k": z * kappa, "c": z * c_tilde(kappa, kappa_next, p),
+        "mpk": fhat_k(kappa, p), "kpath": kpath,
+    }
+    return arrays, loss
+```
+
+A 2×2 panel reused by the single-IC experiments: learned vs. baseline capital,
+consumption, and marginal product over the rollout, plus the **detrended policy**
+$\kappa'(\kappa)$ against the baseline and the $45^\circ$ line (whose crossing is the
+steady state).
+
+```{python}
+def plot_run(nn, bar, kappa_grid, kpol_nn, kpol_bar, kappa_ss, title):
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+    ax_k, ax_c, ax_m, ax_p = axes.ravel()
+    t = nn["t"]
+    for ax, key, lab in [(ax_k, "k", "capital"), (ax_c, "c", "consumption"),
+                         (ax_m, "mpk", "marginal product")]:
+        ax.plot(t, bar[key], "k--", label="baseline")
+        ax.plot(t, nn[key], "C0", label="policy")
+        ax.axvline(TRAIN_T, color="0.3", linestyle=":", label="train horizon")
+        ax.set(xlabel="t", ylabel=lab, title=lab)
+    ax_k.legend(fontsize=8)
+    ax_p.plot(kappa_grid, kpol_bar, "k--", label="baseline")
+    ax_p.plot(kappa_grid, kpol_nn, "C0", label=r"policy $\kappa'(\kappa)$")
+    ax_p.plot(kappa_grid, kappa_grid, color="0.6", linestyle=":", label=r"$45^\circ$")
+    ax_p.axvline(kappa_ss, color="C3", linewidth=0.8, alpha=0.7, label=r"$\kappa_{ss}$")
+    ax_p.set(xlabel=r"$\kappa$", ylabel=r"$\kappa'$", title=r"detrended policy $\kappa'(\kappa)$")
+    ax_p.legend(fontsize=8)
+    fig.suptitle(title)
+    fig.tight_layout()
+    plt.show()
+
+def nn_detrended_policy(policy, kappa_grid, p):
+    states = jnp.stack([jnp.ones_like(kappa_grid), kappa_grid], axis=1)
+    return jax.vmap(policy)(states) / (1.0 + p.g)
+
+def baseline_detrended_policy(kpath, kappa_grid):
+    kpath = np.asarray(kpath)
+    order = np.argsort(kpath[:-1])
+    return np.interp(kappa_grid, kpath[:-1][order], kpath[1:][order])
+```
+
+## Baseline: standard growth ($g=0$)
+
+Plain Cobb–Douglas, no growth, a single initial capital $k_0 = 0.4$. The policy is
+trained only on the Euler equation along its rollout, then compared against the
+shooting baseline.
+
+```{python}
+p_base = make_params(g=0.0)
+kappa_ss = float(kappa_star(p_base.a, p_base))
+ic = jnp.array([z_0, 0.4])
+
+policy, k_scale, loss = train_policy(p_base, ic[None, :], SEED)
+euler = rollout_residual(ic[None, :], TEST_T, policy, p_base)
+print(f"policy final loss: {loss:.3e}")
+print(f"mean |Euler residual| over rollout: {float(jnp.abs(euler).mean()):.3e}")
+print(f"log-TVC at t={TVC_T}: {log_tvc(ic, TVC_T, policy, p_base, k_scale):.3f}   (should be << 0)")
+```
+
+Because the policy is a function of the *state*, not of time, it keeps producing
+sensible transitions past the training rollout length — the dotted "train horizon" at
+$t=40$ just marks where Euler collocation stopped — as long as the rolled-out states
+stay in the region training visited. The learned capital, consumption, and marginal
+product track the baseline through the transition; the detrended policy crosses the
+$45^\circ$ line at $\kappa_{ss}$.
+
+```{python}
+nn = rollout_arrays(policy, ic, p_base, TEST_T)
+bar, base_loss = baseline_arrays(p_base, 0.4 / z_0, kappa_ss, TEST_T)
+print(f"baseline shooting loss: {base_loss:.3e}")
+
+klo, khi = float(jnp.min(bar["kpath"])), float(jnp.max(bar["kpath"]))
+margin = 0.05 * (khi - klo)
+kappa_grid = jnp.linspace(klo - margin, khi + margin, 100)
+kpol_nn = nn_detrended_policy(policy, kappa_grid, p_base)
+kpol_bar = baseline_detrended_policy(bar["kpath"], kappa_grid)
+plot_run(nn, bar, kappa_grid, kpol_nn, kpol_bar, kappa_ss, "Baseline (g=0)")
+```
+
+## Positive balanced growth ($g=0.02$)
+
+Now productivity trends upward. Nothing in the method changes — the same homothetic
+policy is degree-one in $(z, k)$, so it represents the balanced-growth solution
+directly. Capital and consumption now **grow** instead of settling, while the
+**detrended** policy still converges to a constant $\kappa_{ss}$.
+
+```{python}
+p_g = make_params(g=0.02)
+kappa_ss_g = float(kappa_star(p_g.a, p_g))
+ic_g = jnp.array([z_0, 0.4])
+
+policy_g, k_scale_g, loss_g = train_policy(p_g, ic_g[None, :], SEED)
+euler_g = rollout_residual(ic_g[None, :], TEST_T, policy_g, p_g)
+print(f"policy final loss: {loss_g:.3e}")
+print(f"mean |Euler residual| over rollout: {float(jnp.abs(euler_g).mean()):.3e}")
+print(f"log-TVC at t={TVC_T}: {log_tvc(ic_g, TVC_T, policy_g, p_g, k_scale_g):.3f}   (should be << 0)")
+```
+
+```{python}
+nn_g = rollout_arrays(policy_g, ic_g, p_g, TEST_T)
+bar_g, base_loss_g = baseline_arrays(p_g, 0.4 / z_0, kappa_ss_g, TEST_T)
+print(f"baseline shooting loss: {base_loss_g:.3e}")
+
+klo, khi = float(jnp.min(bar_g["kpath"])), float(jnp.max(bar_g["kpath"]))
+margin = 0.05 * (khi - klo)
+grid_g = jnp.linspace(klo - margin, khi + margin, 100)
+kpol_nn_g = nn_detrended_policy(policy_g, grid_g, p_g)
+kpol_bar_g = baseline_detrended_policy(bar_g["kpath"], grid_g)
+plot_run(nn_g, bar_g, grid_g, kpol_nn_g, kpol_bar_g, kappa_ss_g, "Positive growth (g=0.02)")
+```
+
+## Butterfly: two basins ($g=0$)
+
+The butterfly production $f(\kappa) = a\,\max(\kappa^\alpha, b_1\kappa^\alpha - b_2)$
+kinks upward past $\kappa_{\mathrm{thr}}$, creating **two** steady states — a low one
+below the kink and a high one above it. We train the same architecture
+**separately** from two initial conditions that bracket the threshold, $k_0 = 1.2$
+(below) and $k_0 = 2.8$ (above). Neither policy is ever told which steady state to
+aim for: the homothetic flat init starts each rollout at its own $k_0$, on its side
+of the kink, and the Euler equation does the rest.
+
+```{python}
+p_bf = make_params(g=0.0, a=0.5, b1=3.0, b2=2.5)
+k_thr = float(p_bf.k_thr)
+k_ss_low = float(kappa_star(p_bf.a, p_bf))
+k_ss_high = float(kappa_star(p_bf.a * p_bf.b1, p_bf))
+print(f"k_thr={k_thr:.3f}   k_ss_low={k_ss_low:.3f}   k_ss_high={k_ss_high:.3f}")
+
+ic_lo, ic_hi = jnp.array([z_0, 1.2]), jnp.array([z_0, 2.8])
+pol_lo, ks_lo, loss_lo = train_policy(p_bf, ic_lo[None, :], SEED)
+pol_hi, ks_hi, loss_hi = train_policy(p_bf, ic_hi[None, :], SEED)
+lo = rollout_arrays(pol_lo, ic_lo, p_bf, TEST_T)
+hi = rollout_arrays(pol_hi, ic_hi, p_bf, TEST_T)
+
+# With g=0 the state z=1, so detrended kappa equals capital; settle over the tail.
+settle_lo = float(jnp.mean(lo["k"][-5:]))
+settle_hi = float(jnp.mean(hi["k"][-5:]))
+tol = 0.05 * k_thr
+print(f"k_0=1.2 settles at kappa={settle_lo:.3f}  -> low basin: {abs(settle_lo - k_ss_low) < tol}")
+print(f"k_0=2.8 settles at kappa={settle_hi:.3f}  -> high basin: {abs(settle_hi - k_ss_high) < tol}")
+print(f"log-TVC: low={log_tvc(ic_lo, TVC_T, pol_lo, p_bf, ks_lo):.2f}"
+      f"   high={log_tvc(ic_hi, TVC_T, pol_hi, p_bf, ks_hi):.2f}")
+```
+
+The payoff: the same architecture and training, started below vs. above the kink,
+converge to **different** steady states. The dotted line is the threshold
+$k_{\mathrm{thr}}$; both runs start between the two steady states but on opposite sides
+of it. The right panel shows each learned detrended policy crossing the $45^\circ$ line
+at its own steady state; neither is plotted across the kink, since each was trained only
+on its own side.
+
+```{python}
+fig, (ax_t, ax_p) = plt.subplots(1, 2, figsize=(11, 4.5))
+ax_t.plot(lo["t"], lo["k"], "C0", label=r"$k_0=1.2 \to$ low basin")
+ax_t.plot(hi["t"], hi["k"], "C3", label=r"$k_0=2.8 \to$ high basin")
+for y in (k_ss_low, k_ss_high):
+    ax_t.axhline(y, color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
+ax_t.axhline(k_thr, color="0.6", linestyle=":", linewidth=1.2, label=r"threshold $k_{\mathrm{thr}}$")
+ax_t.set(xlabel="t", ylabel="capital k", title="Two basins of attraction")
+ax_t.legend(fontsize=9)
+
+grid_lo = jnp.linspace(k_ss_low * 0.9, 1.3, 60)
+grid_hi = jnp.linspace(2.6, k_ss_high * 1.05, 60)
+ax_p.plot(grid_lo, nn_detrended_policy(pol_lo, grid_lo, p_bf), "C0", label="low policy")
+ax_p.plot(grid_hi, nn_detrended_policy(pol_hi, grid_hi, p_bf), "C3", label="high policy")
+full = jnp.linspace(float(grid_lo[0]), float(grid_hi[-1]), 60)
+ax_p.plot(full, full, color="0.6", linestyle=":", label=r"$45^\circ$")
+ax_p.axvline(k_thr, color="0.6", linestyle="--", linewidth=0.9, alpha=0.7, label=r"$k_{\mathrm{thr}}$")
+ax_p.set(xlabel=r"$\kappa$", ylabel=r"$\kappa'$", title=r"detrended policies $\kappa'(\kappa)$")
+ax_p.legend(fontsize=9)
+fig.tight_layout()
+plt.show()
+```
