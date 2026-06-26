@@ -1,14 +1,9 @@
-# Generated notebook outputs and Quarto/Jupyter intermediates — never committed.
+# Generated notebook outputs and Quarto/Jupyter intermediates.
 # The .qmd files are the source of truth; rebuild with `quarto render notebooks`.
+# Rendered .ipynb files ARE tracked (one per source .qmd) so they preview on GitHub;
+# only the HTML, Quarto intermediates, and supporting _files/ dirs stay ignored.
 /.quarto/
 .jupyter_cache/
 **/*.quarto_ipynb
-*.ipynb
-# ...except a few rendered notebooks we track in git
-!asset_pricing_sequential.ipynb
-!asset_pricing_sequential_annotated.ipynb
-!growth_recursive.ipynb
-!growth_sequential.ipynb
-!growth_sequential_annotated.ipynb
 *.html
 *_files/

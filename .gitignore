@@ -34,8 +34,9 @@ mv_red_2020_reference/original_matlab_code/
 # JAX persistent compilation cache
 .jax_cache/
 
-# Generated notebooks (built from .qmd via quarto) and Quarto/Jupyter caches
-notebooks/*.ipynb
+# Quarto/Jupyter intermediates and HTML. The rendered notebooks/*.ipynb ARE tracked
+# (one per source .qmd) so they preview on GitHub; only the intermediates stay ignored.
+notebooks/*.quarto_ipynb
 notebooks/*_files/
 .quarto/
 **/.jupyter_cache/

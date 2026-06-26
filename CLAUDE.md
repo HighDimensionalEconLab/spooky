@@ -9,7 +9,6 @@ The `.qmd` files in `notebooks/` are the source of truth; the `.ipynb` and
 
 - Re-render with `uv run quarto render notebooks` from the repo root — this
   regenerates the `.ipynb` and `.html` (local) for every `.qmd` in the project.
-- The four sequential notebooks
-  (`asset_pricing_sequential[_annotated]`, `growth_sequential[_annotated]`) keep
-  their rendered `.ipynb` committed next to the `.qmd`; all other generated
-  `.ipynb`/`.html` are git-ignored.
+- All rendered `.ipynb` are committed next to their `.qmd` so they preview on
+  GitHub (a few may be imperfect until finalized); the `.html`, `*.quarto_ipynb`
+  intermediates, and `*_files/` directories stay git-ignored.
