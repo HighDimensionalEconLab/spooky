@@ -11,7 +11,7 @@ training video for each run so we can watch the learned policy converge.
 
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+This notebook assumes you have installed `ffmpeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
 
 ```{python}
 import sys
@@ -48,12 +48,12 @@ pure extrapolation.
 def plot_run(test_df, train_T, title):
     fig, axes = plt.subplots(2, 2, figsize=(10, 7))
     ax_k, ax_c, ax_ke, ax_ce = axes.ravel()
-    ax_k.plot(test_df["t"], test_df["k_bar"], "k--", label=r"$\bar{k}(t)$ baseline")
+    ax_k.plot(test_df["t"], test_df["k_baseline"], "k--", label=r"$\bar{k}(t)$ baseline")
     ax_k.plot(test_df["t"], test_df["k"], "C0", label=r"$\hat{k}(t)$ NN")
     ax_k.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
     ax_k.set(xlabel="t", ylabel="capital", title="capital")
     ax_k.legend(fontsize=8)
-    ax_c.plot(test_df["t"], test_df["c_bar"], "k--", label=r"$\bar{c}(t)$ baseline")
+    ax_c.plot(test_df["t"], test_df["c_baseline"], "k--", label=r"$\bar{c}(t)$ baseline")
     ax_c.plot(test_df["t"], test_df["c"], "C0", label=r"$\hat{c}(t)$ NN")
     ax_c.axvline(train_T, color="0.3", linestyle=":")
     ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
@@ -165,7 +165,7 @@ plt.show()
 The steady-state targets and the test-grid accuracy summary:
 
 ```{python}
-pd.Series(results)[["k_ss", "c_ss", "mpk_ss", "test_abs_relative_k_error", "stopping_reason"]]
+pd.Series(results)[["kappa_ss", "c_tilde_ss", "mpk_ss", "test_mean_abs_k_rel_error", "stopping_reason"]]
 ```
 
 The snapshots recorded above (one block of test-grid rows per optimizer step) let
@@ -237,7 +237,7 @@ The two production branches give two steady states $\kappa_{ss}^{\text{low}}$,
 $\kappa_{ss}^{\text{high}}$ split by the kink $\kappa_{\mathrm{thr}}$:
 
 ```{python}
-pd.Series({k: results_lo[k] for k in ["k_ss_low", "k_ss_high", "k_thr", "mpk_ss"]})
+pd.Series({k: results_lo[k] for k in ["kappa_ss_low", "kappa_ss_high", "kappa_thr", "mpk_ss"]})
 ```
 
 Diagnostics for the low-basin run ($k_0 = 1.2$, below the threshold): the learned
@@ -261,9 +261,9 @@ for res, fr, color, lbl in [
     (results_hi, frames_hi, "C3", "k_0=2.8 → high basin"),
 ]:
     ax.plot(fr["test_df"]["t"], fr["test_df"]["k"], color, label=lbl)
-ax.axhline(results_lo["k_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
-ax.axhline(results_lo["k_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
-ax.axhline(results_lo["k_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $k_{\mathrm{thr}}$")
+ax.axhline(results_lo["kappa_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
+ax.axhline(results_lo["kappa_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
+ax.axhline(results_lo["kappa_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $\kappa_{\mathrm{thr}}$")
 ax.set(xlabel="t", ylabel="capital k", title="Butterfly: two basins of attraction")
 ax.legend(fontsize=9)
 fig.tight_layout()

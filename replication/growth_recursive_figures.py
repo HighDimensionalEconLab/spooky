@@ -13,7 +13,7 @@ FAN = dict(facecolor="gray", alpha=0.5)
 
 def bands(test_df, cols):
     q = test_df.groupby("t")[cols].quantile(QUANTILES).unstack()
-    return q, test_df.groupby("t")[["k_bar", "c_bar"]].mean()
+    return q, test_df.groupby("t")[["k_baseline", "c_baseline"]].mean()
 
 
 def fan_panel(
@@ -49,7 +49,7 @@ def fig_fan_kc(test_df, train_T, path):
         q["k"][0.9],
         train_T,
         r"Capital: $\hat{k}(t)$",
-        benchmark=bar["k_bar"].values,
+        benchmark=bar["k_baseline"].values,
         label=r"$\hat{k}(t)$",
         bench_label=r"$\bar{k}(t)$",
     )
@@ -73,7 +73,7 @@ def fig_fan_kc(test_df, train_T, path):
         q["c"][0.9],
         train_T,
         r"Consumption: $\hat{c}(t)$",
-        benchmark=bar["c_bar"].values,
+        benchmark=bar["c_baseline"].values,
         label=r"$\hat{c}(t)$",
         bench_label=r"$\bar{c}(t)$",
     )
@@ -96,7 +96,7 @@ def fig_fan_kc(test_df, train_T, path):
 def fig_policy(policy_df, kappa_ss, path):
     # Steady states (fixed points) are where the policy crosses the 45-degree line.
     q = (
-        policy_df.groupby("kappa")[["kappa_next_nn", "kappa_next_bar"]]
+        policy_df.groupby("kappa")[["kappa_next_nn", "kappa_next_baseline"]]
         .quantile(QUANTILES)
         .unstack()
     )
@@ -106,7 +106,7 @@ def fig_policy(policy_df, kappa_ss, path):
     plt.plot(kappa, kappa, color="0.6", linestyle=":", label=r"$45^\circ$")
     plt.plot(
         kappa,
-        q["kappa_next_bar"][0.5],
+        q["kappa_next_baseline"][0.5],
         "blue",
         linestyle="dashed",
         label=r"$\bar{\kappa}'(\kappa)$",
@@ -129,9 +129,9 @@ def fig_butterfly_trajectories(test_df, results_df, path):
     # Correct basin in grey, wrong basin in red; non-converged ICs are not plotted. The title
     # reports how many of the total landed in the correct basin. The dashed lines are the two
     # steady states k_ss*z(t), the dotted line the kink k_thr*z(t) that splits the basins.
-    k_low = float(results_df["k_ss_low"].iloc[0])
-    k_high = float(results_df["k_ss_high"].iloc[0])
-    k_thr = float(results_df["k_thr"].iloc[0])
+    k_low = float(results_df["kappa_ss_low"].iloc[0])
+    k_high = float(results_df["kappa_ss_high"].iloc[0])
+    k_thr = float(results_df["kappa_thr"].iloc[0])
     correct = test_df.groupby("k_0")["basin_correct"].first()
     n_total, n_correct = int(correct.size), int(correct.sum())
     z = test_df.groupby("t")["z"].first()
@@ -221,7 +221,7 @@ def figures(output_dir: str = ".results", butterfly: bool = True):
         policy = pd.read_parquet(out / f"growth_recursive_{name}_policy_df.parquet")
         results = pd.read_parquet(out / f"growth_recursive_{name}_results.parquet")
         train_T = int(results["train_T"].iloc[0])
-        kappa_ss = [float(results["k_ss"].iloc[0])]
+        kappa_ss = [float(results["kappa_ss"].iloc[0])]
         fig_fan_kc(test, train_T, path(name))
         fig_policy(policy, kappa_ss, path(f"{name}_policy"))
 

@@ -15,6 +15,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
+from growth_baseline import shooting_baseline_df
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
 
@@ -30,7 +31,7 @@ class StructuralParameters:
     a: jax.Array
     b1: jax.Array
     b2: jax.Array
-    k_thr: jax.Array
+    kappa_thr: jax.Array
 
     # Build by casting every field to `dtype` (generic; reusable across these classes).
     @classmethod
@@ -66,6 +67,9 @@ class StoppingCriteria:
     train_steps_per_epoch: int = 5
     train_loss_threshold: float = 1e-12
     num_attempts: int = 3
+    log_tvc_threshold: float = (
+        1.0  # reject if the log-TVC exceeds this (a capital bubble)
+    )
 
 
 # Helpers: training grid construction and the stopping criterion
@@ -99,8 +103,8 @@ def stop_reason(train_loss, diverged, elapsed, stop_set):
 # Economic model functions (used by the solver below)
 
 
-# Productivity DGP  z_t = z_0 (1+g)^t.  Fills data["z_t"]/["z_tp1"] and the diagnostics; the ML
-# solver only ever sees those precomputed values, never g.
+# Productivity DGP  z_t = z_0 (1+g)^t.  Precomputed into the simulated states, so the ML solver
+# only ever sees z_t/z_tp1 values, never g.
 def z(t, p):
     return p.z_0 * (1.0 + p.g) ** t
 
@@ -112,11 +116,11 @@ def production(z, k, p):
     return z * p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-# f'(k): marginal product of capital, kinked at kappa = k_thr
+# f'(k): marginal product of capital, kinked at kappa = kappa_thr
 def mpk(z, k, p):
     kappa = k / z
     base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
-    return jnp.where(kappa > p.k_thr, p.b1 * base, base)
+    return jnp.where(kappa > p.kappa_thr, p.b1 * base, base)
 
 
 # c = f(z,k) + (1-delta) k - k'  (floored at 1e-12)
@@ -124,120 +128,73 @@ def consumption(z, k, k_next, p):
     return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
 
 
-# Euler: sigma log(c'/c) = log(beta (1 - delta + f'(k')))
-# `k` is the capital-path function k(t); k_t/k_tp1/k_tp2 are its values.
-def euler_residual(k, data, p):
-    t = data["t"]
-    k_t = jax.vmap(k)(t)
-    k_tp1 = jax.vmap(k)(t + 1.0)
-    k_tp2 = jax.vmap(k)(t + 2.0)
-    c_t = consumption(data["z_t"], k_t, k_tp1, p)
-    c_tp1 = consumption(data["z_tp1"], k_tp1, k_tp2, p)
+# Euler: sigma log(c'/c) - log(beta (1 - delta + f'(k'))). `k` is the learned capital-path function
+# k(t); vmapped over a batch of simulated states (axis 0), with k and p broadcast (in_axes=None).
+# Each state row is [t, z_t, z_tp1, k_baseline, c_baseline]; only t/z_t/z_tp1 are read here.
+@functools.partial(jax.vmap, in_axes=(0, None, None))
+def euler_residual(state, k, p):
+    t, z_t, z_tp1 = state[0], state[1], state[2]
+    k_t = k(t)
+    k_tp1 = k(t + 1.0)
+    c_t = consumption(z_t, k_t, k_tp1, p)
+    c_tp1 = consumption(z_tp1, k_tp1, k(t + 2.0), p)
     return p.sigma * jnp.log(c_tp1 / c_t) - jnp.log(
-        p.beta * (1.0 - p.delta + mpk(data["z_tp1"], k_tp1, p))
+        p.beta * (1.0 - p.delta + mpk(z_tp1, k_tp1, p))
     )
 
 
 # residual = [Euler ; k(0) - k_0] / sqrt(size)
-def training_residual(k, data, p):
-    euler = euler_residual(k, data, p)
-    ic = k(jnp.asarray(0.0, dtype=euler.dtype)) - p.k_0
+def residual_fn(k, states, p):
+    euler = euler_residual(states, k, p)
+    t_0 = jnp.asarray(0.0, dtype=euler.dtype)
+    ic = k(t_0) - p.k_0
     resid = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return resid / jnp.sqrt(resid.size)
 
 
 # Natural-log transversality (no-bubble) residual at one (large) horizon t:
-#   log( beta^t u'(c_t) k_{t+1} ) = t*log(beta) - sigma*log(c_t) + log(k_{t+1}),   u'(c)=c^{-sigma}.
-# The TVC requires this -> -inf; a converged solution sits well below 0 (~ -20 at t=200), while an
-# over-accumulation (capital bubble) drives it positive. Computed in logs for numerical stability
-# (never forms beta^t or c^{-sigma}); uses c(t)/k(t+1) directly, so g enters only via z_t inside
-# consumption().
+#   log( beta^t u'(c_t) k_{t+1} ) = t*log(beta) - sigma*log(c_t) + log(k_{t+1}),  u'(c) = c^{-sigma}.
+# Kept in logs and never exponentiated; g enters only via z_t inside consumption(). The TVC requires
+# this -> -inf; a capital bubble drives it positive (rejected). A collapse instead goes very negative
+# and is (correctly) not rejected -- that is an Euler/feasibility failure, not a transversality one.
 def log_tvc_residual(t, k, p):
     t = jnp.asarray(t)
     c_t = consumption(z(t, p), k(t), k(t + 1.0), p)
     return t * jnp.log(p.beta) - p.sigma * jnp.log(c_t) + jnp.log(k(t + 1.0))
 
 
-# Detrended economics (kappa = k/z), for the shooting baseline + the c_bar diagnostic.
+# Detrended production, used for the steady-state consumption targets. (growth_baseline keeps its
+# own copy for the shooting solve and the baseline diagnostics.)
 def fhat(kappa, p):
     base = kappa**p.alpha
     return p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
-# Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'. Used by
-# shooting_baseline's euler_det and to build the c_bar diagnostic in benchmark() only.
-def c_tilde(kappa, kappa_next, p):
-    return jnp.maximum(
-        fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
-    # Detrended kappa-space; reads only p's production params (z_0/k_0 unused).
-    dtype = jnp.float64 if use_float64 else jnp.float32
-
-    # Detrended Euler residual (used only here): c_tilde + the marginal product fhat_k inlined.
-    def euler_det(kappa, kappa_next, kappa_next2):
-        c_t = c_tilde(kappa, kappa_next, p)
-        c_next = c_tilde(kappa_next, kappa_next2, p)
-        base = p.a * p.alpha * kappa_next ** (p.alpha - 1.0)
-        fhat_k_next = jnp.where(kappa_next > p.k_thr, p.b1 * base, base)
-        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-            p.beta * (1.0 - p.delta + fhat_k_next)
-        )
-
-    def residual(interior, _batch):
-        path = jnp.concatenate(
-            [
-                jnp.array([kappa_0], dtype=dtype),
-                interior,
-                jnp.array([kappa_ss], dtype=dtype),
-            ]
-        )
-        return jax.vmap(lambda i: euler_det(path[i], path[i + 1], path[i + 2]))(
-            jnp.arange(n - 1)
-        )
-
-    solver = UnderdeterminedLevenbergMarquardt(residual, jac="vjp", init_damping=1e-3)
-
-    @jax.jit
-    def step(x, state):
-        return solver.update(x, state, None)
-
-    x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    state = solver.init(dtype)
-    loss = float("inf")
-    for _ in range(400):
-        x, state, info = step(x, state)
-        loss = float(info.loss)
-        if loss < 1e-22:
-            break
-    path = jnp.concatenate(
-        [jnp.array([kappa_0], dtype=dtype), x, jnp.array([kappa_ss], dtype=dtype)]
-    )
-    return np.asarray(path), loss
-
-
-def snapshot(data, k, p, step=None):
-    t = data["t"]
+# Snapshot of the learned path on a simulated states array (cols [t, z_t, z_tp1, k_baseline,
+# c_baseline]): the NN capital/consumption, their relative errors vs the baseline, and the Euler
+# residual, as a DataFrame.
+def snapshot(states, k, p, step=None):
+    t = states[:, 0]
+    z_t = states[:, 1]
+    k_baseline = states[:, 3]
+    c_baseline = states[:, 4]
     k_t = jax.vmap(k)(t)
     k_tp1 = jax.vmap(k)(t + 1.0)
-    c_t = consumption(data["z_t"], k_t, k_tp1, p)
-    k_rel_error = (k_t - data["k_bar"]) / jnp.maximum(jnp.abs(data["k_bar"]), 1e-12)
-    c_rel_error = (c_t - data["c_bar"]) / jnp.maximum(jnp.abs(data["c_bar"]), 1e-12)
+    c_t = consumption(z_t, k_t, k_tp1, p)
+    k_rel_error = (k_t - k_baseline) / jnp.maximum(jnp.abs(k_baseline), 1e-12)
+    c_rel_error = (c_t - c_baseline) / jnp.maximum(jnp.abs(c_baseline), 1e-12)
     cols = jax.device_get(
         {
-            "z": data["z_t"],
+            "z": z_t,
             "k": k_t,
             "c": c_t,
-            "k_bar": data["k_bar"],
-            "c_bar": data["c_bar"],
+            "k_baseline": k_baseline,
+            "c_baseline": c_baseline,
             "k_rel_error": k_rel_error,
             "k_abs_rel_error": jnp.abs(k_rel_error),
             "c_rel_error": c_rel_error,
             "c_abs_rel_error": jnp.abs(c_rel_error),
-            "euler_residual": euler_residual(k, data, p),
+            "euler_residual": euler_residual(states, k, p),
         }
     )
     df = pd.DataFrame({"t": np.asarray(t, dtype=int), **cols})
@@ -261,8 +218,6 @@ def growth_sequential(
     b_2: float | None = None,
     use_float64: bool = True,
     matmul_highest: bool = True,
-    # Reject (solution_accepted=False) if the log-TVC residual exceeds this (good runs are << 0).
-    log_tvc_threshold: float = 1.0,
     data_set: DataSettings = DataSettings(),
     # Prominent MLP fields pinned inline so a default change won't silently shift them.
     hc_set: SequentialMLPSettings = SequentialMLPSettings(
@@ -283,13 +238,12 @@ def growth_sequential(
 
     dtype = jnp.float64 if use_float64 else jnp.float32
     # Butterfly (two steady states) is enabled exactly when all of a, b_1, b_2 are given.
-    if a is not None and b_1 is not None and b_2 is not None:
-        butterfly = True
-        a_v, b1_v, b2_v = float(a), float(b_1), float(b_2)
-        k_thr = (b2_v / (b1_v - 1.0)) ** (1.0 / alpha)
+    butterfly = not (a is None or b_1 is None or b_2 is None)
+    if butterfly:
+        a_value, b1_value, b2_value = float(a), float(b_1), float(b_2)
+        kappa_thr = (b2_value / (b1_value - 1.0)) ** (1.0 / alpha)
     else:
-        butterfly = False
-        a_v, b1_v, b2_v, k_thr = 1.0, 1.0, 0.0, float("inf")
+        a_value, b1_value, b2_value, kappa_thr = 1.0, 1.0, 0.0, float("inf")
     p = StructuralParameters.create(
         dtype,
         alpha=alpha,
@@ -299,56 +253,52 @@ def growth_sequential(
         sigma=sigma,
         z_0=z_0,
         k_0=k_0,
-        a=a_v,
-        b1=b1_v,
-        b2=b2_v,
-        k_thr=k_thr,
+        a=a_value,
+        b1=b1_value,
+        b2=b2_value,
+        kappa_thr=kappa_thr,
     )
 
-    # Steady-state MPK from the Euler eq: beta (1 - delta + f'(k_ss)) = (1+g)^sigma
+    # Steady-state MPK from the Euler eq: beta (1 - delta + f'(kappa_ss)) = (1+g)^sigma
     mpk_ss = (1.0 + g) ** sigma / beta - (1.0 - delta)
 
     def kappa_star(branch_factor):
         return (mpk_ss / (alpha * branch_factor)) ** (1.0 / (alpha - 1.0))
 
     if butterfly:
-        k_ss_low = kappa_star(a_v)
-        k_ss_high = kappa_star(a_v * b1_v)
-        kappa_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
-        c_ss_low = float(fhat(k_ss_low, p) - (delta + g) * k_ss_low)
-        c_ss_high = float(fhat(k_ss_high, p) - (delta + g) * k_ss_high)
+        kappa_ss_low = kappa_star(a_value)
+        kappa_ss_high = kappa_star(a_value * b1_value)
+        kappa_ss = kappa_ss_low if (k_0 / z_0) < kappa_thr else kappa_ss_high
+        c_tilde_ss_low = float(fhat(kappa_ss_low, p) - (delta + g) * kappa_ss_low)
+        c_tilde_ss_high = float(fhat(kappa_ss_high, p) - (delta + g) * kappa_ss_high)
     else:
-        k_ss = kappa_star(a_v)
-        kappa_ss = k_ss
-        c_ss = float(fhat(k_ss, p) - (delta + g) * k_ss)
+        kappa_ss = kappa_star(a_value)
+        c_tilde_ss = float(fhat(kappa_ss, p) - (delta + g) * kappa_ss)
     baseline_N = max(
         int(data_set.baseline_T), int(data_set.test_T) + 2, int(data_set.test_tvc_T) + 2
     )
-    kappa_path, baseline_loss = shooting_baseline(
-        p, k_0 / z_0, float(kappa_ss), baseline_N, use_float64
+    # Shooting baseline as a (trajectory, t)-indexed DataFrame (single IC); its re-trended k/c
+    # columns, indexed by integer t, are the diagnostic targets folded into the simulated states.
+    baseline_df, baseline_loss = shooting_baseline_df(
+        [k_0 / z_0], [float(kappa_ss)], z_0, p, baseline_N, use_float64
     )
+    # Single-IC baseline_df has rows in t order (ignore_index), so numpy position == t.
+    k_baseline_path = baseline_df["k"].to_numpy()
+    c_baseline_path = baseline_df["c"].to_numpy()
 
-    def benchmark(t_grid):
-        # Precompute productivity at t and t+1 so the residual reads them from data;
-        # k_bar/c_bar are the detrended baseline targets used only for diagnostics.
+    # Simulate the DGP onto a grid: each state row is [t, z_t, z_tp1, k_baseline, c_baseline].
+    # euler_residual/residual_fn read t/z_t/z_tp1 (cols 0-2); snapshot reads the baselines (cols 3-4).
+    def simulate(t_grid):
         idx = np.asarray(t_grid, dtype=int)
         z_t = z(t_grid, p)
         z_tp1 = z(t_grid + 1.0, p)
-        kappa = jnp.asarray(kappa_path[idx], dtype=dtype)
-        kappa_next = jnp.asarray(kappa_path[idx + 1], dtype=dtype)
-        k_bar = z_t * kappa
-        c_bar = z_t * c_tilde(kappa, kappa_next, p)
-        return {
-            "t": t_grid,
-            "z_t": z_t,
-            "z_tp1": z_tp1,
-            "k_bar": k_bar,
-            "c_bar": c_bar,
-        }
+        k_baseline = jnp.asarray(k_baseline_path[idx], dtype=dtype)
+        c_baseline = jnp.asarray(c_baseline_path[idx], dtype=dtype)
+        return jnp.stack([t_grid, z_t, z_tp1, k_baseline, c_baseline], axis=1)
 
     t_train = make_train_t_grid(data_set, dtype)
-    train_data = benchmark(t_train)
-    test_data = benchmark(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
+    train_states = simulate(t_train)
+    test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
     # The head inits near zero, so the untrained output is a flat line at
@@ -387,7 +337,7 @@ def growth_sequential(
         @nnx.jit
         def train_step(k, optimizer):
             def loss_fn(m):
-                return jnp.sum(training_residual(m, train_data, p) ** 2)
+                return jnp.sum(residual_fn(m, train_states, p) ** 2)
 
             # Line-search value_fn over the trainable weights theta; harmlessly
             # ignored by optimizers without a line search (e.g. adam).
@@ -411,7 +361,7 @@ def growth_sequential(
         for attempt in range(1, stop_set.num_attempts + 1):
             k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             optimizer = nnx.Optimizer(k, tx, wrt=nnx.Param)
-            snapshots = [snapshot(test_data, k, p, 0)] if record_snapshots else []
+            snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
 
             start_time = time.perf_counter()
             stopping_reason = "max_epochs"
@@ -422,7 +372,7 @@ def growth_sequential(
                     loss = train_step(k, optimizer)
                     step_idx += 1
                     if record_snapshots:
-                        snapshots.append(snapshot(test_data, k, p, step_idx))
+                        snapshots.append(snapshot(test_states, k, p, step_idx))
                 train_loss = float(loss)
                 if verbose:
                     print(
@@ -444,11 +394,11 @@ def growth_sequential(
 
     else:  # gram-lm
 
-        def residual_fn(theta, data):
-            return training_residual(nnx.merge(graphdef, theta), data, p)
+        def lm_residual(theta, states):
+            return residual_fn(nnx.merge(graphdef, theta), states, p)
 
         solver = UnderdeterminedLevenbergMarquardt(
-            residual_fn,
+            lm_residual,
             jac="vjp",
             linear_solver="cholesky",
             init_damping=opt_set.init_damping,
@@ -460,7 +410,7 @@ def growth_sequential(
 
         @jax.jit
         def train_step(theta, lm_state):
-            return solver.update(theta, lm_state, train_data)
+            return solver.update(theta, lm_state, train_states)
 
         compile_time = np.nan
         if measure_compilation:
@@ -477,7 +427,7 @@ def growth_sequential(
             k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             _, theta = nnx.split(k, nnx.Param)
             lm_state = solver.init(dtype)
-            snapshots = [snapshot(test_data, k, p, 0)] if record_snapshots else []
+            snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
 
             start_time = time.perf_counter()
             stopping_reason = "max_epochs"
@@ -489,7 +439,9 @@ def growth_sequential(
                     step_idx += 1
                     if record_snapshots:
                         snapshots.append(
-                            snapshot(test_data, nnx.merge(graphdef, theta), p, step_idx)
+                            snapshot(
+                                test_states, nnx.merge(graphdef, theta), p, step_idx
+                            )
                         )
                 train_loss = float(info.loss)
                 if not np.isfinite(train_loss):
@@ -514,27 +466,25 @@ def growth_sequential(
             if accepted:
                 break
 
-    train_df = snapshot(train_data, k, p)
-    test_df = snapshot(test_data, k, p)
+    train_df = snapshot(train_states, k, p)
+    test_df = snapshot(test_states, k, p)
 
     test_loss = float((test_df["euler_residual"] ** 2).mean())
     test_euler_mean_abs = float(test_df["euler_residual"].abs().mean())
-    test_abs_relative_k_error = float(test_df["k_abs_rel_error"].mean())
-    test_abs_relative_c_error = float(test_df["c_abs_rel_error"].mean())
+    test_mean_abs_k_rel_error = float(test_df["k_abs_rel_error"].mean())
+    test_mean_abs_c_rel_error = float(test_df["c_abs_rel_error"].mean())
 
     train_T = int(np.asarray(t_train)[-1])
     interp = test_df[test_df["t"] <= train_T]
     interpolation_euler_mean_abs = float(interp["euler_residual"].abs().mean())
-    interpolation_abs_relative_k_error = float(interp["k_abs_rel_error"].mean())
-    interpolation_abs_relative_c_error = float(interp["c_abs_rel_error"].mean())
+    interpolation_mean_abs_k_rel_error = float(interp["k_abs_rel_error"].mean())
+    interpolation_mean_abs_c_rel_error = float(interp["c_abs_rel_error"].mean())
 
     log_tvc = float(
         log_tvc_residual(jnp.asarray(data_set.test_tvc_T, dtype=dtype), k, p)
     )
-    # TVC holds when log(beta^t u'(c) k') -> -inf; reject an over-accumulation (capital bubble),
-    # which drives it positive. A collapse goes very negative and is (correctly) not rejected --
-    # that is an Euler/feasibility failure, not a transversality one.
-    transversality_ok = bool(log_tvc < log_tvc_threshold)
+    # Reject an over-accumulation (capital bubble); see log_tvc_residual for the sign convention.
+    transversality_ok = bool(log_tvc < stop_set.log_tvc_threshold)
     accepted = accepted and transversality_ok
 
     results = {
@@ -550,11 +500,11 @@ def growth_sequential(
         "train_loss": train_loss,
         "test_loss": test_loss,
         "test_euler_mean_abs": test_euler_mean_abs,
-        "test_abs_relative_k_error": test_abs_relative_k_error,
-        "test_abs_relative_c_error": test_abs_relative_c_error,
+        "test_mean_abs_k_rel_error": test_mean_abs_k_rel_error,
+        "test_mean_abs_c_rel_error": test_mean_abs_c_rel_error,
         "interpolation_euler_mean_abs": interpolation_euler_mean_abs,
-        "interpolation_abs_relative_k_error": interpolation_abs_relative_k_error,
-        "interpolation_abs_relative_c_error": interpolation_abs_relative_c_error,
+        "interpolation_mean_abs_k_rel_error": interpolation_mean_abs_k_rel_error,
+        "interpolation_mean_abs_c_rel_error": interpolation_mean_abs_c_rel_error,
         "baseline_loss": baseline_loss,
         "log_tvc_residual": log_tvc,
         "transversality_ok": transversality_ok,
@@ -582,25 +532,25 @@ def growth_sequential(
             data_set.settle_T - 4, data_set.settle_T + 1, dtype=dtype
         )
         kappa_settled = float(jnp.mean(jax.vmap(k)(settle_ts) / z(settle_ts, p)))
-        tol = 0.05 * k_thr
-        correct_ss = k_ss_low if (k_0 / z_0) < k_thr else k_ss_high
-        other_ss = k_ss_high if (k_0 / z_0) < k_thr else k_ss_low
+        tol = 0.05 * kappa_thr
+        correct_ss = kappa_ss_low if (k_0 / z_0) < kappa_thr else kappa_ss_high
+        other_ss = kappa_ss_high if (k_0 / z_0) < kappa_thr else kappa_ss_low
         basin_correct = abs(kappa_settled - correct_ss) < tol
         false_positive = (not basin_correct) and abs(kappa_settled - other_ss) < tol
         results.update(
-            k_ss_low=k_ss_low,
-            k_ss_high=k_ss_high,
-            c_ss_low=c_ss_low,
-            c_ss_high=c_ss_high,
-            k_thr=k_thr,
+            kappa_ss_low=kappa_ss_low,
+            kappa_ss_high=kappa_ss_high,
+            c_tilde_ss_low=c_tilde_ss_low,
+            c_tilde_ss_high=c_tilde_ss_high,
+            kappa_thr=kappa_thr,
             kappa_settled=kappa_settled,
             basin_correct=bool(basin_correct and accepted),
             false_positive=bool(false_positive and accepted),
             basin_failed=bool(not (basin_correct or false_positive) or not accepted),
         )
     else:
-        results["k_ss"] = float(kappa_ss)
-        results["c_ss"] = c_ss
+        results["kappa_ss"] = float(kappa_ss)
+        results["c_tilde_ss"] = c_tilde_ss
     if hc_set.output_rescaling == "exponential":
         w = float(k.rescale_weight.value)
         results["rescale_weight"] = w

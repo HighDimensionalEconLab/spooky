@@ -20,9 +20,9 @@ FAN = dict(facecolor="gray", alpha=0.5)
 
 
 def bands(test_df, cols):
-    # Deterministic benchmark, so the per-t mean recovers the value.
+    # Deterministic baseline, so the per-t mean recovers the value.
     q = test_df.groupby("t")[cols].quantile(QUANTILES).unstack()
-    return q, test_df.groupby("t")[["k_bar", "c_bar"]].mean()
+    return q, test_df.groupby("t")[["k_baseline", "c_baseline"]].mean()
 
 
 def fan_panel(
@@ -58,7 +58,7 @@ def fig_fan_kc(test_df, train_T, path, inset_k=None):
         q["k"][0.9],
         train_T,
         r"Capital: $\hat{k}(t)$",
-        benchmark=bar["k_bar"].values,
+        benchmark=bar["k_baseline"].values,
         label=r"$\hat{k}(t)$",
         bench_label=r"$\bar{k}(t)$",
     )
@@ -82,7 +82,7 @@ def fig_fan_kc(test_df, train_T, path, inset_k=None):
         q["c"][0.9],
         train_T,
         r"Consumption: $\hat{c}(t)$",
-        benchmark=bar["c_bar"].values,
+        benchmark=bar["c_baseline"].values,
         label=r"$\hat{c}(t)$",
         bench_label=r"$\bar{c}(t)$",
     )
@@ -100,7 +100,7 @@ def fig_fan_kc(test_df, train_T, path, inset_k=None):
 
     plt.tight_layout()
     if inset_k is not None:
-        kbar = bar["k_bar"]
+        kbar = bar["k_baseline"]
         zoom_inset(
             ax,
             inset_k[0],
@@ -119,7 +119,7 @@ def fig_fan_kc(test_df, train_T, path, inset_k=None):
 
 def fig_grids(g0, grid_1, grid_2, train_T, path):
     r0, r1, r2 = (df[df["seed"] == 0] for df in (g0, grid_1, grid_2))
-    k_bar = r0["k_bar"].values
+    k_bar = r0["k_baseline"].values
     t = r0["t"].values
     style((10, 9))
 
@@ -184,9 +184,9 @@ def fig_butterfly_trajectories(test_df, results_df, path, report_failures=True):
     # only counted. With report_failures=False (the g=0 case, where every IC
     # converges) the title just reports correct/total. The dashed lines are the two
     # steady-state paths k_ss*z(t) (flat for g=0, growing for g>0).
-    k_low = float(results_df["k_ss_low"].iloc[0])
-    k_high = float(results_df["k_ss_high"].iloc[0])
-    k_thr = float(results_df["k_thr"].iloc[0])
+    k_low = float(results_df["kappa_ss_low"].iloc[0])
+    k_high = float(results_df["kappa_ss_high"].iloc[0])
+    k_thr = float(results_df["kappa_thr"].iloc[0])
     correct = test_df.groupby("k_0")["basin_correct"].first()
     wrong = test_df.groupby("k_0")["false_positive"].first()
     n_total = int(correct.size)
