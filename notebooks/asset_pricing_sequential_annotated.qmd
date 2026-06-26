@@ -2,24 +2,25 @@
 title: "Asset Pricing Sequential — Annotated"
 ---
 
-> **Self-contained / annotated edition.** The
-> [driver notebook](asset_pricing_sequential.qmd) calls the top-level
-> `asset_pricing_sequential.py` solver. This version instead inlines the model,
-> the neural hypothesis class, and the optimizer next to the math, so the whole
-> method reads end-to-end without leaving the notebook. It targets a reader who
-> knows Python but is new to [JAX](https://jax.readthedocs.io) and
-> [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
+> **Self-contained / annotated edition.** The [driver notebook](asset_pricing_sequential.qmd) calls the top-level `asset_pricing_sequential.py` solver for experiments with the replication code.
 
 ## Setup
+[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
-JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul
-*before* creating any array, then import everything we need.
+1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) compilation via the `jax.jit` command
+2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
+3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
+
+The neural networks and function approximations are built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
+
+First, JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul *before* creating any array, then import everything we need.
 
 ```{python}
 import jax
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
+import functools
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
@@ -35,7 +36,7 @@ g = -0.1          # dividend growth rate
 c = 0.01          # dividend drift
 ```
 
-Parameters used for the algorithm.
+Parameters used for the algorithm.  The main driver supports other optimizers such as Adam and LBFGS, but we will use the classic Levenberg–Marquardt optimizer.  By using the NLLS structure, Levenberg-Marquardt tends to be far faster and require far less tuning than alternatives.
 
 ```{python}
 WIDTH = 32        # hidden width of the price network
@@ -45,10 +46,9 @@ TEST_T = 49       # evaluate (and extrapolate) out to t = 49
 N_STEPS = 250     # Levenberg–Marquardt iterations
 ```
 
-## The model
+## The structural model
 
-A claim pays a deterministic dividend $y(t)$ each period. With one-period
-discount factor $\beta$, its price obeys the asset-pricing Euler equation
+A claim pays a deterministic dividend $y(t)$ each period. With one-period discount factor $\beta$, its price obeys the asset-pricing Euler equation
 
 $$
 p(t) = y(t) + \beta\, p(t+1).
@@ -60,19 +60,13 @@ $$
 y(t) = \bar y + (1+g)^t\,(y_0 - \bar y).
 $$
 
-Because the dividend is linear in the state $x_t = \begin{bmatrix} 1 \\ y(t) \end{bmatrix}$
-with linear law of motion $x_{t+1} = A x_t$ and $y(t) = G^\top x_t$, summing the
-discounted dividend stream gives a closed-form **fundamental price** that is linear
-in the state,
+Because the dividend is linear in the state $x_t = \begin{bmatrix} 1 \\ y(t) \end{bmatrix}$ with linear law of motion $x_{t+1} = A x_t$ and $y(t) = G^\top x_t$, summing the discounted dividend stream gives a closed-form **fundamental price** that is linear in the state,
 
 $$
 p_f(t) = H_0 + H_1\, y(t), \qquad (I - \beta A)^\top H = G,
 $$
 
-with $A = \begin{bmatrix}1 & 0\\ c & 1+g\end{bmatrix}$ and
-$G = \begin{bmatrix}0\\ 1\end{bmatrix}$. This is the exact answer we will compare the network against.
-(The closed form requires $|1+g| < 1/\beta$ so the discounted dividend sum
-converges.)
+with $A = \begin{bmatrix}1 & 0\\ c & 1+g\end{bmatrix}$ and $G = \begin{bmatrix}0\\ 1\end{bmatrix}$. This is the exact answer we will compare the network against. (The closed form requires $|1+g| < 1/\beta$ so the discounted dividend sum converges.)
 
 ```{python}
 A = jnp.array([[1.0, 0.0], [c, 1.0 + g]])
@@ -89,14 +83,7 @@ p_f_test = H[0] + H[1] * y_test
 
 ## The hypothesis class $p_\theta$
 
-We approximate the price function $p_\theta(t)$, where $\theta \in \Theta$ are the
-parameters of the approximation class. In the baseline below, we use a "neural network"
-with nested affine maps using `tanh` as the source of nonlinearity (i.e. the activation
-function) and end with a `softplus`, $\operatorname{softplus}(x) = \log(1 + e^x)$ — a
-smooth, always-positive map — at the "head" so the price stays positive. A Flax NNX
-[`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its
-weights, $\theta$, as attributes — much like an ordinary Python class — and `__call__`
-defines the forward pass for a single scalar $t$.
+We approximate the price function $p_\theta(t)$, where $\theta \in \Theta$ are the parameters of the approximation class. In the baseline below, we use a "neural network" with nested affine maps using `tanh` as the source of nonlinearity (i.e. the activation function) and end with a `softplus`, $\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at the "head" so the price stays positive. A Flax NNX [`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its weights, $\theta$, as attributes — much like an ordinary Python class — and `__call__` defines the forward pass for a single scalar $t$.
 
 ```{python}
 class PriceMLP(nnx.Module):
@@ -120,34 +107,20 @@ class PriceMLP(nnx.Module):
         return jax.nn.softplus(self.head(h)[0])
 ```
 
-This approximation implements
-$p_{\theta}(t) = \operatorname{softplus}\!\big(W_4\,\sigma(W_3\,\sigma(W_2\,\sigma(W_1 t + b_1) + b_2) + b_3) + b_4\big)$,
-where $\theta = \{W_1, b_1, \dots, W_4, b_4\}$ ($W_4, b_4$ being the `head`) and $\sigma$
-is the pointwise `tanh`.
+This approximation implements $p_{\theta}(t) = \operatorname{softplus}\!\big(W_4\,\sigma(W_3\,\sigma(W_2\,\sigma(W_1 t + b_1) + b_2) + b_3) + b_4\big)$, where $\theta = \{W_1, b_1, \dots, W_4, b_4\}$ ($W_4, b_4$ being the `head`) and $\sigma$ is the pointwise `tanh`.
 
 ## Splitting weights from structure
 
-JAX autodiff and JIT operate on *pytrees* — nested containers of arrays whose
-leaves they can traverse (see the
-[pytree guide](https://jax.readthedocs.io/en/latest/working-with-pytrees.html)).
+> For more details: JAX autodiff and JIT operate on *pytrees* — nested containers of arrays whose leaves they can traverse (see the [pytree guide](https://jax.readthedocs.io/en/latest/working-with-pytrees.html)).
 
-A Flax NNX `Module` bundles a network's trainable parameters — our $\theta$, the affine
-weights and biases — together with everything static about it: the layer types and sizes
-and how the forward pass combines them (the `tanh`/`softplus` nonlinearities live in
-`__call__`). To hand the solver just the trainable weights we
-[`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
-it into two pieces: a static **`graphdef`** (that structure — no parameter values) and
-**`theta`**, the pytree of `nnx.Param` arrays we optimize and that JAX differentiates.
+A Flax NNX `Module` bundles a network's trainable parameters — our $\theta$, the affine weights and biases — together with everything static about it: the layer types and sizes and how the forward pass combines them (the `tanh`/`softplus` nonlinearities live in `__call__`). To hand the solver just the trainable weights we [`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging) it into two pieces: a static **`graphdef`** (that structure — no parameter values) and **`theta`**, the pytree of `nnx.Param` arrays we optimize and that JAX differentiates.
 
 ```{python}
 p = PriceMLP(rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(p, nnx.Param)
 ```
 
-The residuals can then be differentiated with respect to `theta` while the `graphdef`
-remains fixed. At any point the function approximation can be rebuilt from the split
-static and differentiable parts using `nnx.merge` — the rebuilt module computes the
-identical price:
+The residuals can then be differentiated with respect to `theta` while the `graphdef` remains fixed. At any point the function approximation can be rebuilt from the split static and differentiable parts using `nnx.merge` — the rebuilt module computes the identical price:
 
 ```{python}
 p2 = nnx.merge(graphdef, theta)
@@ -156,56 +129,45 @@ bool(p(t_test[0]) == p2(t_test[0]))
 
 ## The least-squares problem and solve
 
-Collocating the Euler equation on the training grid turns solving into nonlinear
-least squares over the weights $\theta$,
+Collocating the Euler equation on the training grid turns solving into nonlinear least squares over the weights $\theta$,
 
 $$
 \min_{\theta}\ \sum_{i} r_i(\theta)^2, \qquad
 r_i(\theta) = \frac{1}{\sqrt{n}}\Big(y(t_i) + \beta\, p_\theta(t_i+1) - p_\theta(t_i)\Big),
 $$
 
-one residual per training time $t_i$. We write the raw Euler residual once as
-`euler_residual` (reused for diagnostics below) and wrap it in `residual_fn`, the
-normalized version the solver consumes. Two JAX idioms appear here:
-
-- `residual_fn` takes the **pytree** `theta` (not the module) and calls `nnx.merge`
-  inside, so it is a pure `theta → residuals` function the solver can differentiate.
-- [`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html)
-  vectorizes the scalar-in/scalar-out `p` across the whole time grid at once, treating
-  the weights as fixed — which is why `__call__` only handles one $t$.
+one residual per training time $t_i$. We write the raw Euler residual for a single `t` and `y`, given a price function `p`, as `euler_residual`. Here `p` can be any callable — a classic interpolant or, as below, a neural network.
 
 ```{python}
-def euler_residual(p, t, y):
-    return y + beta * jax.vmap(p)(t + 1.0) - jax.vmap(p)(t)
+@functools.partial(jax.vmap, in_axes=(0, 0, None))
+def euler_residual(t, y, p):
+    return y + beta * p(t + 1.0) - p(t)
+```
 
+[`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html) turns this scalar-in/scalar-out body into a vectorized function. The `in_axes=(0, 0, None)` maps over the leading axis of the first two arguments (the `t` and `y` grids) while holding the third (`p`) fixed, so a single call evaluates the residual at every training point at once.
+
+From these residuals we build `residual_fn`, a pure function of the differentiable parameters `theta` that the solver can both evaluate and differentiate:
+
+```{python}
 def residual_fn(theta, data):
     t, y = data
-    r = euler_residual(nnx.merge(graphdef, theta), t, y)
+    # rebuild the network from the differentiable theta
+    p = nnx.merge(graphdef, theta)
+    r = euler_residual(t, y, p)
     return r / jnp.sqrt(r.size)
 ```
 
-We minimize with a Gram-form Levenberg–Marquardt solver
-([`nlls-gram`](https://pypi.org/project/nlls-gram/)), well suited to this
-overparameterized least-squares problem.
+The key flax/nnx idiom here is `nnx.merge`, which recombines the static `graphdef` with the differentiable `theta` to reconstruct the function `p`. This keeps `residual_fn` a pure `theta → residuals` map that JAX can differentiate.
+
+The solver needs the Jacobian of `residual_fn`, whose rows are the gradients $\nabla_\theta r_i(\theta)$. JAX builds this with [`jax.jvp`](https://jax.readthedocs.io/en/latest/_autosummary/jax.jvp.html), which requires calling the gradient of `residual_fn` for each row (one per residual).
+
+We minimize with Levenberg–Marquardt solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), well suited to this overparameterized least-squares problem.  That package provides a faithful implementation of the classic [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) as a machine-learning style training loop, and solves the internal LLS steps using the dual formulation - as appropriate for overparameterized problems we solve in this paper.  One key advantage is that this optimizer usually converges with default settings and requires little to no tuning.
 
 ```{python}
-solver = UnderdeterminedLevenbergMarquardt(
-    residual_fn,
-    jac="vjp",
-    linear_solver="cholesky",
-    init_damping=1e-5,
-    damping_decrease=0.35,
-    damping_increase=8.0,
-    geodesic_acceleration=True,
-    geodesic_acceptance_ratio=0.8,
-)
+solver = UnderdeterminedLevenbergMarquardt(residual_fn)
 ```
 
-`solver.update` takes one LM step over `theta`, returning the new weights, the
-updated solver state, and step info. We wrap it in
-[`jax.jit`](https://jax.readthedocs.io/en/latest/jit-compilation.html): the first
-call traces and compiles the step to XLA (slow), every later call reuses the
-compiled binary (fast).
+`solver.update` takes one LM step over `theta`, returning the new weights, the updated solver state, and step info. We wrap it in [`jax.jit`](https://jax.readthedocs.io/en/latest/jit-compilation.html): the first call traces and compiles.
 
 ```{python}
 train_data = (t_train, y_train)
@@ -214,25 +176,24 @@ train_data = (t_train, y_train)
 def train_step(theta, lm_state):
     return solver.update(theta, lm_state, train_data)
 
+graphdef, theta = nnx.split(p, nnx.Param)
 lm_state = solver.init(jnp.float64)
 for step in range(N_STEPS):
     theta, lm_state, info = train_step(theta, lm_state)
 print(f"final loss: {float(info.loss):.3e}")
 
+# map from theta back to p_{\theta}
 p = nnx.merge(graphdef, theta)
 ```
 
 ## Results
 
-The learned price should satisfy the Euler equation (tiny residual) and match the
-fundamental $p_f$ inside the training horizon. Its long-horizon present value
-$\beta^T p(T)$ should be negligible, consistent with the bounded, no-bubble
-fundamental.
+We can check if the learned price should satisfy the Euler equation (tiny residual) and can see if how they compare to the fundamental $p_f$ inside the training horizon. Its long-horizon present value $\beta^T p(T)$ should be negligible, consistent with the bounded, no-bubble fundamental.
 
 ```{python}
 p_test = jax.vmap(p)(t_test)
-euler_train = euler_residual(p, t_train, y_train)
-euler_test = euler_residual(p, t_test, y_test)
+euler_train = euler_residual(t_train, y_train, p)
+euler_test = euler_residual(t_test, y_test, p)
 
 print(f"mean |Euler residual|  train: {float(jnp.abs(euler_train).mean()):.3e}"
       f"   test: {float(jnp.abs(euler_test).mean()):.3e}")
@@ -240,9 +201,7 @@ print(f"transversality |beta^T p(T)| at T=200: "
       f"{float(jnp.abs(beta ** 200.0 * p(jnp.asarray(200.0)))):.3e}")
 ```
 
-The network tracks the fundamental closely inside the trained region (left of the
-dotted horizon) and degrades gracefully as it extrapolates; the Euler residual
-sits on zero where the solution is accurate.
+The network tracks the fundamental closely inside the trained region (left of the dotted horizon) and degrades gracefully as it extrapolates; the Euler residual sits on zero where the solution is accurate.
 
 ```{python}
 fig, (ax_p, ax_r) = plt.subplots(1, 2, figsize=(10, 4))

@@ -4,24 +4,30 @@ title: "Growth Sequential — Annotated"
 
 > **Self-contained / annotated edition.** The
 > [driver notebook](growth_sequential.qmd) calls the top-level
-> `growth_sequential.py` solver. This version instead inlines the model, the
-> neural hypothesis class, and the optimizer next to the math, so the whole method
-> reads end-to-end without leaving the notebook. It targets a reader who knows
-> Python but is new to [JAX](https://jax.readthedocs.io) and
-> [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html). We solve one
-> baseline case — deterministic optimal growth with Cobb–Douglas production and no
-> productivity growth — keeping everything hardcoded.
+> `growth_sequential.py` solver for experiments with the replication code. This
+> version instead inlines the model, the neural hypothesis class, and the
+> optimizer next to the math, so the whole method reads end-to-end without leaving
+> the notebook. We solve a single canonical case — deterministic optimal growth
+> with Cobb–Douglas production and no productivity growth — keeping everything
+> hardcoded.
 
 ## Setup
+[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
-JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul
-*before* creating any array, then import everything we need.
+1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) compilation via the `jax.jit` command
+2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
+3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
+
+The neural networks and function approximations are built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
+
+First, JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul *before* creating any array, then import everything we need.
 
 ```{python}
 import jax
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
+import functools
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
@@ -39,16 +45,14 @@ sigma = 1.0         # CRRA curvature (sigma = 1 -> log utility)
 k_0 = 0.4           # initial capital
 ```
 
-Parameters used for the algorithm.
+Parameters used for the algorithm.  The main driver supports other optimizers such as Adam and LBFGS, but we will use the classic Levenberg–Marquardt optimizer.  By using the NLLS structure, Levenberg-Marquardt tends to be far faster and require far less tuning than alternatives.
 
 ```{python}
 WIDTH = 32          # hidden width of the capital network
 SEED = 0
 TRAIN_T_MAX = 29    # collocate the Euler equation on t = 0, 1, ..., 29
 TEST_T = 50         # evaluate (and extrapolate) out to t = 50
-N_STEPS = 250       # Levenberg–Marquardt iterations for the network
-BASELINE_T = 200    # terminal horizon of the shooting baseline
-BASELINE_STEPS = 400  # Levenberg–Marquardt iterations for the baseline
+N_STEPS = 250       # Levenberg–Marquardt iterations
 ```
 
 ## The optimal-growth model
@@ -64,10 +68,9 @@ $$
 c_t = k_t^{\alpha} + (1 - \delta)\,k_t - k_{t+1}.
 $$
 
-(Productivity is constant here — no TFP growth — so there is no trend to remove and
-we never detrend.) The planner's optimum is characterized (for interior $c_t > 0$)
-by the Euler equation, which trades off the marginal utility of consuming now
-against discounted marginal utility tomorrow times the gross return on capital,
+The planner's optimum is characterized (for interior $c_t > 0$) by the Euler
+equation, which trades off the marginal utility of consuming now against discounted
+marginal utility tomorrow times the gross return on capital,
 
 $$
 u'(c_t) = \beta\, u'(c_{t+1})\,\big(1 - \delta + f'(k_{t+1})\big).
@@ -88,92 +91,25 @@ $$
 k_{ss} = \left(\frac{\alpha}{1/\beta - (1 - \delta)}\right)^{1/(1 - \alpha)}.
 $$
 
-Two elementwise functions carry all the economics: `consumption` is the resource
-constraint (floored to stay positive), and `euler_step` returns the log-Euler
-residual for a capital triple $(k_t, k_{t+1}, k_{t+2})$. Both take plain scalars or
-arrays, so we can apply them to a single point, to a whole path, or — via `vmap`
-later — across a grid.
+The resource constraint is the only economic primitive we need as code:
+`consumption` floors $c_t$ to stay positive so the logs above are always defined.
+The closed-form steady state $k_{ss}$ is the long-run level the optimal path settles
+toward, and the reference we compare against in the results.
 
 ```{python}
 def consumption(k_t, k_next):
     return jnp.maximum(k_t**alpha + (1.0 - delta) * k_t - k_next, 1e-12)
 
-def euler_step(k_t, k_tp1, k_tp2):
-    c_t = consumption(k_t, k_tp1)
-    c_tp1 = consumption(k_tp1, k_tp2)
-    mpk = alpha * k_tp1 ** (alpha - 1.0)
-    return sigma * jnp.log(c_tp1 / c_t) - jnp.log(beta * (1.0 - delta + mpk))
-
 k_ss = (alpha / (1.0 / beta - (1.0 - delta))) ** (1.0 / (1.0 - alpha))
 float(k_ss)
 ```
 
-## The shooting baseline
-
-Before fitting a network we compute a high-accuracy reference solution by treating
-the stacked discrete Euler equations as a two-point boundary value problem. Pin the
-two ends — $k_0$ at $t = 0$ and the terminal $k_T = k_{ss}$ at a long horizon
-$T = $ `BASELINE_T` — and choose the $T - 1$ interior capital values so that every
-`euler_step` triple along the path is zero. With as many residuals as unknowns this
-is a nonlinear root-find, which we solve as least squares.
-
-We minimize with a Gram-form Levenberg–Marquardt solver
-([`nlls-gram`](https://pypi.org/project/nlls-gram/)). We wrap it once as `solve_lm`
-and reuse it twice: here for the baseline path, and below for the network weights —
-the only differences are the residual function and the unknowns.
-
-```{python}
-def solve_lm(residual_fn, x0, n_steps, init_damping=1e-5):
-    solver = UnderdeterminedLevenbergMarquardt(
-        residual_fn,
-        jac="vjp",
-        linear_solver="cholesky",
-        init_damping=init_damping,
-        damping_decrease=0.35,
-        damping_increase=8.0,
-        geodesic_acceleration=True,
-        geodesic_acceptance_ratio=0.8,
-    )
-
-    # The first call traces and compiles the LM step to XLA (slow); every later
-    # call reuses the compiled binary (fast).
-    @jax.jit
-    def step(x, state):
-        return solver.update(x, state, None)
-
-    x, state = x0, solver.init()
-    for _ in range(n_steps):
-        x, state, info = step(x, state)
-    return x, float(info.loss)
-```
-
-The solver differentiates `residual_fn` with respect to its first argument, the
-unknowns `x0`. That argument is an arbitrary *pytree* — a nested container of arrays
-JAX can traverse (see the
-[pytree guide](https://jax.readthedocs.io/en/latest/working-with-pytrees.html)).
-Here it is the simplest possible one: a flat array of interior capital values. Below
-it will be the network's weights. `baseline_residual` rebuilds the full path by
-gluing the fixed ends onto the interior unknowns, then evaluates every Euler triple.
-
-```{python}
-def baseline_residual(interior, _batch):
-    path = jnp.concatenate([jnp.array([k_0]), interior, jnp.array([k_ss])])
-    return euler_step(path[:-2], path[1:-1], path[2:])
-
-x0 = jnp.linspace(k_0, k_ss, BASELINE_T + 1)[1:-1]
-interior_star, baseline_loss = solve_lm(
-    baseline_residual, x0, BASELINE_STEPS, init_damping=1e-3
-)
-k_bar_path = jnp.concatenate([jnp.array([k_0]), interior_star, jnp.array([k_ss])])
-print(f"baseline shooting loss: {baseline_loss:.3e}")
-```
-
 ## The hypothesis class $k_\theta$
 
-Instead of a discretized path we now approximate the capital function $k_\theta(t)$
-directly, where $\theta \in \Theta$ are the parameters of the approximation class.
-We use a "neural network" with nested affine maps using `tanh` as the source of
-nonlinearity (the activation function) and end with a `softplus`,
+We approximate the capital function $k_\theta(t)$ directly, where
+$\theta \in \Theta$ are the parameters of the approximation class. We use a "neural
+network" with nested affine maps using `tanh` as the source of nonlinearity (the
+activation function) and end with a `softplus`,
 $\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at
 the "head" so capital stays positive. A Flax NNX
 [`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its
@@ -208,7 +144,9 @@ $k_{\theta}(t) = \operatorname{softplus}\!\big(W_4\,\varphi(W_3\,\varphi(W_2\,\v
 where $\theta = \{W_1, b_1, \dots, W_4, b_4\}$ ($W_4, b_4$ being the `head`) and
 $\varphi$ is the pointwise `tanh` (distinct from the CRRA curvature $\sigma$).
 
-### Splitting weights from structure
+## Splitting weights from structure
+
+> For more details: JAX autodiff and JIT operate on *pytrees* — nested containers of arrays whose leaves they can traverse (see the [pytree guide](https://jax.readthedocs.io/en/latest/working-with-pytrees.html)).
 
 A Flax NNX `Module` bundles a network's trainable parameters — our $\theta$, the
 affine weights and biases — together with everything static about it: the layer
@@ -233,58 +171,92 @@ k_net2 = nnx.merge(graphdef, theta)
 bool(k_net(jnp.asarray(0.0)) == k_net2(jnp.asarray(0.0)))
 ```
 
-## Training the network
+## The least-squares problem and solve
 
 Collocating the Euler equation on the training grid turns solving into nonlinear
 least squares over the weights $\theta$. The Euler equation is second order — it
-links $k_t, k_{t+1}, k_{t+2}$ — so a path needs **two** boundary conditions. The
-shooting baseline pinned both ends ($k_0$ and the terminal $k_T = k_{ss}$); here we
-impose only the initial condition $k_\theta(0) = k_0$ as one extra residual row and
-let the smooth network's inductive bias, together with the positivity floor on
-consumption that penalizes explosive paths, select the stable saddle path —
-transversality is then verified after the fact in the results rather than enforced.
-The objective therefore stacks the Euler residuals at each training time together
-with the initial-condition residual $k_\theta(0) - k_0$,
+links $k_t, k_{t+1}, k_{t+2}$ — so a path needs **two** boundary conditions. We
+impose the initial condition $k_\theta(0) = k_0$ as one extra residual row and let
+the smooth network's inductive bias, together with the positivity floor on
+consumption that penalizes explosive paths, supply the second one by selecting the
+stable saddle path — transversality is then verified after the fact in the results
+rather than enforced. The objective stacks the Euler residual at each training time
+together with the initial-condition residual $k_\theta(0) - k_0$,
 
 $$
 \min_{\theta}\ \sum_{i} r_i(\theta)^2, \qquad
 r(\theta) = \frac{1}{\sqrt{n}}
 \begin{bmatrix}
-\big[\,\text{euler\_step}(k_\theta(t_i), k_\theta(t_i + 1), k_\theta(t_i + 2))\,\big]_i \\[2pt]
+\big[\,\text{euler\_residual}(t_i, k_\theta)\,\big]_i \\[2pt]
 k_\theta(0) - k_0
 \end{bmatrix}.
 $$
 
-Two JAX idioms appear in `residual_fn`:
+We write the raw log-Euler residual for a single time `t`, given a capital function
+`k`, as `euler_residual`. Here `k` can be any callable — a classic interpolant or,
+as below, a neural network.
 
-- it takes the **pytree** `theta` (not the module) and calls `nnx.merge` inside, so
-  it is a pure `theta → residuals` function the solver can differentiate;
-- [`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html)
-  vectorizes the scalar-in/scalar-out network across the whole time grid at once,
-  treating the weights as fixed — which is why `__call__` only handles one $t$.
+```{python}
+@functools.partial(jax.vmap, in_axes=(0, None))
+def euler_residual(t, k):
+    k_t = k(t)
+    k_tp1 = k(t + 1.0)
+    k_tp2 = k(t + 2.0)
+    c_t = consumption(k_t, k_tp1)
+    c_tp1 = consumption(k_tp1, k_tp2)
+    mpk = alpha * k_tp1 ** (alpha - 1.0)
+    return sigma * jnp.log(c_tp1 / c_t) - jnp.log(beta * (1.0 - delta + mpk))
+```
+
+[`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html) turns this scalar-in/scalar-out body into a vectorized function. The `in_axes=(0, None)` maps over the leading axis of the first argument (the `t` grid) while holding the second (`k`) fixed, so a single call evaluates the residual at every training point at once.
+
+From these residuals we build `residual_fn`, a pure function of the differentiable
+parameters `theta` that the solver can both evaluate and differentiate. It rebuilds
+the network with `nnx.merge`, stacks the Euler rows with the initial-condition
+residual, and normalizes by $\sqrt{n}$:
 
 ```{python}
 t_train = jnp.arange(0, TRAIN_T_MAX + 1, dtype=jnp.float64)
 t_test = jnp.arange(0, TEST_T + 1, dtype=jnp.float64)
 
-def residual_fn(theta, _batch):
+def residual_fn(theta, t):
     k = nnx.merge(graphdef, theta)
-    euler = euler_step(
-        jax.vmap(k)(t_train), jax.vmap(k)(t_train + 1.0), jax.vmap(k)(t_train + 2.0)
-    )
+    euler = euler_residual(t, k)
     ic = k(jnp.asarray(0.0)) - k_0
     r = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return r / jnp.sqrt(r.size)
 ```
 
-The same `solve_lm` from the baseline now optimizes the weights — we just pass it
-the network residual and the pytree `theta`, then `nnx.merge` the solution back into
-a callable capital function.
+The key flax/nnx idiom here is `nnx.merge`, which recombines the static `graphdef`
+with the differentiable `theta` to reconstruct the callable `k`. This keeps
+`residual_fn` a pure `theta → residuals` map that JAX can differentiate.
+
+The solver needs the Jacobian of `residual_fn`, whose rows are the gradients $\nabla_\theta r_i(\theta)$. JAX builds this with [`jax.jvp`](https://jax.readthedocs.io/en/latest/_autosummary/jax.jvp.html), which requires calling the gradient of `residual_fn` for each row (one per residual).
+
+We minimize with Levenberg–Marquardt solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), well suited to this overparameterized least-squares problem.  That package provides a faithful implementation of the classic [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) as a machine-learning style training loop, and solves the internal LLS steps using the dual formulation - as appropriate for overparameterized problems we solve in this paper.   One key advantage is that this optimizer usually converges with default settings and requires little to no tuning.
 
 ```{python}
-theta, train_loss = solve_lm(residual_fn, theta, N_STEPS)
+solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+```
+
+`solver.update` takes one LM step over `theta`, returning the new weights, the
+updated solver state, and step info. We wrap it in
+[`jax.jit`](https://jax.readthedocs.io/en/latest/jit-compilation.html): the first
+call traces and compiles.
+
+```{python}
+@jax.jit
+def train_step(theta, lm_state):
+    return solver.update(theta, lm_state, t_train)
+
+graphdef, theta = nnx.split(k_net, nnx.Param)
+lm_state = solver.init(jnp.float64)
+for step in range(N_STEPS):
+    theta, lm_state, info = train_step(theta, lm_state)
+print(f"final loss: {float(info.loss):.3e}")
+
+# map from theta back to k_{\theta}
 k = nnx.merge(graphdef, theta)
-print(f"network final loss: {train_loss:.3e}")
 ```
 
 ## Results
@@ -298,12 +270,8 @@ sit well below zero.
 
 ```{python}
 k_test = jax.vmap(k)(t_test)
-euler_train = euler_step(
-    jax.vmap(k)(t_train), jax.vmap(k)(t_train + 1.0), jax.vmap(k)(t_train + 2.0)
-)
-euler_test = euler_step(
-    k_test, jax.vmap(k)(t_test + 1.0), jax.vmap(k)(t_test + 2.0)
-)
+euler_train = euler_residual(t_train, k)
+euler_test = euler_residual(t_test, k)
 
 T_tvc = jnp.asarray(200.0)
 c_tvc = consumption(k(T_tvc), k(T_tvc + 1.0))
@@ -314,38 +282,22 @@ print(f"mean |Euler residual|  train: {float(jnp.abs(euler_train).mean()):.3e}"
 print(f"log-TVC at t=200: {float(log_tvc):.3f}   (should be << 0)")
 ```
 
-The learned capital and consumption paths track the shooting baseline closely
-inside the trained region (left of the dotted horizon) and degrade gracefully as the
-network extrapolates; the Euler residual sits on zero where the solution is
+The network capital path rises from $k_0$ toward the steady state $k_{ss}$ (dashed),
+staying accurate inside the trained region (left of the dotted horizon) and degrading
+gracefully as it extrapolates; the Euler residual sits on zero where the solution is
 accurate.
 
 ```{python}
-idx = jnp.arange(0, TEST_T + 1)
-k_bar = k_bar_path[idx]
-c_bar = consumption(k_bar_path[idx], k_bar_path[idx + 1])
-c_test = consumption(k_test, jax.vmap(k)(t_test + 1.0))
-k_rel_error = (k_test - k_bar) / jnp.maximum(jnp.abs(k_bar), 1e-12)
-
-fig, axes = plt.subplots(2, 2, figsize=(10, 7))
-ax_k, ax_c, ax_ke, ax_re = axes.ravel()
-ax_k.plot(t_test, k_bar, "k--", label=r"$\bar{k}(t)$ baseline")
+fig, (ax_k, ax_r) = plt.subplots(1, 2, figsize=(10, 4))
+ax_k.axhline(float(k_ss), color="k", linestyle="--", label=r"$k_{ss}$ steady state")
 ax_k.plot(t_test, k_test, "C0", label=r"$k_\theta(t)$ network")
 ax_k.axvline(TRAIN_T_MAX, color="0.3", linestyle=":", label="train horizon")
-ax_k.set(xlabel="t", ylabel="capital", title="capital")
+ax_k.set(xlabel="t", ylabel="capital", title="capital vs. steady state")
 ax_k.legend(fontsize=8)
-ax_c.plot(t_test, c_bar, "k--", label=r"$\bar{c}(t)$ baseline")
-ax_c.plot(t_test, c_test, "C0", label=r"$c_\theta(t)$ network")
-ax_c.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
-ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
-ax_c.legend(fontsize=8)
-ax_ke.plot(t_test, k_rel_error, "C0")
-ax_ke.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
-ax_ke.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
-ax_ke.set(xlabel="t", ylabel="relative capital error", title="relative capital error")
-ax_re.plot(t_test, euler_test, "C0")
-ax_re.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
-ax_re.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
-ax_re.set(xlabel="t", ylabel="Euler residual", title="Euler residual")
+ax_r.plot(t_test, euler_test, "C0")
+ax_r.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_r.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
+ax_r.set(xlabel="t", ylabel="Euler residual", title="Euler residual")
 fig.tight_layout()
 plt.show()
 ```
