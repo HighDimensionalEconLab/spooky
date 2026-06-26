@@ -3,6 +3,27 @@
 Machine-learning solvers for forward-looking economic models with inductive-bias /
 transversality constraints.
 
+## Models
+
+Each model has a self-contained core solver at the top level, with a
+[jsonargparse](https://github.com/omni-us/jsonargparse) CLI:
+
+- `asset_pricing_sequential.py` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
+- `growth_sequential.py` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
+- `growth_recursive.py` — recursive (state-space) optimal growth.
+- `mv_red_2020_rbc.py` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
+- `mv_red_2020_rbc_continuous.py` — continuous-state version of the same model.
+
+Around each `<driver>` the repo follows these file patterns (present where applicable):
+
+- `replication/<driver>.py` — ensemble driver; regenerates the paper's data into `.results/` (parquet + JSON).
+- `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
+- `notebooks/<driver>.qmd` / `.ipynb` — driver notebook that calls the core solver.
+- `notebooks/<driver>_annotated.qmd` — self-contained, pedagogical version with the algorithm inlined next to the math.
+- `notebooks/<driver>_minimal.py` — minimal, un-annotated Python version.
+
+`generate_all_results.sh` runs every replication driver then every figure script (see [Full replication](#full-replication)). The `<driver>` stem can differ slightly between folders for the MV model.
+
 ## Setup
 
 1. **Install [uv](https://docs.astral.sh/uv/)** to manage Python + dependencies.  On macOS/Linux run:
@@ -42,15 +63,7 @@ This runs every solver then every figure script: **~15 minutes total** on a powe
 
 ## Running individual experiments
 
-Each model also has a standalone solver module with a [jsonargparse](https://github.com/omni-us/jsonargparse) CLI:
-
-- `asset_pricing_sequential.py` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
-- `growth_sequential.py` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
-- `growth_recursive.py` — recursive (state-space) optimal growth.
-- `mv_red_2020_rbc.py` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
-- `mv_red_2020_rbc_continuous.py` — continuous-state version of the same model.
-
-Some example CLI arguments:
+Each core solver (see [Models](#models)) has a [jsonargparse](https://github.com/omni-us/jsonargparse) CLI. Some example arguments:
 
 ```bash
 # defaults
@@ -79,19 +92,9 @@ The notebooks can be used by either:
 - The built-in [VS Code Jupyter support](https://marketplace.visualstudio.com/items?itemName=ms-toolsai.jupyter) extension.  Just ensure you have built the environment (e.g., `uv sync`) and then choose the `.venv` Python kernel; or
 - Or run a JupyterLab server in the venv with `uv run jupyter lab` or activate the venv and run `jupyter lab` directly.
 
-There are two variations on the notebooks:
-- **Driver / front-end** ([`asset_pricing_sequential.ipynb`](notebooks/asset_pricing_sequential.ipynb),
-  [`growth_sequential.ipynb`](notebooks/growth_sequential.ipynb),
-  [`growth_recursive.ipynb`](notebooks/growth_recursive.ipynb),
-  [`mv_2020_discrete.ipynb`](notebooks/mv_2020_discrete.ipynb),
-  [`mv_2020_continuous.ipynb`](notebooks/mv_2020_continuous.ipynb)): thin notebooks that import and
-  call the top-level solver modules; the discrete one also covers the deterministic
-  perfect-foresight baselines.
-- **Annotated** ([`asset_pricing_sequential_annotated.ipynb`](notebooks/asset_pricing_sequential_annotated.ipynb),
-  [`growth_sequential_annotated.ipynb`](notebooks/growth_sequential_annotated.ipynb),
-  [`growth_recursive_annotated.ipynb`](notebooks/growth_recursive_annotated.ipynb),
-  [`mv_2020_continuous_annotated.ipynb`](notebooks/mv_2020_continuous_annotated.ipynb)): self-contained,
-  inlined versions with exposition on the algorithm steps.
+Two variations per `<driver>` (in `notebooks/`, present where applicable):
+- **Driver** `<driver>.qmd` / `.ipynb` — thin notebook that imports and calls the top-level solver module.
+- **Annotated** `<driver>_annotated.qmd` / `.ipynb` — self-contained version with the algorithm inlined and exposition on each step.
 
 ## Optimization
 The default optimizer is the classic NLLS algorithm [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm), which mixes [Gauss–Newton](https://en.wikipedia.org/wiki/Gauss–Newton_algorithm) with gradient descent. Since the underdetermined system is typically fat rather than tall, the ideal algorithm solves the dual form using gram matrices. See the package [`nlls-gram`](https://pypi.org/project/nlls-gram/) for details.
