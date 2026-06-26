@@ -2,24 +2,28 @@
 title: "MV (RED 2020) RBC — Continuous — Annotated"
 ---
 
-> **Self-contained / annotated edition.** The
-> [driver notebook](mv_2020_continuous.qmd) calls the top-level
-> `mv_red_2020_rbc_continuous.py` solver. This version instead inlines the model,
-> hypothesis class, and optimizer next to the math, so the whole method reads
-> end-to-end without leaving the notebook.
->
-> *Structure only for now: the inlined code and the math prose are filled in a
-> later pass — the section skeleton below marks where each piece goes.*
-
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
+
+1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
+2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
+3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
+
+The policy network is built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
+
+Unlike the [recursive-growth notebook](growth_recursive_annotated.qmd), this model converges reliably in **single precision** — `float32` is the production default here and is much faster than 64-bit — so we do *not* switch on `jax_enable_x64`. We still force the highest-precision matmul *before* creating any array, then import everything we need.
+
+This notebook also assumes you have installed `ffmpeg` for the training video. For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`. The `SAVE_VIDEO` switch below records a per-step training snapshot and renders the animation; set it to `False` to skip both while iterating.
 
 ```{python}
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+import jax
+jax.config.update("jax_default_matmul_precision", "highest")
 
+import functools
+from typing import NamedTuple
+
+import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -27,43 +31,726 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
+from flax import nnx
+from nlls_gram import UnderdeterminedLevenbergMarquardt
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+
+SAVE_VIDEO = False  # record per-step training frames and render the video (False = skip while testing)
+```
+
+Three plotting helpers, reused below. `draw_paths` overlays one low-alpha line per
+trajectory (the test fan) with an optional dashed reference line. `plot_grid` lays a
+list of panels out in a near-square grid. `training_video` animates the per-step
+training snapshots, with y-limits anchored on the converged final frame (so the
+untrained early transients clip in from off-screen rather than dominating the range)
+and inline base64 embedding via `to_html5_video()`.
+
+```{python}
+def draw_paths(ax, df, col, color="C0", steps=False, hline=None, label=None):
+    first = True
+    for _, g in df.groupby("trajectory"):
+        g = g.sort_values("t")
+        ax.plot(g["t"], g[col], color=color, alpha=0.25,
+                drawstyle="steps-post" if steps else "default",
+                label=label if first else None)
+        first = False
+    if hline is not None:
+        ax.axhline(hline, color="k", linestyle="--", linewidth=1.0, alpha=0.7)
+
+
+def plot_grid(groups, panels, title=None):
+    n = len(panels)
+    ncols = int(np.ceil(np.sqrt(n)))
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols, 3.4 * nrows), squeeze=False)
+    flat = axes.ravel()
+    multi = len(groups) > 1
+    for ax, panel in zip(flat, panels):
+        for label, color, df in groups:
+            draw_paths(ax, df, panel["col"], color=color or "C0",
+                       steps=panel.get("steps", False), hline=panel.get("hline"),
+                       label=label if multi else None)
+        ax.set(xlabel="t", ylabel=panel.get("label", panel["col"]))
+    if multi:
+        leg = flat[0].legend(fontsize=8)
+        for lh in leg.legend_handles:
+            lh.set_alpha(1.0)
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def training_video(traj, panels, title=None, max_frames=40):
+    frame_ids = sorted(traj["frame"].unique())
+    if len(frame_ids) > max_frames:
+        idx = np.linspace(0, len(frame_ids) - 1, max_frames).round().astype(int)
+        frame_ids = sorted({frame_ids[i] for i in idx})
+    final = traj[traj["frame"] == frame_ids[-1]]
+    xlim = (float(traj["t"].min()), float(traj["t"].max()))
+    ylims = []
+    for panel in panels:
+        vals = final[panel["col"]].to_numpy()
+        lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
+        if panel.get("hline") is not None:
+            lo, hi = min(lo, panel["hline"]), max(hi, panel["hline"])
+        pad = 0.15 * (hi - lo) if hi > lo else abs(hi) * 0.15 + 1.0
+        ylims.append((lo - pad, hi + pad))
+    n = len(panels)
+    ncols = int(np.ceil(np.sqrt(n)))
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols, 3.4 * nrows), squeeze=False)
+    flat = axes.ravel()
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    prefix = f"{title} — " if title else ""
+
+    def render(frame):
+        sub = traj[traj["frame"] == frame]
+        for ax, panel, ylim in zip(flat[:n], panels, ylims):
+            ax.clear()
+            draw_paths(ax, sub, panel["col"], color="C0",
+                       steps=panel.get("steps", False), hline=panel.get("hline"))
+            ax.set(xlim=xlim, ylim=ylim, xlabel="t", ylabel=panel.get("label", panel["col"]))
+        fig.suptitle(f"{prefix}training frame {frame}")
+        return []
+
+    anim = FuncAnimation(fig, render, frames=frame_ids, blit=False)
+    html = anim.to_html5_video()
+    plt.close(fig)
+    return HTML(html)
 ```
 
 ## The small open economy problem
 
-*TODO: math prose — the household's bond / capital Euler equations, the capital
-adjustment cost, the budget identity, the marginal product of capital, and the
-transversality condition on net foreign assets under $\beta R = 1$.*
+A small open economy (Mendoza–Villalvazo, RED 2020) is run by a household with
+GHH preferences, period utility
+$u(c, L) = \big((c - L^{\omega}/\omega)^{1-\sigma} - 1\big)/(1-\sigma)$, so labor
+supply carries no wealth effect. The state is $(k, b, z_A, z_R, z_p)$: capital $k$,
+net foreign bonds $b$, and the log-deviations of TFP, the world gross interest rate,
+and the import price from their anchors,
+
+$$
+A = \bar A\, e^{z_A}, \qquad R = \bar R\, e^{z_R}, \qquad p = \bar p\, e^{z_p}.
+$$
+
+Production is constant-returns in capital, labor, and an imported intermediate
+input $v$,
+
+$$
+y = A\, k^{\gamma}\, L^{\alpha}\, v^{\eta}, \qquad \gamma + \alpha + \eta = 1 .
+$$
+
+Within the period the static FOCs pin $v$ and $L$ in closed form given the state (the
+**intratemporal block**), and inverting the GHH consumption FOC gives
+$c = (\lambda(1+\tau))^{-1/\sigma} + L^{\omega}/\omega$, where $\lambda$ is the
+marginal utility of wealth. Capital uses Tobin's-q investment: the policy outputs the
+shadow price $q$, and
+
+$$
+k' = k\Big(1 + \tfrac{q-1}{a}\Big),
+\qquad
+i = (k'-k)\Big(1 + \tfrac{a}{2}\tfrac{k'-k}{k}\Big) + \delta k .
+$$
+
+The bond budget identity (with working-capital financing of the wage and import bill
+at the world rate $R$) closes the period,
+
+$$
+b' = R\big(y - p v - \phi(R-1)\big((1+\tau)L^{\omega} + p v\big) - i + b - (1+\tau)c\big).
+$$
+
+The household's intertemporal choices $(k', b')$ are characterized by two Euler
+equations, written in **log form** so each residual is a log-ratio that vanishes at the
+solution. The **bond** Euler prices the riskless foreign bond,
+
+$$
+\lambda = \beta R\, \mathbb{E}[\lambda'],
+$$
+
+and the **capital** Euler prices installed capital at its Tobin-q shadow price,
+
+$$
+\lambda\, q = \beta\, \mathbb{E}\big[\lambda'\,(F_k' - \delta + \mathrm{adj}' + q')\big],
+\qquad F_k' = \gamma\,\frac{y'}{k'},
+$$
+
+where $F_k'$ is the marginal product of capital and
+$\mathrm{adj}' = \tfrac{a}{2}(k''-k')^2/k'^2$ the marginal adjustment-cost term. The
+expectation $\mathbb{E}[\cdot]$ is over next period's shocks $z'$; the next section
+builds it as a quadrature sum.
+
+Two features make this model distinctive. First, $\beta\bar R = 1$ by calibration, so
+the bond Euler collapses to $\lambda = \mathbb{E}[\lambda']$ — the marginal utility of
+wealth is a martingale, the bond has a **unit root**, and net foreign assets are
+**history-dependent** (there is no deterministic steady-state $b$). The transversality
+condition $\beta^T \lambda_T |b_T| \to 0$ is what selects the non-explosive saddle path;
+without it the unit root admits bubble solutions. Capital, by contrast, still has a
+well-defined deterministic steady state $k_{ss}$ — where $q=1$ and the MPK equals
+$1/\beta - 1 + \delta$ — which we solve in closed form as a reference line.
+
+```{python}
+# Initial condition and structural scalars (MATLAB FiPIT mv2020_rbc reference; note beta * R_bar = 1).
+k_0 = 731.0          # initial capital
+b_0 = 0.0            # initial net foreign bonds
+sigma = 2.0          # CRRA curvature
+omega = 1.8461       # GHH labor-supply curvature
+beta = 0.92          # discount factor
+a = 2.75             # capital adjustment cost
+phi = 0.2579         # working-capital financing share
+delta = 0.08800443   # depreciation
+alpha = 0.5924043    # labor share
+eta = 0.102229       # imported-input share
+gamma = 0.3053667    # capital share  (gamma + alpha + eta = 1)
+tau = 0.16861538589  # consumption-tax wedge
+A_bar = 6.982        # TFP anchor
+p_bar = 1.028        # import-price anchor
+R_bar = 1.0 / 0.92   # world gross rate anchor  (beta * R_bar = 1)
+
+
+class Allocation(NamedTuple):
+    x_next: jax.Array  # [k', b']
+    c: jax.Array       # consumption
+    y: jax.Array       # output
+    R: jax.Array       # gross world rate at this state
+
+
+# Allocation implied by the policy output [q, lambda] at one state (k, b, z = state[2:5]). The
+# intratemporal block (imported input v, labor L, output y) is closed form and feeds the Tobin-q
+# capital k', the adjustment-cost investment, the GHH consumption, and the bond budget b'.
+def calculate_allocations(state, policy):
+    k, b = state[0], state[1]
+    q, lam = policy[0], policy[1]
+    A = A_bar * jnp.exp(state[2])
+    R = R_bar * jnp.exp(state[3])
+    p_t = p_bar * jnp.exp(state[4])
+    chi = 1.0 + phi * (R - 1.0)                       # working-capital wedge
+    expo = omega / (omega * (1.0 - eta) - alpha)
+    base = (
+        A * k**gamma
+        * eta ** ((omega - alpha) / omega)
+        * alpha ** (alpha / omega)
+        * (1.0 + tau) ** (-alpha / omega)
+        * p_t ** (-(omega - alpha) / omega)
+        / jnp.maximum(chi, 1e-12)
+    )
+    v = jnp.maximum(base**expo, 1e-12)                # imported intermediate input
+    L = jnp.maximum(
+        (alpha * p_t * v / (eta * (1.0 + tau))) ** (1.0 / omega), 1e-12
+    )                                                 # labor
+    y = A * k**gamma * L**alpha * v**eta              # output
+    k_next = jnp.maximum(k * (1.0 + (q - 1.0) / a), 1e-10)            # Tobin-q capital
+    dk = k_next - k
+    i_tilde = dk * (1.0 + 0.5 * a * dk / jnp.maximum(k, 1e-12)) + delta * k
+    c = (lam * (1.0 + tau)) ** (-1.0 / sigma) + L**omega / omega      # GHH consumption FOC
+    b_next = R * (
+        y - p_t * v
+        - phi * (R - 1.0) * ((1.0 + tau) * L**omega + p_t * v)
+        - i_tilde + b - (1.0 + tau) * c
+    )                                                 # bond budget identity
+    return Allocation(x_next=jnp.array([k_next, b_next]), c=c, y=y, R=R)
+
+
+# Log-form bond and capital Euler residuals at one state, jax.vmap-ed over a batch of states
+# (in_axes=(0, None), holding the policy fixed). The expectation over z' is the quadrature
+# weighted sum over the nodes z'_i = rho * z + node_eps built in the next section.
+@functools.partial(jax.vmap, in_axes=(0, None))
+def euler_residuals(state, policy):
+    policy_t = policy(state)
+    q, lam = policy_t[0], policy_t[1]
+    cur = calculate_allocations(state, policy_t)
+    kp = cur.x_next[0]
+    exo_state = state[2:5]
+
+    # next-period lambda', q', F_k' and the adjustment term at one quadrature innovation
+    def lom(node_eps):
+        state_n = jnp.concatenate([cur.x_next, rho * exo_state + node_eps])
+        policy_tp1 = policy(state_n)
+        q_n, lam_n = policy_tp1[0], policy_tp1[1]
+        nxt = calculate_allocations(state_n, policy_tp1)
+        Fk_n = gamma * nxt.y / jnp.maximum(kp, 1e-12)                      # MPK = gamma y'/k'
+        adj_n = 0.5 * a * (nxt.x_next[0] - kp) ** 2 / jnp.maximum(kp**2, 1e-12)
+        return lam_n, q_n, Fk_n, adj_n
+
+    lam_n, q_n, Fk_n, adj_n = jax.vmap(lom)(quad_nodes)
+    w = quad_weights
+    lam_safe = jnp.maximum(lam, 1e-12)
+    # bond Euler: lambda = beta R E[lambda']
+    euler_b = jnp.log(jnp.maximum(beta * cur.R * jnp.dot(w, lam_n) / lam_safe, 1e-12))
+    # capital Euler: lambda q = beta E[lambda' (F_k' - delta + adj' + q')]
+    E_k = jnp.dot(w, lam_n * (Fk_n - delta + adj_n + q_n))
+    euler_k = jnp.log(jnp.maximum(beta * E_k / (lam_safe * jnp.maximum(q, 1e-6)), 1e-12))
+    return euler_b, euler_k
+
+
+# Deterministic steady-state capital: with q = 1 and shocks at their anchors, y is an exact power
+# law in k, so the capital Euler MPK = gamma y/k = 1/beta - 1 + delta solves in closed form (the
+# elasticity is read off two evaluations). MPK_ss is the same right-hand side.
+unit = jnp.array([1.0, 0.0])  # q = 1; output y does not depend on the policy outputs
+y1 = float(calculate_allocations(jnp.array([600.0, 0.0, 0.0, 0.0, 0.0]), unit).y)
+y2 = float(calculate_allocations(jnp.array([900.0, 0.0, 0.0, 0.0, 0.0]), unit).y)
+k_elasticity = np.log(y2 / y1) / np.log(900.0 / 600.0)
+mpk_ss = float(1.0 / beta - 1.0 + delta)
+k_ss = float((mpk_ss / (gamma * (y1 / 600.0**k_elasticity))) ** (1.0 / (k_elasticity - 1.0)))
+print(f"k_ss = {k_ss:.2f}   mpk_ss = {mpk_ss:.4f}")
+```
 
 ## Continuous exogenous state
 
-*TODO: the continuous AR(1) processes for the three shocks $(z_A, z_R, z_p)$,
-derived from the paper's original chain, and the ergodic-mean anchor.*
+The three shocks follow AR(1) processes in their log-deviations,
+$z' = \rho \odot z + \varepsilon$, with correlated Gaussian innovations
+$\varepsilon \sim N(0, \Sigma)$, $\Sigma = D\,\mathrm{Corr}\,D$,
+$D = \operatorname{diag}(\sigma_A, \sigma_R, \sigma_p)$. The ergodic mean is the zero
+vector — the anchor — and the initial condition sits there.
 
-## Hypothesis class
+The Euler expectations integrate a smooth function of
+$z' = \rho \odot z + \varepsilon$ against this Gaussian. We approximate them with a
+tensor-product **Gauss–Hermite** cubature: a one-dimensional Gauss–Hermite rule
+rescaled to the standard normal (nodes $\times\sqrt2$, weights $/\sqrt\pi$), taken as a
+Cartesian product over the three dimensions ($3^3 = 27$ nodes), then **correlated** by
+$\varepsilon = \mathrm{chol}\cdot u$ with $u \sim N(0, I_3)$ at the base nodes. The same
+Cholesky factor correlates the simulator's innovation draws.
 
-*TODO: inline the policy MLP $[k, b, z_A, z_R, z_p] \mapsto (q, \lambda)$ and the
-input / residual scalings tied to the initial condition rather than the unknown
-steady state.*
+This $\varepsilon = u\,\mathrm{chol}^{\top}$ map is the **reparameterization trick**:
+the correlated nodes (and the simulated shock path) are a deterministic, *differentiable*
+function of base $N(0, I)$ noise, so gradients of the Euler residuals flow through the
+simulated trajectory back into the policy weights $\theta$ — exactly what the
+least-squares solver needs.
 
-## Optimizer
+```{python}
+# AR(1) shock parameters for (A, R, p) in log-deviations (Mendoza AER 2010 SOE calibration).
+rho_A, rho_R, rho_p = 0.572, 0.537, 0.737
+sigma_A, sigma_R, sigma_p = 0.0134, 0.0194, 0.0345
+corr_AR, corr_Ap, corr_Rp = -0.67, 0.0, 0.0
 
-*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`), the Euler
-residuals on the rollout, and the transversality penalty rows.*
+rho_vec = np.array([rho_A, rho_R, rho_p])
+sigma_vec = np.array([sigma_A, sigma_R, sigma_p])
+rho = jnp.asarray(rho_vec)   # persistence vector, broadcast over trajectories
+exo_0 = jnp.zeros(3)         # ergodic mean / anchor; the initial condition sits here
 
-## Solve
+# Cholesky of the innovation covariance Sigma = D Corr D, shared by the simulator and the cubature.
+D = np.diag(sigma_vec)
+corr = np.array([
+    [1.0, corr_AR, corr_Ap],
+    [corr_AR, 1.0, corr_Rp],
+    [corr_Ap, corr_Rp, 1.0],
+])
+chol_np = np.linalg.cholesky(D @ corr @ D)
+chol = jnp.asarray(chol_np)
 
-*TODO: build the training / validation / test exogenous trajectories, run training
-with retries and early stopping, and collect per-step rollout snapshots.*
+# Tensor-product Gauss-Hermite cubature over u ~ N(0, I_3) -> 3**3 = 27 nodes, correlated by
+# eps = u @ chol.T so the nodes are drawn from N(0, Sigma).
+NUM_QUAD = 3
+n1, w1 = np.polynomial.hermite.hermgauss(NUM_QUAD)
+n1, w1 = n1 * np.sqrt(2.0), w1 / np.sqrt(np.pi)
+nA, nR, nP = np.meshgrid(n1, n1, n1, indexing="ij")
+u_nodes = np.stack([nA.ravel(), nR.ravel(), nP.ravel()], axis=1)
+wA, wR, wP = np.meshgrid(w1, w1, w1, indexing="ij")
+quad_nodes = jnp.asarray(u_nodes @ chol_np.T)
+quad_weights = jnp.asarray((wA * wR * wP).ravel())
+
+
+# Realized exogenous AR(1) trajectories: scan z' = rho * z + eps forward from exo_0 with pre-drawn
+# correlated innovations (the reparameterization trick: eps = base N(0,I) @ chol.T). The fixed draws
+# are data for the solve. Returns (n_traj, T+1, 3).
+def simulate_exo(exo_0, T, rngs):
+    eps = rngs.normal((T,) + exo_0.shape) @ chol.T
+
+    def step(z, eps_t):
+        z_next = rho * z + eps_t
+        return z_next, z_next
+
+    _, rest = jax.lax.scan(step, exo_0, eps)
+    return jnp.concatenate([exo_0[None], rest], axis=0).swapaxes(0, 1)
+```
+
+## Simulating the policy forward
+
+A policy becomes a trajectory only by **iteration**: from $(k_0, b_0, z_0)$, step the
+endogenous block $[k', b'] = \text{allocation}(\text{state})$ and pair it with the
+pre-drawn next-period exogenous state. We carry the state through $T$ steps with
+[`jax.lax.scan`](https://jax.readthedocs.io/en/latest/_autosummary/jax.lax.scan.html)
+— one compiled, differentiable pass — and `jax.vmap` over a batch of trajectories.
+`simulation_df` re-runs the simulation and packs the visited states, policy outputs,
+allocations, and per-state Euler residuals into a tidy DataFrame for plotting.
+
+```{python}
+# Differentiable simulation: scan the endogenous block [k', b'] forward, pairing each step with the
+# precomputed next-period exo state; vmapped over trajectories (state0, exo_next batched on axis 0).
+@functools.partial(jax.vmap, in_axes=(0, 0, None))
+def simulate(state0, exo_next, policy):
+    def step(state, exo_n):
+        cur = calculate_allocations(state, policy(state))
+        return jnp.concatenate([cur.x_next, exo_n]), state
+
+    state_T, traj = jax.lax.scan(step, state0, exo_next)
+    return traj, state_T
+
+
+# Simulate `policy` along `exo`; one tidy DataFrame of the visited k/b, shocks z, policy, allocation,
+# and per-state bond/capital Euler residuals.
+def simulation_df(state0s, exo, policy):
+    traj, _ = simulate(state0s, exo[:, 1:], policy)
+    policy_out = jax.vmap(jax.vmap(policy))(traj)
+    alloc = jax.vmap(jax.vmap(calculate_allocations, in_axes=(0, 0)), in_axes=(0, 0))(
+        traj, policy_out
+    )
+    n_traj, T = traj.shape[:2]
+    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
+    arrays = jax.device_get({
+        "k": traj[..., 0], "b": traj[..., 1],
+        "z_A": traj[..., 2], "z_R": traj[..., 3], "z_p": traj[..., 4],
+        "q": policy_out[..., 0], "lam": policy_out[..., 1],
+        "c": alloc.c, "mpk": gamma * alloc.y / traj[..., 0],
+        "k_next": alloc.x_next[..., 0], "b_next": alloc.x_next[..., 1],
+        "euler_b": euler_b.reshape(n_traj, T), "euler_k": euler_k.reshape(n_traj, T),
+    })
+    return pd.DataFrame({
+        "trajectory": np.repeat(np.arange(n_traj), T),
+        "t": np.tile(np.arange(T), n_traj),
+        **{name: arr.reshape(-1) for name, arr in arrays.items()},
+    })
+```
+
+## The hypothesis class
+
+The policy network maps the state to $(q, \lambda)$ — Tobin's q and the marginal
+utility of wealth. Inputs are rescaled to roughly unit magnitude using only
+**initial-condition** scales, never the unknown steady state: capital is centered and
+scaled by $k_0$; the bond input is `tanh`-squashed around $b_0$ at scale $y_0$ (output
+at the IC) so an off-manifold simulation cannot blow up the net; and each exogenous
+component is scaled by the inverse of its AR(1) ergodic standard deviation
+$\sqrt{1-\rho^2}/\sigma$. The outputs sit at their economically natural points:
+$q = 1 + \tfrac12\tanh(\cdot)$ (so $q \approx 1$ near no-adjustment at init) and
+$\lambda = \lambda_{\text{scale}}\,\exp(\cdot)$ (positive, near $\lambda_{\text{scale}}$
+at init). Hidden activations are `silu` (smooth, like `tanh` but unsaturating on one
+side).
+
+```{python}
+WIDTH = 16   # hidden width of the policy network
+SEED = 6
+
+# Input/output scales from the initial condition only (never the unknown steady state).
+k_scale = k_0                                                   # capital centering / scale
+b_center = b_0                                                  # bond centering
+y_0 = float(calculate_allocations(jnp.array([k_0, 0.0, 0.0, 0.0, 0.0]), unit).y)
+b_scale = y_0                                                   # bond scale = output at the IC
+exo_scale = jnp.asarray(np.sqrt(1.0 - rho_vec**2) / sigma_vec)  # inverse AR(1) ergodic sd
+lambda_scale = 1.02e-5                                          # natural level of lambda
+
+
+# Policy network state (k, b, z_A, z_R, z_p) -> [q, lambda]. q is parameterized around 1 and
+# lambda as lambda_scale * exp(raw), so the near-zero head init starts flat at (q = 1, lambda
+# = lambda_scale). Params are float32 (the single-precision config above).
+class PolicyMLP(nnx.Module):
+    def __init__(self, *, rngs: nnx.Rngs):
+        self.l1 = nnx.Linear(5, WIDTH, param_dtype=jnp.float32, rngs=rngs)
+        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
+        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH, 2, kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float32, rngs=rngs,
+        )
+
+    def __call__(self, state):
+        k, b = state[0], state[1]
+        exo_state = state[2:5]
+        k_in = (k - k_scale) / k_scale
+        # squash the bond input to ~2x its scale so an off-manifold b cannot blow up the net
+        b_in = 2.0 * jnp.tanh((b - b_center) / (2.0 * b_scale))
+        h = jnp.concatenate([
+            jnp.atleast_1d(k_in), jnp.atleast_1d(b_in), exo_state * exo_scale,
+        ])
+        h = jax.nn.silu(self.l1(h))
+        h = jax.nn.silu(self.l2(h))
+        h = jax.nn.silu(self.l3(h))
+        q_raw, lam_raw = self.head(h)
+        q = jnp.maximum(1.0 + 0.5 * jnp.tanh(q_raw), 1e-6)
+        lam = lambda_scale * jnp.exp(lam_raw)
+        return jnp.array([q, lam])
+```
+
+Note that this approximation rescales the inputs - a common trick with machine learning and deep learning approxiamtions.  The main reason is numerical stability, since parameters approximations of the same relative scale centered around zero are better conditioned - leading to higher accuracy and faster convergence with iterative optimizers such as Adam, LBFGS, and Levenberg-Marquart.
+
+
+## Splitting weights from structure
+
+A Flax NNX `Module` bundles the trainable parameters $\theta$ (the affine weights and
+biases) with everything static (layer sizes, the `silu` forward pass). To hand the
+solver just the weights,
+[`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
+separates the module into a static **`graphdef`** and the **`theta`** pytree it
+optimizes;
+[`nnx.merge`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
+rebuilds an identical, callable policy. The round-trip is exact:
+
+```{python}
+policy_net = PolicyMLP(rngs=nnx.Rngs(SEED))
+graphdef, theta = nnx.split(policy_net, nnx.Param)
+merged = nnx.merge(graphdef, theta)
+ic_state = jnp.concatenate([jnp.array([k_0, b_0]), exo_0])
+bool(jnp.allclose(policy_net(ic_state), merged(ic_state)))
+```
+
+## The optimizer
+
+Collocating both Euler equations on the policy's own simulated trajectory turns the
+solve into nonlinear least squares over the weights $\theta$. The residual vector
+stacks the (scaled) bond and capital Euler residuals at every simulated state with one
+extra **bond transversality** row,
+
+$$
+\min_{\theta}\ \sum_i r_i(\theta)^2,
+\qquad
+r(\theta) = \Big[\ \tfrac{1}{\sqrt n}\,\text{Euler residuals};\ \
+\text{tvc\_penalty}\cdot \beta^{T}\lambda_T\,|b_T|\ \Big],
+$$
+
+evaluated at the terminal state of a longer auxiliary simulation. Driving the last row
+to zero enforces the no-bubble condition that selects the saddle path under the bond
+unit root; $\lambda_T$ is `stop_gradient`'d so the row drives only the bond *level*
+$b_T$ (the Euler rows already pin $\lambda$). This penalty row is the key difference
+from the recursive-growth notebook, which only *monitors* transversality.
+
+Training proceeds in **epochs**, exactly as in the production solver. One epoch is one
+*data lifetime*: a freshly drawn shock realization — `exo` for the Euler rows, `exo_tvc`
+for the longer TVC simulation — held fixed for `STEPS_PER_EPOCH` Gram-form
+Levenberg–Marquardt steps. At each epoch boundary we evaluate a held-out **validation**
+set and **early-stop** once its Euler MSE and both transversality residuals fall below
+their bars; otherwise we resample the shocks and reset the LM damping for the next
+lifetime. The solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)) is built with
+the production's tuned damping schedule and geodesic acceptance — the known-good
+single-precision settings — and `residual_fn` closes over the current epoch's `batch`.
+
+```{python}
+TRAIN_T = 40          # horizon the Euler equations are collocated on
+TVC_T = 200           # long horizon carrying the bond transversality row
+N_TRAIN = 8           # training trajectories (Euler rows)
+N_TVC = 8             # auxiliary trajectories carrying the TVC row
+N_VAL = 4             # validation trajectories (Euler early-stop check)
+N_VAL_TVC = 8         # validation trajectories for the TVC early-stop check
+TVC_PENALTY = 100.0   # weight on the bond transversality row
+MAX_EPOCHS = 50       # cap on data lifetimes
+STEPS_PER_EPOCH = 16  # LM steps per data lifetime
+RECORD_EVERY = 2      # snapshot the training fan every k LM steps for the video
+VAL_EULER_MSE = 2e-8       # early-stop bar on the validation Euler MSE
+LOG_TVC_THRESHOLD = -10.0  # early-stop bar on both log-transversality residuals
+
+# Every simulation starts at the IC with shocks at the anchor; one fixed start per group.
+state_0_one = jnp.concatenate([jnp.array([k_0, b_0]), exo_0])
+state_0_train = jnp.broadcast_to(state_0_one, (N_TRAIN, 5))
+state_0_tvc = jnp.broadcast_to(state_0_one, (N_TVC, 5))
+state_0_val = jnp.broadcast_to(state_0_one, (N_VAL, 5))
+state_0_val_tvc = jnp.broadcast_to(state_0_one, (N_VAL_TVC, 5))
+exo_0_train = jnp.broadcast_to(exo_0, (N_TRAIN, 3))
+exo_0_tvc = jnp.broadcast_to(exo_0, (N_TVC, 3))
+exo_0_val = jnp.broadcast_to(exo_0, (N_VAL, 3))
+exo_0_val_tvc = jnp.broadcast_to(exo_0, (N_VAL_TVC, 3))
+```
+
+`residual_fn` builds the residual vector from the current epoch's `batch = (exo, exo_tvc)`:
+the Euler rows on the policy's own simulation (scaled by $1/\sqrt n$) and the single bond
+transversality row.
+
+```{python}
+# Euler rows on the policy's own simulation (/sqrt n), plus one bond transversality row
+# beta^T lambda_T |b_T| on the longer auxiliary simulation (weighted by TVC_PENALTY). lambda_T is
+# stop_gradient'd so the TVC drives only the bond level b_T.
+def residual_fn(theta, batch):
+    policy = nnx.merge(graphdef, theta)
+    exo, exo_tvc = batch
+    traj, _ = simulate(state_0_train, exo[:, 1:], policy)
+    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
+    euler = jnp.concatenate([euler_b, euler_k])
+    resid = euler / jnp.sqrt(euler.size)
+
+    # Adding a small penalty on the bond transversality condition to encourage martingales rather
+    # than super-martingales for bond holdings.
+
+    _, final = simulate(state_0_tvc, exo_tvc[:, 1:], policy)
+    lam_T = jax.lax.stop_gradient(jax.vmap(policy)(final)[:, 1])
+    b_row = beta**TVC_T * lam_T * jnp.abs(final[:, 1])
+    return jnp.concatenate([resid, TVC_PENALTY * b_row])
+```
+
+In this case we add in the residual for both the euler equation and provide a residual based on the transvesality condition of the bond equation.  i.e. for some large $T$, we assume $\beta^T \lambda_T b_T$ is approximately zero - where $b_T$ is calculated using the simulated policy functions.
+
+While often a direct transversality condition is not necessary (as it was not in any of our other examples, and is not required here for the capital transvrsality), this case is different due to the nature of multiplicity in small open economy macro models, where the long-run bond holdings are a martingale based with multiplicity in the deterministic limit based on the $b_0$.
+
+A small technical note on JAX:  we want the $b_T$ to change with the policy parameters, $\theta$, but the $\lambda_T$ is already well pinned down by the other equations.  Hence when we calculate the bond euler we fix the $\lambda_T$ at the calculated value when finding the jacobian (i.e., the `jax.lax.stop_gradient` treats it as a constant where $\partial_{\theta} \lambda_T = 0$).  This is a common method in reinforecement learning when attempting to stabilize learning dynamics.
+
+Here we use the Levenberg–Marquardt where we solve for the overparameterized version with more parameters than rows.
+
+
+```{python}
+# See the production code for more tuned solver parameters
+solver = UnderdeterminedLevenbergMarquardt(
+    residual_fn,
+    init_damping=2.0e-6,
+    geodesic_acceleration=True,
+    damping_decrease=0.3,
+    damping_increase=8.0,
+)
+
+@jax.jit
+def train_step(theta, lm_state, batch):
+    return solver.update(theta, lm_state, batch)
+```
+
+
+
+
+Two no-bubble diagnostics, used both for early stopping and the final report: the
+discounted bond and capital transversality residuals in logs. Transversality drives
+$\beta^T \lambda_T |b_T| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$, i.e. these
+terms to $-\infty$, so a converged solution sits well below zero. `validation_metrics`
+evaluates the Euler MSE and both transversality residuals on the held-out set.
+
+```{python}
+def log_b_tvc(T, final, policy):
+    lam_T = jax.vmap(policy)(final)[:, 1]
+    return (
+        T * jnp.log(beta)
+        + jnp.log(jnp.maximum(lam_T, 1e-30))
+        + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    )
+
+
+def log_k_tvc(T, final, policy):
+    policy_T = jax.vmap(policy)(final)
+    q_T, lam_T = policy_T[:, 0], policy_T[:, 1]
+    k_next = jax.vmap(calculate_allocations, in_axes=(0, 0))(final, policy_T).x_next[:, 0]
+    return (
+        T * jnp.log(beta)
+        + jnp.log(jnp.maximum(lam_T, 1e-30))
+        + jnp.log(jnp.maximum(q_T, 1e-6))
+        + jnp.log(jnp.maximum(jnp.abs(k_next), 1e-30))
+    )
+
+
+# Held-out validation, jitted over theta (graphdef is static) so it compiles once and reruns each
+# epoch: Euler MSE on the short simulation, both transversality residuals (max-in-log) on the long.
+@jax.jit
+def validation_metrics(theta, exo, exo_tvc):
+    policy = nnx.merge(graphdef, theta)
+    traj, _ = simulate(state_0_val, exo[:, 1:], policy)
+    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
+    r = jnp.concatenate([euler_b, euler_k])
+    _, final = simulate(state_0_val_tvc, exo_tvc[:, 1:], policy)
+    return {
+        "euler_mse": jnp.mean(r**2),
+        "log_b_tvc": jnp.max(log_b_tvc(TVC_T, final, policy)),
+        "log_k_tvc": jnp.max(log_k_tvc(TVC_T, final, policy)),
+    }
+```
+
+The training loop draws the first data lifetime, takes `STEPS_PER_EPOCH` LM steps,
+validates, and either early-stops or resamples the shocks and resets the LM damping for
+the next lifetime. Training-fan snapshots are recorded every `RECORD_EVERY` steps when
+`SAVE_VIDEO` is on.
+
+```{python}
+rngs = nnx.Rngs(SEED)
+lm_state = solver.init(jnp.float32)
+batch = (simulate_exo(exo_0_train, TRAIN_T, rngs), simulate_exo(exo_0_tvc, TVC_T, rngs))
+frames = []
+global_step = 0
+if SAVE_VIDEO:
+    print(f"SAVE_VIDEO = True: recording a training-fan snapshot every {RECORD_EVERY} steps — "
+          "this re-simulates the fan each time and slows the loop (set SAVE_VIDEO = False to skip).")
+for epoch in range(MAX_EPOCHS):
+    for step in range(STEPS_PER_EPOCH):
+        if SAVE_VIDEO and global_step % RECORD_EVERY == 0:
+            snap = simulation_df(state_0_train, batch[0], nnx.merge(graphdef, theta))
+            snap.insert(0, "frame", len(frames))
+            frames.append(snap)
+        theta, lm_state, info = train_step(theta, lm_state, batch)
+        global_step += 1
+    m = validation_metrics(
+        theta,
+        simulate_exo(exo_0_val, TRAIN_T, rngs),
+        simulate_exo(exo_0_val_tvc, TVC_T, rngs),
+    )
+    m = {name: float(v) for name, v in m.items()}
+    train_ssq = float(info.loss) if np.isfinite(float(info.loss)) else float(info.loss_old)
+    print(f"epoch {epoch}: train_ssq={train_ssq:.3e} val_euler_mse={m['euler_mse']:.3e} "
+          f"log_b_tvc={m['log_b_tvc']:.1f} log_k_tvc={m['log_k_tvc']:.1f}")
+    if (m["euler_mse"] < VAL_EULER_MSE
+            and m["log_b_tvc"] < LOG_TVC_THRESHOLD
+            and m["log_k_tvc"] < LOG_TVC_THRESHOLD):
+        print(f"early stop at epoch {epoch}")
+        break
+    batch = (simulate_exo(exo_0_train, TRAIN_T, rngs), simulate_exo(exo_0_tvc, TVC_T, rngs))
+    lm_state = solver.init(jnp.float32)  # reset damping for the next data lifetime
+policy = nnx.merge(graphdef, theta)
+if SAVE_VIDEO:
+    snap = simulation_df(state_0_train, batch[0], policy)
+    snap.insert(0, "frame", len(frames))
+    frames.append(snap)
+```
 
 ## Diagnostics
 
-*TODO: the test fan for $k$, $b$, $c$, MPK and the smooth shock paths — the same
-panels as the driver, here paired with the math each one checks.*
+The converged policy on a fresh **test fan** — 50 new AR(1) draws from the initial
+condition — with the Euler residuals read off that test simulation and the
+transversality residuals from a fresh long simulation:
+
+```{python}
+TEST_T = 50   # horizon for evaluation / plotting
+N_TEST = 50   # test trajectories in the fan
+
+exo_test = simulate_exo(jnp.broadcast_to(exo_0, (N_TEST, 3)), TEST_T, rngs)
+test = simulation_df(jnp.broadcast_to(state_0_one, (N_TEST, 5)), exo_test, policy)
+mean_abs = float(test[["euler_b", "euler_k"]].abs().to_numpy().mean())
+
+_, final = simulate(state_0_tvc, simulate_exo(exo_0_tvc, TVC_T, rngs)[:, 1:], policy)
+print(f"test mean |Euler residual|: {mean_abs:.3e}")
+print(f"log_b_tvc: {float(jnp.max(log_b_tvc(TVC_T, final, policy))):.2f}   (should be << 0)")
+print(f"log_k_tvc: {float(jnp.max(log_k_tvc(TVC_T, final, policy))):.2f}   (should be << 0)")
+```
+
+The economic variables — capital $k$ (dashed $k_{ss}$), bonds $b$ (dashed $b_0$),
+consumption $c$, and MPK (dashed $\mathrm{MPK}_{ss}$):
+
+```{python}
+economic = [
+    {"col": "k", "label": "k", "hline": k_ss},
+    {"col": "b", "label": "b", "hline": b_0},
+    {"col": "c", "label": "c"},
+    {"col": "mpk", "label": "MPK", "hline": mpk_ss},
+]
+plot_grid([("", "C0", test)], economic, "Continuous — economic variables")
+plt.show()
+```
+
+Capital settles near $k_{ss}$ and MPK near $\mathrm{MPK}_{ss}$, while bonds *drift*
+away from $b_0$ — the unit root showing up as history dependence in net foreign assets.
+The smooth AR(1) shock paths (dashed $0$ = the ergodic-mean anchor) mean-revert toward
+zero:
+
+```{python}
+shocks = [
+    {"col": "z_A", "label": "z_A", "hline": 0.0},
+    {"col": "z_R", "label": "z_R", "hline": 0.0},
+    {"col": "z_p", "label": "z_p", "hline": 0.0},
+]
+plot_grid([("", "C0", test)], shocks, "Continuous — shocks")
+plt.show()
+```
 
 ## Training video
 
-*TODO: animate the per-step rollout snapshots and embed inline via
-`HTML(anim.to_html5_video())`.*
+The per-step training snapshots animated over the optimizer steps (the training fan,
+subsampled), with y-limits anchored on the converged final frame so the fan visibly
+settles onto the saddle path. Set `SAVE_VIDEO = False` in the setup to skip this.
+
+```{python}
+if SAVE_VIDEO:
+    video = training_video(pd.concat(frames, ignore_index=True), economic + shocks, "Continuous")
+else:
+    video = "SAVE_VIDEO = False — set it True in the setup to record and render the video."
+video
+```

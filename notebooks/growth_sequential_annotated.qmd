@@ -2,15 +2,6 @@
 title: "Growth Sequential — Annotated"
 ---
 
-> **Self-contained / annotated edition.** The
-> [driver notebook](growth_sequential.qmd) calls the top-level
-> `growth_sequential.py` solver for experiments with the replication code. This
-> version instead inlines the model, the neural hypothesis class, and the
-> optimizer next to the math, so the whole method reads end-to-end without leaving
-> the notebook. We solve a single canonical case — deterministic optimal growth
-> with Cobb–Douglas production and no productivity growth — keeping everything
-> hardcoded.
-
 ## Setup
 [JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
@@ -123,14 +114,9 @@ class CapitalMLP(nnx.Module):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        # Initialize the head near zero, so the untrained output is a flat line at
-        # softplus(0) = ln 2; the initial-condition residual below pulls k(0) to k_0.
-        self.head = nnx.Linear(
-            WIDTH, 1, kernel_init=nnx.initializers.normal(1e-3),
-            param_dtype=jnp.float64, rngs=rngs,
-        )
+        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
 
-    # Nested calls to the affine l1, l2, l3 with pointwise nonlinearity.
+    # Nested calls to the affine l1, l2, l3, head with pointwise nonlinearity.
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))

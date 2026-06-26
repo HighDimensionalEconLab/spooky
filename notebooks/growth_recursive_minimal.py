@@ -21,7 +21,9 @@ WIDTH = 32  # hidden width of the policy network
 SEED = 0
 TRAIN_T = 40  # horizon the Euler equation is collocated on
 TEST_T = 50  # horizon for evaluation
+TVC_T = 200  # long horizon for the transversality accept/retry check
 N_STEPS = 600  # Levenberg–Marquardt iterations
+N_ATTEMPTS = 3  # fresh re-inits if the transversality gate rejects a bubble
 
 
 def production(z, k):
@@ -66,10 +68,6 @@ class PolicyMLP(nnx.Module):
         return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
 
 
-net = PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED))
-graphdef, theta = nnx.split(net, nnx.Param)
-
-
 # Single-period Euler residual, vmapped over a batch of states.
 @functools.partial(jax.vmap, in_axes=(0, None))
 def euler_residual(state, policy):
@@ -95,7 +93,20 @@ def simulate(state0, T, policy):
     return traj, state_T
 
 
+# Log transversality (no-bubble) term at the horizon T: -> -inf for a converged solution,
+# positive (or nan from a runaway) for a capital bubble.
+def log_tvc(state0, T, policy):
+    _, final = simulate(state0[None, :], T, policy)
+    z_T, k_T = final[0, 0], final[0, 1]
+    k_Tp1 = policy(final[0])
+    c_T = consumption(z_T, k_T, k_Tp1)
+    return float(T * jnp.log(beta) - sigma * jnp.log(c_T) + jnp.log(k_Tp1))
+
+
 train_ics = jnp.array([[z_0, k_0]])
+graphdef, _ = nnx.split(
+    PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED)), nnx.Param
+)
 
 
 def residual_fn(theta, _data):
@@ -113,15 +124,26 @@ def train_step(theta, lm_state):
     return solver.update(theta, lm_state, None)
 
 
-lm_state = solver.init(jnp.float64)
-for _ in range(N_STEPS):
-    theta, lm_state, info = train_step(theta, lm_state)
-policy = nnx.merge(graphdef, theta)
+# Solve, then check transversality ex post; a low Euler loss can still hide a capital
+# bubble, so a flagged run is retried from a fresh initialization.
+for attempt in range(N_ATTEMPTS):
+    _, theta = nnx.split(
+        PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED + attempt)),
+        nnx.Param,
+    )
+    lm_state = solver.init(jnp.float64)
+    for _ in range(N_STEPS):
+        theta, lm_state, info = train_step(theta, lm_state)
+    policy = nnx.merge(graphdef, theta)
+    tvc = log_tvc(jnp.array([z_0, k_0]), TVC_T, policy)
+    if float(info.loss) < 1e-9 and math.isfinite(tvc) and tvc < 1.0:
+        break
 
 traj, _ = simulate(train_ics, TEST_T, policy)
 euler = euler_residual(traj.reshape(-1, 2), policy)
 kappa_settled = float(traj[0, -1, 1] / traj[0, -1, 0])
 
-print(f"final loss: {float(info.loss):.3e}")
+print(f"final loss: {float(info.loss):.3e}   (accepted on attempt {attempt + 1})")
 print(f"mean |Euler residual|: {float(jnp.abs(euler).mean()):.3e}")
+print(f"log-TVC at t={TVC_T}: {tvc:.3f}   (should be << 0)")
 print(f"settled kappa={kappa_settled:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")

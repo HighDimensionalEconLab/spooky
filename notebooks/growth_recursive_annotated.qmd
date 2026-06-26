@@ -2,12 +2,6 @@
 title: "Growth Recursive — Annotated"
 ---
 
-> **Self-contained / annotated edition.** The
-> [driver notebook](growth_recursive.qmd) calls the top-level
-> `growth_recursive.py` solver. This version instead inlines the model, the
-> hypothesis class, and the optimizer next to the math, so the whole method reads
-> end-to-end without leaving the notebook.
-
 ## Setup
 [JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
@@ -241,47 +235,17 @@ r(\theta) = \frac{1}{\sqrt n}\,\big[\,\text{euler\_residual at each simulated st
 $$
 
 There is **no initial-condition row** — the simulation is seeded at $(z_0, k_0)$ by
-construction — and the transversality (no-bubble) condition is not penalized, only
-monitored afterward (`log_tvc` below). We minimize with the Gram-form
-Levenberg–Marquardt solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), built
-as `UnderdeterminedLevenbergMarquardt(residual_fn)` with no tuning — it converges on
-its defaults.
+construction — and the transversality (no-bubble) condition is not added as a training
+penalty; we instead check it *after* each solve and retry if it fails (just below). We
+minimize with the Gram-form Levenberg–Marquardt solver
+([`nlls-gram`](https://pypi.org/project/nlls-gram/)), built as
+`UnderdeterminedLevenbergMarquardt(residual_fn)` with no tuning — it converges on its
+defaults.
 
-`train_policy` builds a fresh homothetic net from the initial conditions (the scale
-$s$ and centering $\kappa_0$ come only from the initial capital, never a steady state),
-splits out $\theta$, and runs the LM loop. We wrap it in a function because the three
-experiments use different parameters; the jitted `train_step` compiles on its first
-call and is reused after.
-
-```{python}
-def train_policy(p, train_ics, seed, n_steps=N_STEPS):
-    z0 = float(train_ics[0, 0])
-    k_0_ref = float(jnp.mean(train_ics[:, 1]))
-    net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed))
-    graphdef, theta = nnx.split(net, nnx.Param)
-
-    def residual_fn(theta, _batch):
-        policy = nnx.merge(graphdef, theta)
-        traj, _ = simulate(train_ics, TRAIN_T, policy, p)
-        r = euler_residual(traj.reshape(-1, 2), policy, p)
-        return r / jnp.sqrt(r.size)
-
-    solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-
-    @jax.jit
-    def train_step(theta, lm_state):
-        return solver.update(theta, lm_state, None)
-
-    lm_state = solver.init(jnp.float64)
-    for _ in range(n_steps):
-        theta, lm_state, info = train_step(theta, lm_state)
-    return nnx.merge(graphdef, theta), float(info.loss)
-```
-
-A no-bubble check, monitored not enforced: the log transversality term
+First, the no-bubble check we will **gate on**: the log transversality term
 $T\log\beta - \sigma\log c_T + \log k_{T+1}$ on a long simulation. Transversality drives
 $\beta^T u'(c_T)\,k_{T+1} \to 0$, i.e. this term to $-\infty$, so a converged solution
-sits well below zero; a positive value flags a capital bubble.
+sits well below zero; a positive value (or `nan` from a runaway) flags a capital bubble.
 
 ```{python}
 def log_tvc(state0, T, policy, p):
@@ -290,6 +254,51 @@ def log_tvc(state0, T, policy, p):
     k_Tp1 = policy(final[0])
     c_T = consumption(z_T, k_T, k_Tp1, p)
     return float(T * jnp.log(p.beta) - p.sigma * jnp.log(c_T) + jnp.log(k_Tp1))
+```
+
+`train_policy` builds a fresh homothetic net from the initial conditions (the scale
+$s$ and centering $\kappa_0$ come only from the initial capital, never a steady state),
+splits out $\theta$, and runs the LM loop. It then follows a good general pattern for
+these ML solvers: **let the method solve (or fail) fast, then check the economics ex
+post.** The smooth network's inductive bias almost always selects the stable saddle
+path, so the run clears the transversality (no-bubble) gate on the first attempt — but
+the same tiny Euler residual can occasionally be reached by a *bubble*, a path that
+satisfies the Euler equation while letting capital run away. When the `log_tvc` gate
+flags one, we simply retry from a fresh initialization, accepting the first attempt
+whose Euler loss converges **and** whose transversality clears the threshold. Most
+solves pass on the first try; the retry just makes the rare bad seed self-correct.
+
+```{python}
+def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
+    z0 = float(train_ics[0, 0])
+    k_0_ref = float(jnp.mean(train_ics[:, 1]))
+    # Solve, then verify transversality ex post; a low Euler loss can still hide a
+    # capital bubble, so a flagged run is retried from a fresh initialization.
+    for attempt in range(n_attempts):
+        net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
+        graphdef, theta = nnx.split(net, nnx.Param)
+
+        def residual_fn(theta, _batch):
+            policy = nnx.merge(graphdef, theta)
+            traj, _ = simulate(train_ics, TRAIN_T, policy, p)
+            r = euler_residual(traj.reshape(-1, 2), policy, p)
+            return r / jnp.sqrt(r.size)
+
+        solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+
+        @jax.jit
+        def train_step(theta, lm_state):
+            return solver.update(theta, lm_state, None)
+
+        lm_state = solver.init(jnp.float64)
+        for _ in range(n_steps):
+            theta, lm_state, info = train_step(theta, lm_state)
+        policy = nnx.merge(graphdef, theta)
+
+        max_tvc = max(log_tvc(ic, TVC_T, policy, p) for ic in train_ics)
+        if float(info.loss) < 1e-9 and math.isfinite(max_tvc) and max_tvc < 1.0:
+            return policy, float(info.loss)
+    return policy, float(info.loss)
 ```
 
 The learned **detrended policy** $\kappa'(\kappa)$ on a grid: feed states

@@ -36,13 +36,7 @@ class PriceMLP(nnx.Module):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.head = nnx.Linear(
-            WIDTH,
-            1,
-            kernel_init=nnx.initializers.normal(1e-3),
-            param_dtype=jnp.float64,
-            rngs=rngs,
-        )
+        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
 
     def __call__(self, t):
         h = jnp.atleast_1d(t)

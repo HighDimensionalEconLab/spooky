@@ -2,8 +2,6 @@
 title: "Asset Pricing Sequential — Levenberg–Marquardt From Scratch (Annotated)"
 ---
 
-> **Self-contained / annotated edition.** This variant of the [annotated notebook](asset_pricing_sequential_annotated.qmd) drops the `nlls_gram` package and implements one Levenberg–Marquardt step inline, so the whole solver is on the page. The [driver notebook](asset_pricing_sequential.qmd) calls the top-level `asset_pricing_sequential.py` solver for experiments with the replication code.
-
 ## Setup
 [JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
@@ -93,13 +91,9 @@ class PriceMLP(nnx.Module):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        # Initialize the last linear transform closer to zero, so the untrained approximation is roughly flat
-        self.head = nnx.Linear(
-            WIDTH, 1, kernel_init=nnx.initializers.normal(1e-3),
-            param_dtype=jnp.float64, rngs=rngs,
-        )
+        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
 
-    # Nested calls to the affine l1, l2, l3 with pointwise nonlinearity.
+    # Nested calls to the affine l1, l2, l3, head with pointwise nonlinearity.
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))

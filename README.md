@@ -8,21 +8,21 @@ transversality constraints.
 Each model has a self-contained core solver at the top level, with a
 [jsonargparse](https://github.com/omni-us/jsonargparse) CLI:
 
-- `asset_pricing_sequential.py` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
-- `growth_sequential.py` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
-- `growth_recursive.py` — recursive (state-space) optimal growth.
-- `mv_red_2020_rbc.py` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
-- `mv_red_2020_rbc_continuous.py` — continuous-state version of the same model.
+- `asset_pricing_sequential` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
+- `growth_sequential` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
+- `growth_recursive` — recursive (state-space) optimal growth.
+- `mv_red_2020_rbc` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
+- `mv_red_2020_rbc_continuous` — continuous-state version of the same model.
 
 Around each `<driver>` the repo follows these file patterns (present where applicable):
 
 - `replication/<driver>.py` — ensemble driver; regenerates the paper's data into `.results/` (parquet + JSON).
 - `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
-- `notebooks/<driver>.qmd` / `.ipynb` — driver notebook that calls the core solver.
-- `notebooks/<driver>_annotated.qmd` — self-contained, pedagogical version with the algorithm inlined next to the math.
-- `notebooks/<driver>_minimal.py` — minimal, un-annotated Python version.
+- `notebooks/<driver>..ipynb` — driver notebook that calls the core solver, which can be used for interactive analysis and debugging.
+- `notebooks/<driver>_annotated.ipynb` — self-contained, pedagogical version with the algorithm inlined next to the math.
+- `notebooks/<driver>_minimal.py` — minimal, un-annotated Python scripts.
 
-`generate_all_results.sh` runs every replication driver then every figure script (see [Full replication](#full-replication)). The `<driver>` stem can differ slightly between folders for the MV model.
+`generate_all_results.sh` runs every replication driver then every figure script (see [Full replication](#full-replication)).
 
 ## Setup
 
@@ -69,11 +69,11 @@ Each core solver (see [Models](#models)) has a [jsonargparse](https://github.com
 # defaults
 uv run python asset_pricing_sequential.py
 
-# Change seed and use Float32
-uv run python growth_sequential.py --use_float64=false --seed=1 --opt_set.train_loss_threshold=1e-7
+# Change seed and use Float32 (stopping criteria live in stop_set)
+uv run python growth_sequential.py --use_float64=false --seed=1 --stop_set.train_loss_threshold=1e-7
 
-# nested settings via inline JSON
-uv run python asset_pricing_sequential.py --opt_set='{"optimizer": "adam", "max_epochs": 100}'
+# nested settings via inline JSON (opt_set = optimizer, stop_set = stopping criteria)
+uv run python asset_pricing_sequential.py --opt_set='{"optimizer": "gram-lm", "geodesic_acceleration": false}'
 
 # dump config to a yaml file
 uv run python asset_pricing_sequential.py --print_config > config.yaml
@@ -93,8 +93,8 @@ The notebooks can be used by either:
 - Or run a JupyterLab server in the venv with `uv run jupyter lab` or activate the venv and run `jupyter lab` directly.
 
 Two variations per `<driver>` (in `notebooks/`, present where applicable):
-- **Driver** `<driver>.qmd` / `.ipynb` — thin notebook that imports and calls the top-level solver module.
-- **Annotated** `<driver>_annotated.qmd` / `.ipynb` — self-contained version with the algorithm inlined and exposition on each step.
+- **Driver** `<driver>..ipynb` — thin notebook that imports and calls the top-level solver module.
+- **Annotated** `<driver>_annotated..ipynb` — self-contained version with the algorithm inlined and exposition on each step.
 
 ## Optimization
 The default optimizer is the classic NLLS algorithm [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm), which mixes [Gauss–Newton](https://en.wikipedia.org/wiki/Gauss–Newton_algorithm) with gradient descent. Since the underdetermined system is typically fat rather than tall, the ideal algorithm solves the dual form using gram matrices. See the package [`nlls-gram`](https://pypi.org/project/nlls-gram/) for details.
@@ -104,20 +104,23 @@ The annotated notebooks implement this directly, but all drivers have additional
 For example, all optimizers reach the same default `1e-12` tolerance on `asset_pricing_sequential` — `lbfgs` needs more steps than the gram-LM default, and `adam` needs far more:
 
 ```bash
-# L-BFGS — reaches the default 1e-12 tolerance in ~1 s
 uv run python asset_pricing_sequential.py \
-  --opt_set='{"optimizer": "lbfgs", "max_epochs": 500, "train_steps_per_epoch": 10}'
+  --opt_set='{"optimizer": "lbfgs"}' \
+  --stop_set='{"max_epochs": 500, "train_steps_per_epoch": 10}'
 
-# Adam — same 1e-12 training tolerance (~100k steps, ~30 s), but a larger test
-# (generalization) error: 0.015% (Adam) vs 0.004% (L-BFGS) and 0.003% (LM)
 uv run python asset_pricing_sequential.py \
-  --opt_set='{"optimizer": "adam", "lr": 0.01, "max_epochs": 4000, "train_steps_per_epoch": 50, "max_train_time": 600, "decay_rate": 0.91, "decay_steps": 2000}'
+  --opt_set='{"optimizer": "adam", "lr": 0.01, "decay_rate": 0.9, "decay_steps": 2000}' \
+  --stop_set='{"max_epochs": 4000, "train_steps_per_epoch": 50, "max_train_time": 600}'
 ```
 
 **NOTES ON OPTIMIZER CHOICE**:
-- `nlls-gram`: By using the NLLS structure, this method is both the fastest and most robust for this class of problems, with little tuning required.  The `geodesic` option can give a significant speedup for some problems, but will sometimes lead to divergence.
-- `lbfgs` tends to be fast and require limited tuning when it works.  However, it is often less robust since it does not use the NLLS structure of the residuals, and it can get stuck above the interpolation threshold and fail to converge.  This is unlike LM which tends to converge to the zero-residual solution for underdetermined problems.
-- `adam` can sometimes be fast when perfectly tuned, but is almost always the least robust and slowest solver for this class of problems. Even at the same `1e-12` stopping tolerance on the training samples, it tends to have the worst generalization (out-of-sample) error — here 0.015% for Adam vs. 0.004% for L-BFGS and 0.003% for LM.  These challenges with accuracy can sometimes compound when problems are solved at Float32 rather than Float64 precision.
+- `lm`: By using the NLLS structure, Levenberg-Marquardt is both the fastest and most robust for this class of problems, with little tuning required.  The `geodesic` option can give a significant speedup for some problems, but will sometimes lead to divergence.
+- `lbfgs` tends to be fast and require limited tuning when it works.
+  - However, it is sometimes less robust since it does not use the NLLS structure of the residuals, and it can get stuck above the interpolation threshold and fail to converge.  This is unlike LM which tends to converge to the zero-residual solution for underdetermined problems.
+  - The `lbfgs` optimizer requires a line search to be stable - which makes calling the optimizer more verbose, but it is a good choice for many problems.
+- `adam` can sometimes be fast when perfectly tuned, but is almost always the least robust and slowest solver for this class of problems.
+  - Unlike the others, `adam` typically requires a tuning process of choosing the `lr` parameter and the decay schedule
+  - With `adam` and other `sgd` tuning is often required to gain any convergence at all, and is not simply a question of small increases in performance.  However, once well tuned `adam` can sometimes provide good generalization performance (although it is sometimes more likely to overfit if it is run without any early stopping).
 
 ## License
 

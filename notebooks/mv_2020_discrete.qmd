@@ -123,7 +123,7 @@ def training_video(traj, panels, title=None, max_frames=40):
 ## Stochastic chain
 
 The default solve: the discrete shock chain drives a fan of 50 test trajectories.
-`record_trajectories=True` keeps a per-step training rollout for the training
+`record_trajectories=True` keeps a per-step training simulation for the training
 video below.
 
 ```{python}
@@ -136,8 +136,7 @@ The test fan for the economic variables — capital $k$ (dashed $k_{ss}$), bonds
 $MPK_{ss}$):
 
 ```{python}
-test = extras["summary_trajectories"]
-test = test[test["label"] == "test"]
+test = extras["test_df"]
 economic = [
     {"col": "k", "label": "k", "hline": results["k_ss"]},
     {"col": "b", "label": "b", "hline": results["b_0"]},
@@ -162,7 +161,7 @@ plt.show()
 ```
 
 The training video shows the economic variables and shocks as the policy
-converges (training rollouts, subsampled across optimizer steps):
+converges (training simulations, subsampled across optimizer steps):
 
 ```{python}
 training_video(extras["trajectories"], economic + shocks, "Stochastic chain")
@@ -185,8 +184,7 @@ det_results = {}
 for label, b0 in CASES:
     res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, verbose=False)
     det_results[label] = res
-    df = ext["summary_trajectories"]
-    det_groups.append((label, COLORS[label], df[df["label"] == "test"]))
+    det_groups.append((label, COLORS[label], ext["test_df"]))
 k_ss = det_results["neutral"]["k_ss"]
 mpk_ss = det_results["neutral"]["mpk_ss"]
 ```
