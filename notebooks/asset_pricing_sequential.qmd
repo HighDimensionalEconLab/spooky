@@ -11,7 +11,7 @@ converge.
 
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+This notebook assumes you have installed `ffmpeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
 
 ```{python}
 import sys
@@ -181,7 +181,7 @@ plt.show()
 ```
 
 ```{python}
-pd.Series(results_x)[["test_abs_relative_price_error", "transversality_residual", "stopping_reason"]]
+pd.Series(results_x)[["test_mean_abs_price_rel_error", "transversality_residual", "stopping_reason"]]
 ```
 
 ## Experiment 3 — positive growth + exponential rescaling

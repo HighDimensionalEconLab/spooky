@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import time
 from dataclasses import dataclass
 
@@ -92,30 +93,47 @@ def y(t, sp):
     )
 
 
-# y(t) + beta * p(t+1) - p(t)
-def euler_residual(p, data, sp):
-    return data["y"] + sp.beta * jax.vmap(p)(data["t"] + 1.0) - jax.vmap(p)(data["t"])
+# Euler: y(t) + beta * p(t+1) - p(t). `p` is the learned price-path function p(t);
+# vmapped over a batch of simulated states (axis 0), with p and sp broadcast (in_axes=None).
+# Each state row is [t, y, p_f]; only t/y are read here (p_f is a snapshot diagnostic, col 2).
+@functools.partial(jax.vmap, in_axes=(0, None, None))
+def euler_residual(state, p, sp):
+    t, y_t = state[0], state[1]
+    return y_t + sp.beta * p(t + 1.0) - p(t)
 
 
-def snapshot(data, p, sp, step=None):
-    p_t = jax.vmap(p)(data["t"])
-    p_next = jax.vmap(p)(data["t"] + 1.0)
-    residual = data["y"] + sp.beta * p_next - p_t
-    p_bubble = p_t - data["p_f"]
-    p_rel_error = p_bubble / jnp.maximum(jnp.abs(data["p_f"]), 1e-12)
+# residual = Euler / sqrt(size). Unlike growth there is no initial-condition term: the price
+# has no pinned p(0) (it is forward-looking); the no-bubble selection is checked post hoc via
+# the transversality residual below, not imposed here.
+def residual_fn(p, states, sp):
+    r = euler_residual(states, p, sp)
+    return r / jnp.sqrt(r.size)
+
+
+# Snapshot of the learned path on a simulated states array (cols [t, y, p_f]): the NN
+# price, its bubble/relative error vs the fundamental p_f, and the Euler residual, as a
+# DataFrame.
+def snapshot(states, p, sp, step=None):
+    t = states[:, 0]
+    y_t = states[:, 1]
+    p_f = states[:, 2]
+    p_t = jax.vmap(p)(t)
+    p_next = jax.vmap(p)(t + 1.0)
+    p_bubble = p_t - p_f
+    p_rel_error = p_bubble / jnp.maximum(jnp.abs(p_f), 1e-12)
     cols = jax.device_get(
         {
-            "y": data["y"],
+            "y": y_t,
             "p_t": p_t,
             "p_next": p_next,
-            "p_f": data["p_f"],
+            "p_f": p_f,
             "p_bubble": p_bubble,
             "p_rel_error": p_rel_error,
             "p_abs_rel_error": jnp.abs(p_rel_error),
-            "euler_residual": residual,
+            "euler_residual": euler_residual(states, p, sp),
         }
     )
-    df = pd.DataFrame({"t": np.asarray(data["t"], dtype=int), **cols})
+    df = pd.DataFrame({"t": np.asarray(t, dtype=int), **cols})
     if step is not None:
         df.insert(0, "step", step)
     return df
@@ -156,16 +174,17 @@ def asset_pricing_sequential(
 
     # Build the structural parameters (sp) and the training/test grids
     sp = StructuralParameters.create(dtype, beta=beta, y_0=y_0, g=g, c=c, H=H)
+
+    # Simulate the model onto a grid: each state row is [t, y, p_f]. euler_residual/residual_fn
+    # read t/y (cols 0-1); snapshot also reads the fundamental price p_f (col 2).
+    def simulate(t_grid):
+        y_t = y(t_grid, sp)
+        p_f = sp.H[0] + sp.H[1] * y_t
+        return jnp.stack([t_grid, y_t, p_f], axis=1)
+
     t_train = make_train_t_grid(data_set, dtype)
-    y_train = y(t_train, sp)
-    train_data = {
-        "t": t_train,
-        "y": y_train,
-        "p_f": sp.H[0] + sp.H[1] * y_train,
-    }
-    t_test = jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype)
-    y_test = y(t_test, sp)
-    test_data = {"t": t_test, "y": y_test, "p_f": sp.H[0] + sp.H[1] * y_test}
+    train_states = simulate(t_train)
+    test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
     # The LM has a different iteration interface than the optax optimizers
@@ -193,7 +212,7 @@ def asset_pricing_sequential(
         @nnx.jit
         def train_step(p, optimizer):
             def loss_fn(m):
-                return jnp.mean(euler_residual(m, train_data, sp) ** 2)
+                return jnp.sum(residual_fn(m, train_states, sp) ** 2)
 
             # Line-search value_fn over the trainable weights theta (merged back into
             # the approximation); harmlessly ignored by optimizers without a line search.
@@ -220,7 +239,7 @@ def asset_pricing_sequential(
             p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             optimizer = nnx.Optimizer(p, tx, wrt=nnx.Param)
             # Optionally create snapshots at every step for later analysis.
-            snapshots = [snapshot(test_data, p, sp, 0)] if record_snapshots else []
+            snapshots = [snapshot(test_states, p, sp, 0)] if record_snapshots else []
 
             start_time = time.perf_counter()
             stopping_reason = "max_epochs"
@@ -232,7 +251,7 @@ def asset_pricing_sequential(
                     loss = train_step(p, optimizer)
                     step_idx += 1
                     if record_snapshots:
-                        snapshots.append(snapshot(test_data, p, sp, step_idx))
+                        snapshots.append(snapshot(test_states, p, sp, step_idx))
                 train_loss = float(loss)
                 if verbose:
                     print(
@@ -259,13 +278,11 @@ def asset_pricing_sequential(
             SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
         )
 
-        def residual_fn(theta, data):
-            p = nnx.merge(graphdef, theta)
-            r = euler_residual(p, data, sp)
-            return r / jnp.sqrt(r.size)
+        def lm_residual(theta, states):
+            return residual_fn(nnx.merge(graphdef, theta), states, sp)
 
         solver = UnderdeterminedLevenbergMarquardt(
-            residual_fn,
+            lm_residual,
             jac="vjp",
             linear_solver="cholesky",
             init_damping=opt_set.init_damping,
@@ -278,7 +295,7 @@ def asset_pricing_sequential(
         # solver.update takes a single step forward over the trainable weights theta
         @jax.jit
         def train_step(theta, lm_state):
-            return solver.update(theta, lm_state, train_data)
+            return solver.update(theta, lm_state, train_states)
 
         compile_time = np.nan
         if measure_compilation:
@@ -297,7 +314,7 @@ def asset_pricing_sequential(
             # Get the initial trainable weights theta of the approximation
             _, theta = nnx.split(p, nnx.Param)
             lm_state = solver.init(dtype)
-            snapshots = [snapshot(test_data, p, sp, 0)] if record_snapshots else []
+            snapshots = [snapshot(test_states, p, sp, 0)] if record_snapshots else []
 
             start_time = time.perf_counter()
             stopping_reason = "max_epochs"
@@ -311,7 +328,7 @@ def asset_pricing_sequential(
                     if record_snapshots:
                         snapshots.append(
                             snapshot(
-                                test_data, nnx.merge(graphdef, theta), sp, step_idx
+                                test_states, nnx.merge(graphdef, theta), sp, step_idx
                             )
                         )
                 train_loss = float(info.loss)
@@ -338,18 +355,18 @@ def asset_pricing_sequential(
                 break
 
     # Apply the solution to both its training and test points.
-    train_df = snapshot(train_data, p, sp)
-    test_df = snapshot(test_data, p, sp)
+    train_df = snapshot(train_states, p, sp)
+    test_df = snapshot(test_states, p, sp)
 
     test_loss = float((test_df["euler_residual"] ** 2).mean())
     test_euler_mean_abs = float(test_df["euler_residual"].abs().mean())
-    test_abs_relative_price_error = float(test_df["p_abs_rel_error"].mean())
+    test_mean_abs_price_rel_error = float(test_df["p_abs_rel_error"].mean())
     bubble_mse = float((test_df["p_bubble"] ** 2).mean())
 
     train_T = int(np.asarray(t_train)[-1])
     interp = test_df[test_df["t"] <= train_T]
     interpolation_euler_mean_abs = float(interp["euler_residual"].abs().mean())
-    interpolation_abs_relative_price_error = float(interp["p_abs_rel_error"].mean())
+    interpolation_mean_abs_price_rel_error = float(interp["p_abs_rel_error"].mean())
     interpolation_bubble_mse = float((interp["p_bubble"] ** 2).mean())
 
     # Transversality (TVC) residual at a long horizon
@@ -366,9 +383,9 @@ def asset_pricing_sequential(
         "train_loss": train_loss,
         "test_loss": test_loss,
         "test_euler_mean_abs": test_euler_mean_abs,
-        "test_abs_relative_price_error": test_abs_relative_price_error,
+        "test_mean_abs_price_rel_error": test_mean_abs_price_rel_error,
         "interpolation_euler_mean_abs": interpolation_euler_mean_abs,
-        "interpolation_abs_relative_price_error": interpolation_abs_relative_price_error,
+        "interpolation_mean_abs_price_rel_error": interpolation_mean_abs_price_rel_error,
         "interpolation_bubble_mse": interpolation_bubble_mse,
         "bubble_mse": bubble_mse,
         "transversality_residual": transversality_residual,
