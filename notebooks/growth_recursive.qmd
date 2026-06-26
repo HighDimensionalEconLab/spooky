@@ -57,7 +57,7 @@ def plot_run(test_df, policy_df, title, k_lines=(), c_lines=(), mpk_line=None, k
         (ax_c, "c", "consumption", c_lines),
         (ax_mpk, "mpk", "MPK", [mpk_line] if mpk_line is not None else []),
     ]:
-        ax.plot(td["t"], td[f"{col}_bar"], "C1--", label="baseline")
+        ax.plot(td["t"], td[f"{col}_baseline"], "C1--", label="baseline")
         ax.plot(td["t"], td[col], "C0", label="NN")
         for hl in hlines:
             ax.axhline(hl, color="k", linestyle=":", linewidth=0.8, alpha=0.6)
@@ -65,7 +65,7 @@ def plot_run(test_df, policy_df, title, k_lines=(), c_lines=(), mpk_line=None, k
     ax_k.legend(fontsize=8)
 
     pol = policy_df.sort_values("kappa")
-    ax_pol.plot(pol["kappa"], pol["kappa_next_bar"], "C1--", label="baseline")
+    ax_pol.plot(pol["kappa"], pol["kappa_next_baseline"], "C1--", label="baseline")
     ax_pol.plot(pol["kappa"], pol["kappa_next_nn"], "C0", label="NN")
     lo, hi = float(pol["kappa"].min()), float(pol["kappa"].max())
     ax_pol.plot([lo, hi], [lo, hi], "k:", linewidth=1.0, label="45°")
@@ -149,8 +149,8 @@ state.
 ```{python}
 plot_run(
     extras["test_df"], extras["policy_df"], "Baseline (g=0, defaults)",
-    k_lines=[results["k_ss"]], c_lines=[results["c_ss"]],
-    mpk_line=results["mpk_ss"], kappa_lines=[results["k_ss"]],
+    k_lines=[results["kappa_ss"]], c_lines=[results["c_tilde_ss"]],
+    mpk_line=results["mpk_ss"], kappa_lines=[results["kappa_ss"]],
 )
 plt.show()
 ```
@@ -174,7 +174,7 @@ plt.show()
 Steady-state targets and the test-rollout accuracy summary:
 
 ```{python}
-pd.Series(results)[["k_ss", "c_ss", "mpk_ss", "test_abs_relative_policy_error", "stopping_reason"]]
+pd.Series(results)[["kappa_ss", "c_tilde_ss", "mpk_ss", "test_mean_abs_k_rel_error", "stopping_reason"]]
 ```
 
 The snapshots recorded above (one rollout per optimizer step) let us watch the
@@ -208,7 +208,7 @@ multi_results, multi_extras = growth_recursive(
     k_0=train_k0, test_k_0=test_k0, g=0.0, verbose=False,
 )
 pd.Series(multi_results)[
-    ["k_ss", "test_euler_mean_abs", "test_abs_relative_policy_error",
+    ["kappa_ss", "test_euler_mean_abs", "test_mean_abs_k_rel_error",
      "stopping_reason", "epochs"]
 ]
 ```
@@ -225,9 +225,9 @@ seen = set()
 for tr, grp in td.groupby("trajectory"):
     c = test_cat[tr]
     ax.plot(grp["t"], grp["k"], color=cat_color[c], label=(c if c not in seen else None))
-    ax.plot(grp["t"], grp["k_bar"], color=cat_color[c], linestyle="--", alpha=0.5)
+    ax.plot(grp["t"], grp["k_baseline"], color=cat_color[c], linestyle="--", alpha=0.5)
     seen.add(c)
-ax.axhline(multi_results["k_ss"], color="k", linestyle=":", linewidth=0.9, alpha=0.7,
+ax.axhline(multi_results["kappa_ss"], color="k", linestyle=":", linewidth=0.9, alpha=0.7,
            label="steady state")
 ax.set(xlabel="t", ylabel="capital k",
        title="Two-trajectory training: NN (solid) vs per-IC baseline (dashed)")
@@ -281,13 +281,13 @@ conditions and the steady state is where the policy crosses the 45° line.
 pol = multi_extras["policy_df"].sort_values("kappa")
 fig, ax = plt.subplots(figsize=(7, 5))
 support = pol["kappa"].between(min(test_k0), max(test_k0))  # shooting-baseline support
-ax.plot(pol.loc[support, "kappa"], pol.loc[support, "kappa_next_bar"], "C1--", label="baseline")
+ax.plot(pol.loc[support, "kappa"], pol.loc[support, "kappa_next_baseline"], "C1--", label="baseline")
 ax.plot(pol["kappa"], pol["kappa_next_nn"], "C0", label="NN")
 lo, hi = float(pol["kappa"].min()), float(pol["kappa"].max())
 ax.plot([lo, hi], [lo, hi], "k:", linewidth=1.0, label="45°")
 for k0 in train_k0:
     ax.axvline(k0, color="0.7", linestyle="--", linewidth=0.8, alpha=0.7)
-ax.axvline(multi_results["k_ss"], color="0.4", linestyle=":", linewidth=1.0, alpha=0.8)
+ax.axvline(multi_results["kappa_ss"], color="0.4", linestyle=":", linewidth=1.0, alpha=0.8)
 ax.set(xlabel=r"$\kappa$", ylabel=r"$\kappa'$",
        title=r"policy $\kappa'(\kappa)$ — trained on two ICs")
 ax.legend(fontsize=8)
@@ -312,7 +312,7 @@ butterfly = dict(
     data_set=DataSettings(settle_T=400),
     stop_set=StoppingCriteria(
         num_attempts=8, max_train_time=4.0, max_epochs=80,
-        val_loss_threshold=1e-9,
+        train_loss_threshold=1e-9,
     ),
 )
 results_lo, frames_lo = growth_recursive(k_0=1.2, g=0.0, record_trajectories=True, verbose=False, **butterfly)
@@ -323,7 +323,7 @@ The two production branches give two steady states $\kappa_{ss}^{\text{low}}$,
 $\kappa_{ss}^{\text{high}}$ split by the kink $\kappa_{\mathrm{thr}}$:
 
 ```{python}
-pd.Series({k: results_lo[k] for k in ["k_ss_low", "k_ss_high", "k_thr", "mpk_ss"]})
+pd.Series({k: results_lo[k] for k in ["kappa_ss_low", "kappa_ss_high", "kappa_thr", "mpk_ss"]})
 ```
 
 Diagnostics for the low-basin run ($k_0 = 1.2$, below the threshold): the rollout
@@ -332,15 +332,15 @@ falls to $\kappa_{ss}^{\text{low}}$ and the policy crosses the 45° line there.
 ```{python}
 plot_run(
     frames_lo["test_df"], frames_lo["policy_df"], "Butterfly — low basin (k_0=1.2)",
-    k_lines=[results_lo["k_ss_low"]], c_lines=[results_lo["c_ss_low"]],
-    mpk_line=results_lo["mpk_ss"], kappa_lines=[results_lo["k_ss_low"]],
+    k_lines=[results_lo["kappa_ss_low"]], c_lines=[results_lo["c_tilde_ss_low"]],
+    mpk_line=results_lo["mpk_ss"], kappa_lines=[results_lo["kappa_ss_low"]],
 )
 plt.show()
 ```
 
 The butterfly payoff: the same trained model, started below vs. above the kink,
 converges to **different** steady-state capital levels. The dotted line is the
-threshold $k_{\mathrm{thr}}$ that separates the two basins; both runs start
+threshold $\kappa_{\mathrm{thr}}$ that separates the two basins; both runs start
 between the steady states but on opposite sides of it.
 
 ```{python}
@@ -352,9 +352,9 @@ for res, fr, color, lbl in [
     sub = fr["test_df"]
     sub = sub[sub["trajectory"] == 0]
     ax.plot(sub["t"], sub["k"], color, label=lbl)
-ax.axhline(results_lo["k_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
-ax.axhline(results_lo["k_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
-ax.axhline(results_lo["k_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $k_{\mathrm{thr}}$")
+ax.axhline(results_lo["kappa_ss_low"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7, label=r"steady states")
+ax.axhline(results_lo["kappa_ss_high"], color="0.4", linestyle="--", linewidth=0.9, alpha=0.7)
+ax.axhline(results_lo["kappa_thr"], color="0.6", linestyle=":", linewidth=1.2, alpha=0.9, label=r"threshold $\kappa_{\mathrm{thr}}$")
 ax.set(xlabel="t", ylabel="capital k", title="Butterfly: two basins of attraction")
 ax.legend(fontsize=9)
 fig.tight_layout()

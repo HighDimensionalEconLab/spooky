@@ -14,6 +14,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
+from growth_baseline import shooting_baseline_df
 from utilities import OptimizerSettings
 
 # Deterministic recursive neoclassical-growth solver: learn a homothetic policy k'(z, k),
@@ -197,7 +198,7 @@ def simulate(state0, T, policy, p):
 
 def simulation_df(state0s, T, policy, p):
     traj, _ = simulate(state0s, T, policy, p)
-    k_next = jax.vmap(jax.vmap(policy))(traj)
+    k_next = jax.vmap(jax.vmap(policy))(traj)  # map over (trajectory, t) -> k'
     z = traj[..., 0]
     k = traj[..., 1]
     arrays = jax.device_get(
@@ -231,65 +232,11 @@ def log_tvc_residual(state0s, T, policy, p):
     return T * jnp.log(p.beta) - p.sigma * jnp.log(c_T) + jnp.log(k_Tp1)
 
 
-# Detrended economics (kappa = k/z), used by the shooting baseline and its retrended diagnostics.
+# Detrended production, used for the steady-state consumption targets. (growth_baseline keeps its
+# own copy for the shooting solve and the baseline diagnostics.)
 def fhat(kappa, p):
     base = kappa**p.alpha
     return p.a * jnp.maximum(base, p.b1 * base - p.b2)
-
-
-def fhat_k(kappa, p):  # detrended marginal product, kinked at kappa = kappa_thr
-    base = p.a * p.alpha * kappa ** (p.alpha - 1.0)
-    return jnp.where(kappa > p.kappa_thr, p.b1 * base, base)
-
-
-@functools.lru_cache(maxsize=None)
-def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
-    # Detrended kappa-space.
-    dtype = jnp.float64 if use_float64 else jnp.float32
-
-    # Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'.
-    def c_tilde(kappa, kappa_next):
-        return jnp.maximum(
-            fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
-        )
-
-    # Detrended Euler residual.
-    def euler_det(kappa, kappa_next, kappa_next2):
-        c_t = c_tilde(kappa, kappa_next)
-        c_next = c_tilde(kappa_next, kappa_next2)
-        fhat_k_next = fhat_k(kappa_next, p)
-        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-            p.beta * (1.0 - p.delta + fhat_k_next)
-        )
-
-    # Euler rows on the interior nodes; euler_det is elementwise, so slice instead of vmap.
-    def residual(interior, _batch):
-        path = jnp.concatenate(
-            [
-                jnp.array([kappa_0], dtype=dtype),
-                interior,
-                jnp.array([kappa_ss], dtype=dtype),
-            ]
-        )
-        return euler_det(path[:-2], path[1:-1], path[2:])
-
-    solver = UnderdeterminedLevenbergMarquardt(residual, jac="vjp", init_damping=1e-3)
-
-    @jax.jit
-    def step(x, state):
-        return solver.update(x, state, None)
-
-    x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    state = solver.init(dtype)
-    for _ in range(400):
-        x, state, info = step(x, state)
-        loss = float(info.loss)
-        if loss < 1e-22:
-            break
-    path = jnp.concatenate(
-        [jnp.array([kappa_0], dtype=dtype), x, jnp.array([kappa_ss], dtype=dtype)]
-    )
-    return np.asarray(path), loss
 
 
 def growth_recursive(
@@ -520,46 +467,16 @@ def growth_recursive(
     nn_test_df = simulation_df(test_ics, data_set.test_T, policy, p)
     test_kappa_0s = test_k_0s / z_0
 
-    # One shooting baseline per test IC: shoot the detrended path to its target steady state,
-    # re-trend onto (z, k), and return its DataFrame (full baseline_T length), loss, and target.
-    # The kappa/kappa_next columns feed the detrended-policy plot; the inner merge below trims the
-    # (z, k) columns to the test horizon.
-    def shooting_baseline_df(i, kappa0):
-        target = float(target_kappa_ss(kappa0))
-        kappa_path, loss = shooting_baseline(
-            p, float(kappa0), target, data_set.baseline_T, use_float64
-        )
-        kappa = kappa_path[:-1]
-        kappa_next = kappa_path[1:]
-        z = z_0 * (1.0 + g) ** np.arange(len(kappa))
-        k = z * kappa
-        k_next = (1.0 + g) * z * kappa_next
-        df = pd.DataFrame(
-            {
-                "trajectory": i,
-                "t": np.arange(len(kappa)),
-                "kappa": kappa,
-                "kappa_next": kappa_next,
-                "k": k,
-                "k_next": k_next,
-                "c": np.asarray(consumption(z, k, k_next, p)),
-                "mpk": np.asarray(fhat_k(kappa, p)),
-            }
-        )
-        return df, loss, target
-
-    baseline_dfs, baseline_losses, targets = [], [], []
-    for i, kappa0 in enumerate(test_kappa_0s):
-        df, loss, target = shooting_baseline_df(i, kappa0)
-        baseline_dfs.append(df)
-        baseline_losses.append(loss)
-        targets.append(target)
-    baseline = pd.concat(baseline_dfs, ignore_index=True)
-    baseline_loss = float(np.max(baseline_losses))
+    # Each test IC shoots to its own target steady state (butterfly: the side of the kink it starts
+    # on); growth_baseline re-trends every detrended path into the (trajectory, t)-indexed baseline.
+    targets = np.array([float(target_kappa_ss(kappa0)) for kappa0 in test_kappa_0s])
+    baseline, baseline_loss = shooting_baseline_df(
+        test_kappa_0s, targets, z_0, p, data_set.baseline_T, use_float64
+    )
 
     # Grid for the detrended-policy plot spans every test IC's (kappa_0, steady state).
-    grid_lo = float(min(test_kappa_0s.min(), min(targets)))
-    grid_hi = float(max(test_kappa_0s.max(), max(targets)))
+    grid_lo = float(min(test_kappa_0s.min(), targets.min()))
+    grid_hi = float(max(test_kappa_0s.max(), targets.max()))
 
     test_df = nn_test_df.merge(
         baseline[["trajectory", "t", "k", "k_next", "c", "mpk"]],
