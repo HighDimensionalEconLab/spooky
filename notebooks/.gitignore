@@ -5,8 +5,10 @@
 **/*.quarto_ipynb
 *.ipynb
 # ...except a few rendered notebooks we track in git
+!asset_pricing_sequential.ipynb
 !asset_pricing_sequential_annotated.ipynb
 !growth_recursive.ipynb
 !growth_sequential.ipynb
+!growth_sequential_annotated.ipynb
 *.html
 *_files/
