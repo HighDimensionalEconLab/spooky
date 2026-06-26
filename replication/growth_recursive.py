@@ -45,7 +45,7 @@ def run(
         )
 
     std_stop = dict(
-        val_loss_threshold=1e-9 if use_float64 else 3e-8,
+        train_loss_threshold=1e-9 if use_float64 else 3e-8,
         max_epochs=100,
         max_train_time=30.0,
     )
@@ -92,7 +92,7 @@ def run(
             num_attempts=num_attempts,
             max_epochs=80,
             max_train_time=3.0,
-            val_loss_threshold=1e-9 if use_float64 else 3e-8,
+            train_loss_threshold=1e-9 if use_float64 else 3e-8,
         )
         rows, trajs = [], []
         for k0 in grid:
