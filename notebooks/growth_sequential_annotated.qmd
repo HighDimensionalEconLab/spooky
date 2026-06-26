@@ -4,68 +4,348 @@ title: "Growth Sequential — Annotated"
 
 > **Self-contained / annotated edition.** The
 > [driver notebook](growth_sequential.qmd) calls the top-level
-> `growth_sequential.py` solver. This version instead inlines the model,
-> hypothesis class, and optimizer next to the math, so the whole method reads
-> end-to-end without leaving the notebook.
->
-> *Structure only for now: the inlined code and the math prose are filled in a
-> later pass — the section skeleton below marks where each piece goes.*
+> `growth_sequential.py` solver. This version instead inlines the model, the
+> neural hypothesis class, and the optimizer next to the math, so the whole method
+> reads end-to-end without leaving the notebook. It targets a reader who knows
+> Python but is new to [JAX](https://jax.readthedocs.io) and
+> [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html). We solve one
+> baseline case — deterministic optimal growth with Cobb–Douglas production and no
+> productivity growth — keeping everything hardcoded.
 
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul
+*before* creating any array, then import everything we need.
 
 ```{python}
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+import jax
+jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
 
-import numpy as np
-import pandas as pd
-import matplotlib
+import jax.numpy as jnp
 import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
-import imageio_ffmpeg
-from IPython.display import HTML
-
-matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+from flax import nnx
+from nlls_gram import UnderdeterminedLevenbergMarquardt
 ```
 
-## The optimal-growth problem
+Structural parameters of the economic model. With $\sigma = 1$ the utility is log;
+productivity is constant (no growth), so we work directly in capital $k$.
 
-*TODO: math prose — the planner's Euler equation
-$u'(c_t) = \beta\,u'(c_{t+1})\,[f'(k_{t+1}) + 1 - \delta]$, the Cobb–Douglas
-production $f(k) = k^\alpha$, the resource constraint, the steady-state capital
-$k_{ss}$, and the transversality condition.*
+```{python}
+beta = 0.9          # discount factor
+alpha = 1.0 / 3.0   # capital share in f(k) = k^alpha
+delta = 0.1         # depreciation rate
+sigma = 1.0         # CRRA curvature (sigma = 1 -> log utility)
+k_0 = 0.4           # initial capital
+```
 
-## Hypothesis class
+Parameters used for the algorithm.
 
-*TODO: inline the sequential capital MLP and the output-rescaling options
-(`none` / `exponential` / `linear`), with notes on the inductive bias each encodes
-for trending vs. stationary paths.*
+```{python}
+WIDTH = 32          # hidden width of the capital network
+SEED = 0
+TRAIN_T_MAX = 29    # collocate the Euler equation on t = 0, 1, ..., 29
+TEST_T = 50         # evaluate (and extrapolate) out to t = 50
+N_STEPS = 250       # Levenberg–Marquardt iterations for the network
+BASELINE_T = 200    # terminal horizon of the shooting baseline
+BASELINE_STEPS = 400  # Levenberg–Marquardt iterations for the baseline
+```
 
-## Optimizer
+## The optimal-growth model
 
-*TODO: inline the gram-form Levenberg–Marquardt loop (`nlls-gram`) and the Euler
-residual that drives it.*
+A social planner chooses a capital path $\{k_t\}$ to maximize discounted CRRA
+utility of consumption, whose marginal utility is $u'(c) = c^{-\sigma}$ (log utility
+when $\sigma = 1$, where $u'(c) = 1/c$). Output is Cobb–Douglas,
+$f(k) = k^{\alpha}$, with marginal product $f'(k) = \alpha k^{\alpha - 1}$. Capital
+depreciates at rate $\delta$, so the resource constraint ties this period's
+consumption to capital today and tomorrow,
 
-## Solve
+$$
+c_t = k_t^{\alpha} + (1 - \delta)\,k_t - k_{t+1}.
+$$
 
-*TODO: build the train/test time grids, run training, and collect per-step
-snapshots.*
+(Productivity is constant here — no TFP growth — so there is no trend to remove and
+we never detrend.) The planner's optimum is characterized (for interior $c_t > 0$)
+by the Euler equation, which trades off the marginal utility of consuming now
+against discounted marginal utility tomorrow times the gross return on capital,
 
-## Diagnostics
+$$
+u'(c_t) = \beta\, u'(c_{t+1})\,\big(1 - \delta + f'(k_{t+1})\big).
+$$
 
-*TODO: capital and consumption vs. the shooting baseline, their relative errors,
-and the Euler residual — the same panels as the driver, here paired with the math
-each one checks.*
+Substituting $u'(c) = c^{-\sigma}$ and taking logs gives the form we actually drive
+to zero — stable because it never forms $c^{-\sigma}$ directly,
 
-## Experiments
+$$
+\sigma\,\log\!\frac{c_{t+1}}{c_t}
+= \log\!\Big(\beta\,\big(1 - \delta + \alpha\,k_{t+1}^{\alpha - 1}\big)\Big).
+$$
 
-*TODO: positive growth with exponential rescaling (`g=0.02`) and the learned
-growth-rate recovery.*
+Setting $c_{t+1} = c_t$ pins down the **steady-state** capital
+$\beta\,(1 - \delta + \alpha k_{ss}^{\alpha - 1}) = 1$, i.e.
 
-## Training video
+$$
+k_{ss} = \left(\frac{\alpha}{1/\beta - (1 - \delta)}\right)^{1/(1 - \alpha)}.
+$$
 
-*TODO: animate the per-step snapshots and embed inline via
-`HTML(anim.to_html5_video())`.*
+Two elementwise functions carry all the economics: `consumption` is the resource
+constraint (floored to stay positive), and `euler_step` returns the log-Euler
+residual for a capital triple $(k_t, k_{t+1}, k_{t+2})$. Both take plain scalars or
+arrays, so we can apply them to a single point, to a whole path, or — via `vmap`
+later — across a grid.
+
+```{python}
+def consumption(k_t, k_next):
+    return jnp.maximum(k_t**alpha + (1.0 - delta) * k_t - k_next, 1e-12)
+
+def euler_step(k_t, k_tp1, k_tp2):
+    c_t = consumption(k_t, k_tp1)
+    c_tp1 = consumption(k_tp1, k_tp2)
+    mpk = alpha * k_tp1 ** (alpha - 1.0)
+    return sigma * jnp.log(c_tp1 / c_t) - jnp.log(beta * (1.0 - delta + mpk))
+
+k_ss = (alpha / (1.0 / beta - (1.0 - delta))) ** (1.0 / (1.0 - alpha))
+float(k_ss)
+```
+
+## The shooting baseline
+
+Before fitting a network we compute a high-accuracy reference solution by treating
+the stacked discrete Euler equations as a two-point boundary value problem. Pin the
+two ends — $k_0$ at $t = 0$ and the terminal $k_T = k_{ss}$ at a long horizon
+$T = $ `BASELINE_T` — and choose the $T - 1$ interior capital values so that every
+`euler_step` triple along the path is zero. With as many residuals as unknowns this
+is a nonlinear root-find, which we solve as least squares.
+
+We minimize with a Gram-form Levenberg–Marquardt solver
+([`nlls-gram`](https://pypi.org/project/nlls-gram/)). We wrap it once as `solve_lm`
+and reuse it twice: here for the baseline path, and below for the network weights —
+the only differences are the residual function and the unknowns.
+
+```{python}
+def solve_lm(residual_fn, x0, n_steps, init_damping=1e-5):
+    solver = UnderdeterminedLevenbergMarquardt(
+        residual_fn,
+        jac="vjp",
+        linear_solver="cholesky",
+        init_damping=init_damping,
+        damping_decrease=0.35,
+        damping_increase=8.0,
+        geodesic_acceleration=True,
+        geodesic_acceptance_ratio=0.8,
+    )
+
+    # The first call traces and compiles the LM step to XLA (slow); every later
+    # call reuses the compiled binary (fast).
+    @jax.jit
+    def step(x, state):
+        return solver.update(x, state, None)
+
+    x, state = x0, solver.init()
+    for _ in range(n_steps):
+        x, state, info = step(x, state)
+    return x, float(info.loss)
+```
+
+The solver differentiates `residual_fn` with respect to its first argument, the
+unknowns `x0`. That argument is an arbitrary *pytree* — a nested container of arrays
+JAX can traverse (see the
+[pytree guide](https://jax.readthedocs.io/en/latest/working-with-pytrees.html)).
+Here it is the simplest possible one: a flat array of interior capital values. Below
+it will be the network's weights. `baseline_residual` rebuilds the full path by
+gluing the fixed ends onto the interior unknowns, then evaluates every Euler triple.
+
+```{python}
+def baseline_residual(interior, _batch):
+    path = jnp.concatenate([jnp.array([k_0]), interior, jnp.array([k_ss])])
+    return euler_step(path[:-2], path[1:-1], path[2:])
+
+x0 = jnp.linspace(k_0, k_ss, BASELINE_T + 1)[1:-1]
+interior_star, baseline_loss = solve_lm(
+    baseline_residual, x0, BASELINE_STEPS, init_damping=1e-3
+)
+k_bar_path = jnp.concatenate([jnp.array([k_0]), interior_star, jnp.array([k_ss])])
+print(f"baseline shooting loss: {baseline_loss:.3e}")
+```
+
+## The hypothesis class $k_\theta$
+
+Instead of a discretized path we now approximate the capital function $k_\theta(t)$
+directly, where $\theta \in \Theta$ are the parameters of the approximation class.
+We use a "neural network" with nested affine maps using `tanh` as the source of
+nonlinearity (the activation function) and end with a `softplus`,
+$\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at
+the "head" so capital stays positive. A Flax NNX
+[`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its
+weights, $\theta$, as attributes — much like an ordinary Python class — and
+`__call__` defines the forward pass for a single scalar $t$.
+
+```{python}
+class CapitalMLP(nnx.Module):
+    def __init__(self, *, rngs: nnx.Rngs):
+        # Randomly initialize approximation with affine "weights" and "bias"
+        self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        # Initialize the head near zero, so the untrained output is a flat line at
+        # softplus(0) = ln 2; the initial-condition residual below pulls k(0) to k_0.
+        self.head = nnx.Linear(
+            WIDTH, 1, kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64, rngs=rngs,
+        )
+
+    # Nested calls to the affine l1, l2, l3 with pointwise nonlinearity.
+    def __call__(self, t):
+        h = jnp.atleast_1d(t)
+        h = jnp.tanh(self.l1(h))
+        h = jnp.tanh(self.l2(h))
+        h = jnp.tanh(self.l3(h))
+        return jax.nn.softplus(self.head(h)[0])
+```
+
+This approximation implements
+$k_{\theta}(t) = \operatorname{softplus}\!\big(W_4\,\varphi(W_3\,\varphi(W_2\,\varphi(W_1 t + b_1) + b_2) + b_3) + b_4\big)$,
+where $\theta = \{W_1, b_1, \dots, W_4, b_4\}$ ($W_4, b_4$ being the `head`) and
+$\varphi$ is the pointwise `tanh` (distinct from the CRRA curvature $\sigma$).
+
+### Splitting weights from structure
+
+A Flax NNX `Module` bundles a network's trainable parameters — our $\theta$, the
+affine weights and biases — together with everything static about it: the layer
+types and sizes and how the forward pass combines them (the `tanh`/`softplus`
+nonlinearities live in `__call__`). To hand the solver just the trainable weights we
+[`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
+it into two pieces: a static **`graphdef`** (that structure — no parameter values)
+and **`theta`**, the pytree of `nnx.Param` arrays we optimize and that JAX
+differentiates.
+
+```{python}
+k_net = CapitalMLP(rngs=nnx.Rngs(SEED))
+graphdef, theta = nnx.split(k_net, nnx.Param)
+```
+
+At any point the function approximation can be rebuilt from the split static and
+differentiable parts using `nnx.merge` — the rebuilt module computes the identical
+capital:
+
+```{python}
+k_net2 = nnx.merge(graphdef, theta)
+bool(k_net(jnp.asarray(0.0)) == k_net2(jnp.asarray(0.0)))
+```
+
+## Training the network
+
+Collocating the Euler equation on the training grid turns solving into nonlinear
+least squares over the weights $\theta$. The Euler equation is second order — it
+links $k_t, k_{t+1}, k_{t+2}$ — so a path needs **two** boundary conditions. The
+shooting baseline pinned both ends ($k_0$ and the terminal $k_T = k_{ss}$); here we
+impose only the initial condition $k_\theta(0) = k_0$ as one extra residual row and
+let the smooth network's inductive bias, together with the positivity floor on
+consumption that penalizes explosive paths, select the stable saddle path —
+transversality is then verified after the fact in the results rather than enforced.
+The objective therefore stacks the Euler residuals at each training time together
+with the initial-condition residual $k_\theta(0) - k_0$,
+
+$$
+\min_{\theta}\ \sum_{i} r_i(\theta)^2, \qquad
+r(\theta) = \frac{1}{\sqrt{n}}
+\begin{bmatrix}
+\big[\,\text{euler\_step}(k_\theta(t_i), k_\theta(t_i + 1), k_\theta(t_i + 2))\,\big]_i \\[2pt]
+k_\theta(0) - k_0
+\end{bmatrix}.
+$$
+
+Two JAX idioms appear in `residual_fn`:
+
+- it takes the **pytree** `theta` (not the module) and calls `nnx.merge` inside, so
+  it is a pure `theta → residuals` function the solver can differentiate;
+- [`jax.vmap`](https://jax.readthedocs.io/en/latest/automatic-vectorization.html)
+  vectorizes the scalar-in/scalar-out network across the whole time grid at once,
+  treating the weights as fixed — which is why `__call__` only handles one $t$.
+
+```{python}
+t_train = jnp.arange(0, TRAIN_T_MAX + 1, dtype=jnp.float64)
+t_test = jnp.arange(0, TEST_T + 1, dtype=jnp.float64)
+
+def residual_fn(theta, _batch):
+    k = nnx.merge(graphdef, theta)
+    euler = euler_step(
+        jax.vmap(k)(t_train), jax.vmap(k)(t_train + 1.0), jax.vmap(k)(t_train + 2.0)
+    )
+    ic = k(jnp.asarray(0.0)) - k_0
+    r = jnp.concatenate([euler, jnp.atleast_1d(ic)])
+    return r / jnp.sqrt(r.size)
+```
+
+The same `solve_lm` from the baseline now optimizes the weights — we just pass it
+the network residual and the pytree `theta`, then `nnx.merge` the solution back into
+a callable capital function.
+
+```{python}
+theta, train_loss = solve_lm(residual_fn, theta, N_STEPS)
+k = nnx.merge(graphdef, theta)
+print(f"network final loss: {train_loss:.3e}")
+```
+
+## Results
+
+The learned path should satisfy the Euler equation (tiny residual) inside the
+training horizon and degrade gracefully as it extrapolates. As a no-bubble check we
+evaluate the log transversality term $t\log\beta - \sigma\log c_t + \log k_{t+1}$ at
+$t = 200$. Transversality drives $\beta^t u'(c_t)\,k_{t+1} \to 0$ as $t\to\infty$,
+i.e. this log term to $-\infty$, so at $t = 200$ a no-bubble solution should already
+sit well below zero.
+
+```{python}
+k_test = jax.vmap(k)(t_test)
+euler_train = euler_step(
+    jax.vmap(k)(t_train), jax.vmap(k)(t_train + 1.0), jax.vmap(k)(t_train + 2.0)
+)
+euler_test = euler_step(
+    k_test, jax.vmap(k)(t_test + 1.0), jax.vmap(k)(t_test + 2.0)
+)
+
+T_tvc = jnp.asarray(200.0)
+c_tvc = consumption(k(T_tvc), k(T_tvc + 1.0))
+log_tvc = T_tvc * jnp.log(beta) - sigma * jnp.log(c_tvc) + jnp.log(k(T_tvc + 1.0))
+
+print(f"mean |Euler residual|  train: {float(jnp.abs(euler_train).mean()):.3e}"
+      f"   test: {float(jnp.abs(euler_test).mean()):.3e}")
+print(f"log-TVC at t=200: {float(log_tvc):.3f}   (should be << 0)")
+```
+
+The learned capital and consumption paths track the shooting baseline closely
+inside the trained region (left of the dotted horizon) and degrade gracefully as the
+network extrapolates; the Euler residual sits on zero where the solution is
+accurate.
+
+```{python}
+idx = jnp.arange(0, TEST_T + 1)
+k_bar = k_bar_path[idx]
+c_bar = consumption(k_bar_path[idx], k_bar_path[idx + 1])
+c_test = consumption(k_test, jax.vmap(k)(t_test + 1.0))
+k_rel_error = (k_test - k_bar) / jnp.maximum(jnp.abs(k_bar), 1e-12)
+
+fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+ax_k, ax_c, ax_ke, ax_re = axes.ravel()
+ax_k.plot(t_test, k_bar, "k--", label=r"$\bar{k}(t)$ baseline")
+ax_k.plot(t_test, k_test, "C0", label=r"$k_\theta(t)$ network")
+ax_k.axvline(TRAIN_T_MAX, color="0.3", linestyle=":", label="train horizon")
+ax_k.set(xlabel="t", ylabel="capital", title="capital")
+ax_k.legend(fontsize=8)
+ax_c.plot(t_test, c_bar, "k--", label=r"$\bar{c}(t)$ baseline")
+ax_c.plot(t_test, c_test, "C0", label=r"$c_\theta(t)$ network")
+ax_c.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
+ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
+ax_c.legend(fontsize=8)
+ax_ke.plot(t_test, k_rel_error, "C0")
+ax_ke.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_ke.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
+ax_ke.set(xlabel="t", ylabel="relative capital error", title="relative capital error")
+ax_re.plot(t_test, euler_test, "C0")
+ax_re.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+ax_re.axvline(TRAIN_T_MAX, color="0.3", linestyle=":")
+ax_re.set(xlabel="t", ylabel="Euler residual", title="Euler residual")
+fig.tight_layout()
+plt.show()
+```
