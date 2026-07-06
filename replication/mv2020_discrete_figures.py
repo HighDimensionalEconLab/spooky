@@ -215,10 +215,12 @@ def fig_deterministic(case_dfs, path):
 
     plt.subplot(236, sharex=ax)
     for (label, color), df in case_dfs:
-        dev = np.abs(c_tilde[label] / c_tilde[label].mean() - 1.0)
+        dev = np.abs((c_tilde[label] - c_tilde[label].mean()) / c_tilde[label].mean())
         plt.plot(df["t"], dev, color=color, label=label)
     plt.yscale("log")
-    plt.title(r"Relative smoothing error: $|\tilde c_t/\bar{\tilde c} - 1|$")
+    plt.title(
+        r"Relative smoothing error: $|(\tilde c_t - \bar{\tilde c})/\bar{\tilde c}\,|$"
+    )
     plt.xlabel(r"Time($t$)")
 
     plt.tight_layout()

@@ -207,11 +207,11 @@ fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9, 3.6))
 for label, color, df in groups:
     ct = (df["lam"].to_numpy() * (1.0 + TAU)) ** (-1.0 / SIGMA)
     ax_l.plot(df["t"], ct, color=color, label=label)
-    ax_r.plot(df["t"], np.abs(ct / ct.mean() - 1.0), color=color, label=label)
+    ax_r.plot(df["t"], np.abs((ct - ct.mean()) / ct.mean()), color=color, label=label)
 ax_l.set(xlabel="t", ylabel=r"$\tilde{c}_t$")
 ax_l.legend(fontsize=8)
 ax_r.set_yscale("log")
-ax_r.set(xlabel="t", ylabel=r"$|\tilde{c}_t/\bar{\tilde{c}} - 1|$")
+ax_r.set(xlabel="t", ylabel=r"$|(\tilde{c}_t - \bar{\tilde{c}})/\bar{\tilde{c}}|$")
 fig.tight_layout()
 plt.show()
 ```
