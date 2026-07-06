@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import inspect
 import pathlib
 
 import jsonargparse
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
+import mv_red_2020_rbc
 from replication.utilities import dedup_legend, style
 
 CASES = [("creditor", "C0"), ("neutral", "C1"), ("debtor", "C2")]
+
+# Structural defaults off the solver signature, for the composite-consumption panel.
+SIG = inspect.signature(mv_red_2020_rbc.mv_red_2020_rbc).parameters
+BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
 
 
 def fig_stochastic(test_df, path):
@@ -133,13 +140,16 @@ def fig_stochastic_matlab(test_df, path):
 
 
 def fig_deterministic(case_dfs, path):
-    # Perfect-foresight transitions from three bond ICs, overlaid. Top: capital and
-    # bonds. Bottom: the absolute Euler residual of the matching equation under each
-    # path (capital equation below capital, bond equation below bonds), log-scale and
-    # y-synced. x-axis is t throughout.
-    style((10, 7))
+    # Perfect-foresight transitions from three bond ICs, overlaid. Columns 1-2:
+    # capital and bonds (top) with the absolute Euler residual of the matching
+    # equation below each (log-scale, y-synced). Column 3: the GHH composite
+    # consumption c_tilde = (lam (1+tau))^(-1/sigma) -- exactly constant under
+    # beta R = 1 -- with the cross-IC level gaps annotated against the annuity
+    # formula (top), and its absolute deviation from the path mean below
+    # (log-scale). x-axis is t throughout.
+    style((13, 7))
 
-    ax = plt.subplot(221)
+    ax = plt.subplot(231)
     for (label, color), df in case_dfs:
         plt.plot(df["t"], df["k"], color=color, label=label)
     plt.title(r"Capital: $k_t$")
@@ -154,23 +164,61 @@ def fig_deterministic(case_dfs, path):
         color="0.3",
     )
 
-    ax_b = plt.subplot(222, sharex=ax)
+    ax_b = plt.subplot(232, sharex=ax)
     for (label, color), df in case_dfs:
         plt.plot(df["t"], df["b"], color=color, label=label)
     plt.title(r"Bonds: $b_t$")
     dedup_legend(ax_b)
 
-    ax_e = plt.subplot(223, sharex=ax)
+    plt.subplot(233, sharex=ax)
+    c_tilde, b0 = {}, {}
+    for (label, color), df in case_dfs:
+        c_tilde[label] = (df["lam"].to_numpy() * (1.0 + TAU)) ** (-1.0 / SIGMA)
+        b0[label] = float(df["b"].iloc[0])
+        plt.plot(df["t"], c_tilde[label], color=color, label=label)
+    plt.title(r"Composite consumption: $\tilde c_t$")
+    # Annotate the gap between adjacent IC levels against the annuity formula:
+    # extra initial wealth is consumed as annuity interest, (1-beta) db_0 / (1+tau).
+    t_end = float(case_dfs[0][1]["t"].max())
+    for hi, lo in [("creditor", "neutral"), ("neutral", "debtor")]:
+        y_hi, y_lo = c_tilde[hi][-1], c_tilde[lo][-1]
+        plt.annotate(
+            "",
+            xy=(t_end, y_hi),
+            xytext=(t_end, y_lo),
+            arrowprops=dict(arrowstyle="<->", color="0.35", lw=0.9),
+        )
+        theory = (1.0 - BETA) * (b0[hi] - b0[lo]) / (1.0 + TAU)
+        plt.text(
+            t_end - 1.5,
+            0.5 * (y_hi + y_lo),
+            f"$\\Delta = {y_hi - y_lo:.3f}$\n"
+            f"theory $(1-\\beta)\\Delta b_0/(1+\\tau) = {theory:.3f}$",
+            ha="right",
+            va="center",
+            fontsize=8,
+            color="0.3",
+        )
+
+    ax_e = plt.subplot(234, sharex=ax)
     for (label, color), df in case_dfs:
         plt.plot(df["t"], df["euler_k"].abs(), color=color, label=label)
     plt.yscale("log")
     plt.title(r"Abs. capital Euler residual")
     plt.xlabel(r"Time($t$)")
-    plt.subplot(224, sharex=ax, sharey=ax_e)
+    plt.subplot(235, sharex=ax, sharey=ax_e)
     for (label, color), df in case_dfs:
         plt.plot(df["t"], df["euler_b"].abs(), color=color, label=label)
     plt.yscale("log")
     plt.title(r"Abs. bond Euler residual")
+    plt.xlabel(r"Time($t$)")
+
+    plt.subplot(236, sharex=ax)
+    for (label, color), df in case_dfs:
+        dev = np.abs(c_tilde[label] - c_tilde[label].mean())
+        plt.plot(df["t"], dev, color=color, label=label)
+    plt.yscale("log")
+    plt.title(r"Smoothing error: $|\tilde c_t - \bar{\tilde c}\,|$")
     plt.xlabel(r"Time($t$)")
 
     plt.tight_layout()
