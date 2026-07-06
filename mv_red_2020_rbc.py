@@ -588,6 +588,17 @@ def mv_red_2020_rbc(
         states = np.zeros((1, 3))
         transition = np.ones((1, 1))
         exo_scale = np.ones(3)  # the shock input is always zero
+        # Every sampled path is the same zero-shock trajectory, so one of each suffices.
+        if verbose:
+            print("deterministic: setting all number of trajectories to 1")
+        data_set = replace(
+            data_set,
+            num_train_trajectories=1,
+            num_val_trajectories=1,
+            num_train_tvc_trajectories=1,
+            num_val_tvc_trajectories=1,
+            num_test_trajectories=1,
+        )
     else:
         states = np.asarray(shock_states)
         transition = np.asarray(transition_matrix)
@@ -714,11 +725,19 @@ def mv_red_2020_rbc(
         r = jnp.concatenate([euler_b, euler_k])
         T = tvc_exo.shape[1] - 1
         _, final = simulate(tvc_state_0, p.states[tvc_exo[:, 1:]], policy, p)
+        # Terminal lambda_T / q_T on the binding TVC path, so the closed forms
+        # log_b_tvc = T*log(beta) + log(lambda_T) + log|b_T| and
+        # log_k_tvc = T*log(beta) + log(lambda_T) + log(q_T) + log(k_{T+1}) can be reconstructed
+        # from the reported scalars (a single terminal state in the deterministic limit).
+        lb, lk = log_b_tvc(T, final, policy, p), log_k_tvc(T, final, policy, p)
+        policy_final = jax.vmap(policy)(final)
         return {
             "euler_mse": jnp.mean(r**2),
             "euler_mean_abs": jnp.mean(jnp.abs(r)),
-            "log_b_tvc": jnp.max(log_b_tvc(T, final, policy, p)),
-            "log_k_tvc": jnp.max(log_k_tvc(T, final, policy, p)),
+            "log_b_tvc": jnp.max(lb),
+            "log_k_tvc": jnp.max(lk),
+            "tvc_lam_T": policy_final[jnp.argmax(lb), 1],
+            "tvc_q_T": policy_final[jnp.argmax(lk), 0],
         }
 
     def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
@@ -785,7 +804,15 @@ def mv_red_2020_rbc(
         start_time = time.perf_counter()
         stopping_reason = "max_epochs"
         val_metrics = dict.fromkeys(
-            ["euler_mse", "euler_mean_abs", "log_b_tvc", "log_k_tvc"], np.nan
+            [
+                "euler_mse",
+                "euler_mean_abs",
+                "log_b_tvc",
+                "log_k_tvc",
+                "tvc_lam_T",
+                "tvc_q_T",
+            ],
+            np.nan,
         )
         train_loss = np.nan
         epoch = -1
@@ -897,6 +924,34 @@ def mv_red_2020_rbc(
         "total_params": int(ravel_pytree(nnx.state(policy, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
     }
+
+    # Deterministic summary statistics on the (single) test trajectory: terminal bond/capital at
+    # the test horizon, terminal GHH composite consumption c_tilde = (lam (1+tau))^(-1/sigma), and
+    # the variance of c_tilde_t over the test path (consumption smoothing: exactly 0 under beta R = 1).
+    if deterministic:
+        c_tilde = (test_df["lam"].to_numpy() * (1.0 + tau)) ** (-1.0 / sigma)
+        last = test_df.iloc[-1]
+        state_T = jnp.concatenate(
+            [jnp.array([last["k_next"], last["b_next"]]), p.states[0]]
+        )
+        lam_T_test = float(policy(state_T)[1])
+        results.update(
+            b_T=float(last["b_next"]),
+            k_T=float(last["k_next"]),
+            c_tilde_T=(lam_T_test * (1.0 + tau)) ** (-1.0 / sigma),
+            c_tilde_var=float(c_tilde.var()),
+            # Theoretical annuity gap c_tilde_T(b_0) - c_tilde_T(0). Two deterministic solutions
+            # differing only in b_0 share the whole production side, so the bond budget
+            # b' = R(b + ... - (1+tau)c) admits a constant bond gap Delta b_t = Delta b_0 iff
+            # (1+tau) Delta c = ((R-1)/R) Delta b_0 = (1-beta) Delta b_0 (exact: beta R = 1) --
+            # consume the annuity interest on the extra wealth and roll the principal forever.
+            c_tilde_annuity_diff=(1.0 - beta) * b_0 / (1.0 + tau),
+            # Terminal lambda_T / q_T on the binding TVC path (reconstruct the log-TVC closed
+            # forms); deterministic-only, since the stochastic max-in-log TVCs can bind on
+            # different paths, leaving no single terminal state to report.
+            tvc_lam_T=test_metrics["tvc_lam_T"],
+            tvc_q_T=test_metrics["tvc_q_T"],
+        )
 
     # The reference solved the stochastic chain, so the comparison is only meaningful there.
     if matlab_reference_file and not deterministic:
