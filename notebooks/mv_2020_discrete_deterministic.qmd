@@ -198,20 +198,20 @@ pd.DataFrame({label: {k: det_results[label][k] for k in keys} for label, _ in CA
 
 The composite $\tilde c_t = (\lambda_t (1+\tau))^{-1/\sigma}$ along each test
 path: three flat lines whose levels rank by initial wealth (left), and the
-absolute deviation from each path's mean on a log scale (right) — the deviations
-sit at the solver's accuracy floor rather than showing any drift or transition
-dynamics:
+relative deviation from each path's mean on a log scale (right) — the deviations
+sit at the solver's accuracy floor (order $10^{-8}$, i.e. millionths of a
+percent) rather than showing any drift or transition dynamics:
 
 ```{python}
 fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9, 3.6))
 for label, color, df in groups:
     ct = (df["lam"].to_numpy() * (1.0 + TAU)) ** (-1.0 / SIGMA)
     ax_l.plot(df["t"], ct, color=color, label=label)
-    ax_r.plot(df["t"], np.abs(ct - ct.mean()), color=color, label=label)
+    ax_r.plot(df["t"], np.abs(ct / ct.mean() - 1.0), color=color, label=label)
 ax_l.set(xlabel="t", ylabel=r"$\tilde{c}_t$")
 ax_l.legend(fontsize=8)
 ax_r.set_yscale("log")
-ax_r.set(xlabel="t", ylabel=r"$|\tilde{c}_t - \bar{\tilde{c}}|$")
+ax_r.set(xlabel="t", ylabel=r"$|\tilde{c}_t/\bar{\tilde{c}} - 1|$")
 fig.tight_layout()
 plt.show()
 ```

@@ -145,7 +145,7 @@ def fig_deterministic(case_dfs, path):
     # equation below each (log-scale, y-synced). Column 3: the GHH composite
     # consumption c_tilde = (lam (1+tau))^(-1/sigma) -- exactly constant under
     # beta R = 1 -- with the cross-IC level gaps annotated against the annuity
-    # formula (top), and its absolute deviation from the path mean below
+    # formula (top), and its relative deviation from the path mean below
     # (log-scale). x-axis is t throughout.
     style((13, 7))
 
@@ -215,10 +215,10 @@ def fig_deterministic(case_dfs, path):
 
     plt.subplot(236, sharex=ax)
     for (label, color), df in case_dfs:
-        dev = np.abs(c_tilde[label] - c_tilde[label].mean())
+        dev = np.abs(c_tilde[label] / c_tilde[label].mean() - 1.0)
         plt.plot(df["t"], dev, color=color, label=label)
     plt.yscale("log")
-    plt.title(r"Smoothing error: $|\tilde c_t - \bar{\tilde c}\,|$")
+    plt.title(r"Relative smoothing error: $|\tilde c_t/\bar{\tilde c} - 1|$")
     plt.xlabel(r"Time($t$)")
 
     plt.tight_layout()
