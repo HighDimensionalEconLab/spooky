@@ -1,0 +1,237 @@
+---
+title: MV (RED 2020) RBC — Deterministic Perfect Foresight
+---
+
+This notebook is a thin front-end over the top-level
+[`mv_red_2020_rbc.py`](../mv_red_2020_rbc.py) solver run in its
+**perfect-foresight limit** (`deterministic=True`), where the discrete shock
+chain collapses to a single zero-shock successor with probability one. Dropping
+the uncertainty makes the solution theoretically verifiable on the test horizon:
+with $\beta R = 1$ the bond Euler equation forces the marginal utility of wealth
+to be *exactly* constant, so the GHH composite consumption must be perfectly
+smoothed, and across bond initial conditions the smoothed levels must differ by
+an exact annuity formula. The notebook solves from three bond initial conditions
+and checks both predictions numerically.
+
+## Setup
+
+```{python}
+import sys
+import inspect
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent)) # repo-root solver modules live one level up.
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from mv_red_2020_rbc import mv_red_2020_rbc
+
+# Structural defaults off the solver signature, used in the checks below.
+SIG = inspect.signature(mv_red_2020_rbc).parameters
+BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
+```
+
+One plot helper: `plot_grid` lays a list of panels out in a near-square grid,
+overlaying the (single) deterministic path of each case, with an optional dashed
+reference line per panel.
+
+```{python}
+def plot_grid(groups, panels, title=None):
+    n = len(panels)
+    ncols = int(np.ceil(np.sqrt(n)))
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols, 3.4 * nrows), squeeze=False)
+    flat = axes.ravel()
+    for ax, panel in zip(flat, panels):
+        for label, color, df in groups:
+            g = df.sort_values("t")
+            ax.plot(g["t"], g[panel["col"]], color=color, label=label)
+        if panel.get("hline") is not None:
+            ax.axhline(panel["hline"], color="k", linestyle="--", linewidth=1.0, alpha=0.7)
+        ax.set(xlabel="t", ylabel=panel.get("label", panel["col"]))
+    flat[0].legend(fontsize=8)
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+```
+
+## The deterministic limit
+
+The solver's state is $(k_t, b_t, \varepsilon_t)$ — capital, net foreign bonds,
+and the exogenous log-deviations of TFP, the world gross interest rate, and the
+import price — and the policy network maps the state to the Tobin's $q_t$ and
+the marginal utility of wealth $\lambda_t$; the full allocation is closed form
+given $(q_t, \lambda_t)$. With `deterministic=True` the shocks are pinned at
+their anchors, so in particular the gross rate is $R_t = \bar R = 1/\beta$
+forever.
+
+**Constant marginal utility.** The bond Euler equation is
+
+$$
+\lambda_t = \beta R \, \mathbb{E}_t\left[\lambda_{t+1}\right],
+$$
+
+and in the perfect-foresight limit the expectation is over a single successor,
+so with $\beta R = 1$ it degenerates to $\lambda_{t+1} = \lambda_t$ exactly: the
+marginal utility of wealth is constant along the whole path.
+
+**Consumption smoothing is smoothing of the GHH composite.** Preferences are GHH,
+
+$$
+u(c, L) = \frac{\left(c - L^{\omega}/\omega\right)^{1-\sigma} - 1}{1-\sigma},
+$$
+
+so the consumption first-order condition $\lambda (1+\tau) = (c - L^{\omega}/\omega)^{-\sigma}$
+inverts to
+
+$$
+\tilde c_t \equiv c_t - \frac{L_t^{\omega}}{\omega} = \left(\lambda_t (1+\tau)\right)^{-1/\sigma}.
+$$
+
+A constant $\lambda_t$ therefore makes the *composite* $\tilde c_t$ exactly
+constant — this is precisely what "consumption smoothing" means here. Raw
+consumption $c_t$ legitimately rises along the capital transition: labor $L_t$
+grows with $k_t$, and the GHH offset $L_t^{\omega}/\omega$ grows with it, so
+$c_t = \tilde c + L_t^{\omega}/\omega$ inherits the transition dynamics even
+though the composite is flat.
+
+**Unit-root bonds and transversality.** With $\beta R = 1$ *any* constant
+$\lambda$ satisfies the bond Euler equation, so the bond level carries a unit
+root and the long-run bond position is history-dependent: different $b_0$ settle
+on permanently different levels rather than reverting to a common steady state.
+The Euler equations alone leave a one-parameter family of solutions; the solver
+selects the saddle path by enforcing the discounted bond transversality condition
+$\beta^T \lambda_T |b_T| \to 0$ during training and reporting both exact TVC
+residuals (max-in-log) at test time,
+
+$$
+\texttt{log\_b\_tvc} = T \log \beta + \log \lambda_T + \log |b_T|, \qquad
+\texttt{log\_k\_tvc} = T \log \beta + \log \lambda_T + \log q_T + \log k_{T+1},
+$$
+
+along with the terminal $\lambda_T$ and $q_T$ (`tvc_lam_T`, `tvc_q_T`) that let
+the closed forms be reconstructed from the summary scalars.
+
+**The annuity formula.** Two deterministic solutions that differ *only* in $b_0$
+share the entire production side of the model — capital, labor, imported inputs,
+output, and investment are all bond-independent. Differencing the bond budget
+$b_{t+1} = R\left(b_t + [\text{production-side terms}] - (1+\tau) c_t\right)$
+between the two solutions leaves
+
+$$
+\Delta b_{t+1} = R \left(\Delta b_t - (1+\tau) \Delta c_t\right),
+$$
+
+and a constant bond gap $\Delta b_t = \Delta b_0$ requires
+
+$$
+(1+\tau) \Delta \tilde c = \frac{R - 1}{R} \Delta b_0 = (1-\beta) \Delta b_0
+\quad\Longrightarrow\quad
+\tilde c(b_0) - \tilde c(0) = \frac{(1-\beta)\, b_0}{1+\tau},
+$$
+
+exact under $\beta R = 1$: the household consumes the annuity interest on the
+extra initial wealth and rolls the principal forever. With the paper's
+parameters the slope is $(1-\beta)/(1+\tau) \approx 0.06846$ units of composite
+consumption per unit of initial bonds.
+
+```{python}
+print(f"annuity slope (1 - beta)/(1 + tau) = {(1 - BETA) / (1 + TAU):.6f}")
+```
+
+## Three bond initial conditions
+
+Solve from a neutral ($b_0 = 0$), debtor ($b_0 = -120$), and creditor
+($b_0 = 400$) initial position. Each solve is a full training run from scratch
+(the deterministic case needs only one trajectory per data group, which the
+solver sets automatically).
+
+```{python}
+CASES = [("neutral", 0.0), ("debtor", -120.0), ("creditor", 400.0)]
+COLORS = {"neutral": "C0", "debtor": "C1", "creditor": "C2"}
+
+groups = []
+det_results = {}
+for label, b0 in CASES:
+    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, verbose=False)
+    det_results[label] = res
+    groups.append((label, COLORS[label], ext["test_df"]))
+k_ss = det_results["neutral"]["k_ss"]
+mpk_ss = det_results["neutral"]["mpk_ss"]
+```
+
+The three cases overlaid, one panel per variable. Capital and the marginal
+product of capital converge to the common steady state (dashed) regardless of
+the bond position; the bond paths settle at IC-dependent long-run levels (the
+unit root); raw consumption rises along the capital transition and its *level*
+ranks by initial wealth:
+
+```{python}
+panels = [
+    {"col": "k", "label": "k", "hline": k_ss},
+    {"col": "b", "label": "b"},
+    {"col": "c", "label": "c"},
+    {"col": "mpk", "label": "MPK", "hline": mpk_ss},
+]
+plot_grid(groups, panels, "Deterministic transitions — bond initial conditions")
+plt.show()
+```
+
+The summary statistics, including the deterministic-only extras: terminal bond
+and capital at the test horizon ($b_T$, $k_T$), the terminal composite
+$\tilde c_T$ and its path variance (exactly zero in theory), the analytic
+annuity gap, the exact TVC residuals, and the terminal $\lambda_T$, $q_T$ on
+the binding TVC path:
+
+```{python}
+keys = ["b_0", "k_ss", "b_T", "k_T", "c_tilde_T", "c_tilde_var",
+        "c_tilde_annuity_diff", "test_euler_mse", "log_b_tvc", "log_k_tvc",
+        "tvc_lam_T", "tvc_q_T"]
+pd.DataFrame({label: {k: det_results[label][k] for k in keys} for label, _ in CASES})
+```
+
+## Consumption smoothing
+
+The composite $\tilde c_t = (\lambda_t (1+\tau))^{-1/\sigma}$ along each test
+path: three flat lines whose levels rank by initial wealth (left), and the
+absolute deviation from each path's mean on a log scale (right) — the deviations
+sit at the solver's accuracy floor rather than showing any drift or transition
+dynamics:
+
+```{python}
+fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9, 3.6))
+for label, color, df in groups:
+    ct = (df["lam"].to_numpy() * (1.0 + TAU)) ** (-1.0 / SIGMA)
+    ax_l.plot(df["t"], ct, color=color, label=label)
+    ax_r.plot(df["t"], np.abs(ct - ct.mean()), color=color, label=label)
+ax_l.set(xlabel="t", ylabel=r"$\tilde{c}_t$")
+ax_l.legend(fontsize=8)
+ax_r.set_yscale("log")
+ax_r.set(xlabel="t", ylabel=r"$|\tilde{c}_t - \bar{\tilde{c}}|$")
+fig.tight_layout()
+plt.show()
+```
+
+Finally, the annuity formula: the measured terminal gap
+$\tilde c_T(b_0) - \tilde c_T(0)$ for each case against the analytic
+$(1-\beta) b_0 / (1+\tau)$. The two agree to roughly the solver's test Euler
+accuracy:
+
+```{python}
+neutral_ct = det_results["neutral"]["c_tilde_T"]
+rows = {}
+for label, b0 in CASES:
+    res = det_results[label]
+    rows[label] = {
+        "b_0": b0,
+        "c_tilde_T": res["c_tilde_T"],
+        "measured gap": res["c_tilde_T"] - neutral_ct,
+        "analytic gap": res["c_tilde_annuity_diff"],
+        "error": res["c_tilde_T"] - neutral_ct - res["c_tilde_annuity_diff"],
+    }
+pd.DataFrame(rows).T
+```

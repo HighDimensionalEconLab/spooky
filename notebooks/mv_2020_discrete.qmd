@@ -5,9 +5,9 @@ title: MV (RED 2020) RBC — Discrete
 This notebook is a self-contained front-end over the top-level
 [`mv_red_2020_rbc.py`](../mv_red_2020_rbc.py) solver — the discrete Markov-chain
 Mendoza–Villalvazo (RED 2020) small open economy RBC. It runs the **stochastic
-chain** solve (a fan of test trajectories driven by the discrete shock chain) and
-a set of **deterministic** perfect-foresight baselines from different bond initial
-conditions.
+chain** solve (a fan of test trajectories driven by the discrete shock chain);
+the **deterministic** perfect-foresight baselines have their own companion
+notebook, [`mv_2020_discrete_deterministic.qmd`](mv_2020_discrete_deterministic.qmd).
 
 ## Setup
 
@@ -169,43 +169,7 @@ training_video(extras["trajectories"], economic + shocks, "Stochastic chain")
 
 ## Deterministic baselines
 
-With `deterministic=True` the chain collapses to a single zero-shock successor
-(perfect foresight). Because $\beta R = 1$, net foreign assets carry a unit root,
-so the bond path is history-dependent: three different bond initial conditions —
-neutral, debtor, creditor — settle on different long-run levels even though
-capital and MPK share the same steady state.
-
-```{python}
-CASES = [("neutral", 0.0), ("debtor", -120.0), ("creditor", 400.0)]
-COLORS = {"neutral": "C0", "debtor": "C1", "creditor": "C2"}
-
-det_groups = []
-det_results = {}
-for label, b0 in CASES:
-    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, verbose=False)
-    det_results[label] = res
-    det_groups.append((label, COLORS[label], ext["test_df"]))
-k_ss = det_results["neutral"]["k_ss"]
-mpk_ss = det_results["neutral"]["mpk_ss"]
-```
-
-The three cases overlaid, one panel per variable. Capital and MPK converge to the
-common steady state; the bond paths diverge by initial condition:
-
-```{python}
-det_panels = [
-    {"col": "k", "label": "k", "hline": k_ss},
-    {"col": "b", "label": "b"},
-    {"col": "c", "label": "c"},
-    {"col": "mpk", "label": "MPK", "hline": mpk_ss},
-]
-plot_grid(det_groups, det_panels, "Deterministic baselines — bond initial conditions")
-plt.show()
-```
-
-A side-by-side of the three runs:
-
-```{python}
-keys = ["k_0", "b_0", "k_ss", "mpk_ss", "test_euler_mean_abs", "solution_accepted"]
-pd.DataFrame({label: {k: det_results[label][k] for k in keys} for label, _ in CASES})
-```
+The perfect-foresight (`deterministic=True`) baselines — exact consumption
+smoothing of the GHH composite, the annuity formula across bond initial
+conditions, and the transversality saddle-path checks — live in the companion
+notebook [`mv_2020_discrete_deterministic.qmd`](mv_2020_discrete_deterministic.qmd).
