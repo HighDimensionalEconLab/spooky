@@ -20,6 +20,7 @@ Around each `<driver>` the repo follows these file patterns (present where appli
 - `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
 - `notebooks/<driver>..ipynb` — driver notebook that calls the core solver, which can be used for interactive analysis and debugging.
 - `notebooks/<driver>_annotated.ipynb` — self-contained, pedagogical version with the algorithm inlined next to the math.
+- `notebooks/<driver>_deterministic.ipynb` — companion notebook for the deterministic (perfect-foresight) baselines and their analytic checks.
 - `notebooks/<driver>_minimal.py` — minimal, un-annotated Python scripts.
 
 `generate_all_results.sh` runs every replication driver then every figure script (see [Full replication](#full-replication)).
@@ -92,9 +93,10 @@ The notebooks can be used by either:
 - The built-in [VS Code Jupyter support](https://marketplace.visualstudio.com/items?itemName=ms-toolsai.jupyter) extension.  Just ensure you have built the environment (e.g., `uv sync`) and then choose the `.venv` Python kernel; or
 - Or run a JupyterLab server in the venv with `uv run jupyter lab` or activate the venv and run `jupyter lab` directly.
 
-Two variations per `<driver>` (in `notebooks/`, present where applicable):
+Variations per `<driver>` (in `notebooks/`, present where applicable):
 - **Driver** `<driver>..ipynb` — thin notebook that imports and calls the top-level solver module.
 - **Annotated** `<driver>_annotated..ipynb` — self-contained version with the algorithm inlined and exposition on each step.
+- **Deterministic** `<driver>_deterministic..ipynb` — companion for the perfect-foresight baselines with their analytic verification (consumption smoothing, annuity formula).
 
 ## Optimization
 The default optimizer is the classic NLLS algorithm [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm), which mixes [Gauss–Newton](https://en.wikipedia.org/wiki/Gauss–Newton_algorithm) with gradient descent. Since the underdetermined system is typically fat rather than tall, the ideal algorithm solves the dual form using gram matrices. See the package [`nlls-gram`](https://pypi.org/project/nlls-gram/) for details.

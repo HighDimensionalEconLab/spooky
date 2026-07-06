@@ -28,6 +28,8 @@ or may not exist for a particular driver:
 - `notebooks/<driver>.qmd` — source for `notebooks/<driver>.ipynb`.
 - `notebooks/<driver>_annotated.qmd` — self-contained, pedagogical version that inlines
   the model, hypothesis class, and optimizer next to the math.
+- `notebooks/<driver>_deterministic.qmd` — companion notebook for the deterministic
+  (perfect-foresight) baselines and their analytic checks.
 - `notebooks/<driver>_minimal.py` — minimal, un-annotated Python version of the core
   solver (no engineering / CLI scaffolding).
 
