@@ -34,7 +34,7 @@ paper's `tex_parameter_map.csv`). Selection and rounding to copy/paste form happ
 there and only there; never recompute or re-round a paper number downstream, and keep
 it selective — only values the paper text actually cites (add a number here when the
 paper needs it). Cross-seed statistics are medians (key suffix `_median`); error
-magnitudes below 0.1 are LaTeX math-mode strings like `1.11 \times 10^{-4}` — the
+magnitudes below 0.001 are LaTeX math-mode strings like `1.11 \times 10^{-4}` — the
 `sci()` helper is the single place that format is decided.
 
 Values are copy/pasted into the paper manually. Each pasted value in the LaTeX source

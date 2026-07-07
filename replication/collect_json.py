@@ -32,12 +32,12 @@ def sig(x, n=3):
     return round(float(x), n - 1 - math.floor(math.log10(abs(x))))
 
 
-# Error magnitudes below 0.1 as a LaTeX-ready string, e.g. "1.11 \times 10^{-4}" for
+# Error magnitudes below 0.001 as a LaTeX-ready string, e.g. "1.11 \times 10^{-4}" for
 # math mode; larger values stay plain rounded numbers. This is the single place that
 # decides how the paper renders scientific notation -- swap the format string here.
 def sci(x, n=3):
     x = sig(x, n)
-    if x is None or x == 0 or abs(x) >= 0.1:
+    if x is None or x == 0 or abs(x) >= 0.001:
         return x
     exp = math.floor(math.log10(abs(x)))
     mantissa = round(x / 10**exp, n - 1)
@@ -120,6 +120,12 @@ def machine_info():
         )
     except (AttributeError, ValueError, OSError):
         pass
+    # Copy/pasteable one-liner, e.g. "Apple M4 Max with 16 CPUs and 64 GB of RAM".
+    summary = info.get("processor", f"{info['system']} {info['machine']}")
+    summary += f" with {info['cpu_count']} CPUs"
+    if "ram_gb" in info:
+        summary += f" and {info['ram_gb']} GB of RAM"
+    info["summary"] = summary
     return info
 
 
@@ -612,7 +618,7 @@ def collect(output_dir: str = ".results"):
                     "selected and rounded to copy/paste form here "
                     "(replication/collect_json.py) and must never be recomputed or "
                     "re-rounded downstream. Cross-seed statistics are medians "
-                    "(suffix _median); error magnitudes below 0.1 are LaTeX "
+                    "(suffix _median); error magnitudes below 0.001 are LaTeX "
                     "math-mode strings from sci()."
                 ),
                 "generated": datetime.datetime.now()
