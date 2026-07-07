@@ -6,6 +6,7 @@ import jsonargparse
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.legend_handler import HandlerTuple
 
 from replication.utilities import (
     QUANTILES,
@@ -17,7 +18,7 @@ from replication.utilities import (
     zoom_inset,
 )
 
-PRICE_TITLE = r"Prices: $\hat{p}(t)$"
+PRICE_TITLE = r"Prices: $p_\theta(t)$"
 ERROR_TITLE = r"Relative errors: $\varepsilon_p(t)$"
 
 
@@ -31,32 +32,35 @@ def fig_single_run(test_df, train_T, path):
     p_t, p_f, err = df["p_t"], df["p_f"], df["p_rel_error"]
     style()
     ax = plt.subplot(121)
+    plt.plot(p_t.values, "black", label=r"$p_\theta(t)$")
     plt.plot(p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
-    plt.plot(p_t.values, "black", label=r"$\hat{p}(t)$")
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
     plt.ylim([0.9 * min(p_f.min(), p_t.min()), 1.1 * max(p_f.max(), p_t.max())])
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
     plt.title(PRICE_TITLE)
     plt.xlabel(r"Time($t$)")
-    plt.subplot(122, sharex=ax)
-    plt.plot(df["t"].values, err.values, "black")
+    ax2 = plt.subplot(122, sharex=ax)
+    plt.plot(df["t"].values, err.values, "black", label=r"$\varepsilon_p(t)$")
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
+    dedup_legend(ax2, prop={"size": plt.rcParams["font.size"]})
     plt.title(ERROR_TITLE)
     plt.xlabel(r"Time($t$)")
     plt.tight_layout()
-    p_f_t = p_f.reset_index(drop=True)
-    zoom_inset(
-        ax,
-        train_T + 13,
-        train_T + 18,
-        p_f_t,
-        [
-            (p_f_t, dict(color="black", linestyle="dashed")),
-            (p_t.reset_index(drop=True), dict(color="black")),
-        ],
-        width_frac=0.007,
-        bbox=(0.5, 0.7, -0.3, 0.3),
-    )
+    # Line-only zoom (single seed, no band); styled like band_zoom's insets.
+    x0, x1 = train_T + 13, train_T + 18
+    t = df["t"].values
+    win = (t >= x0) & (t <= x1)
+    axins = ax.inset_axes([0.7, 0.09, 0.26, 0.2])
+    axins.plot(t[win], p_t.values[win], "black")
+    axins.plot(t[win], p_f.values[win], "black", linestyle="dashed")
+    lo = min(p_t.values[win].min(), p_f.values[win].min())
+    hi = max(p_t.values[win].max(), p_f.values[win].max())
+    pad = 0.25 * (hi - lo)
+    axins.set_xlim(x0, x1)
+    axins.set_ylim(lo - pad, hi + pad)
+    axins.tick_params(labelsize=8)
+    axins.tick_params(axis="y", which="both", left=False, labelleft=False)
+    ax.indicate_inset_zoom(axins, edgecolor="0.5", linestyle="--", linewidth=0.7)
     plt.savefig(path)
     plt.close()
 
@@ -68,6 +72,9 @@ def fig_fan(
     price_title=PRICE_TITLE,
     error_title=ERROR_TITLE,
     inset=None,
+    inset_bbox=(0.5, 0.7, -0.3, -0.3),
+    band_inset=None,  # (x0, x1) -> band-aware zoom (band_zoom) instead of zoom_inset
+    band_inset_rect=None,
     decomp_beta=None,
 ):
     cols = ["p_t", "p_rel_error"]
@@ -90,15 +97,17 @@ def fig_fan(
 
     style()
     ax = plt.subplot(121)
-    plt.plot(t, q["p_t"][0.5], "black", label=r"$\hat{p}(t)$")
+    plt.plot(t, q["p_t"][0.5], "black", label=r"$p_\theta(t)$: median")
     plt.plot(t, p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
-    plt.fill_between(t, q["p_t"][0.1], q["p_t"][0.9], **fan)
+    plt.fill_between(
+        t, q["p_t"][0.1], q["p_t"][0.9], label="10th--90th percentiles", **fan
+    )
     if decomp_beta is not None:
         plt.fill_between(
             t, q["p_hat_f"][0.1], q["p_hat_f"][0.9], facecolor="blue", alpha=0.15
         )
         plt.plot(
-            t, q["p_hat_f"][0.5], "blue", label=r"$\hat{p}(t)-\hat{\zeta}\beta^{-t}$"
+            t, q["p_hat_f"][0.5], "blue", label=r"$p_\theta(t)-\hat{\zeta}\beta^{-t}$"
         )
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
     mid = q["p_t"][0.5]
@@ -106,12 +115,18 @@ def fig_fan(
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
     plt.title(price_title)
     plt.xlabel(r"Time($t$)")
-    plt.subplot(122, sharex=ax)
-    plt.plot(t, q["p_rel_error"][0.5], "black")
+    ax2 = plt.subplot(122, sharex=ax)
+    plt.plot(t, q["p_rel_error"][0.5], "black", label=r"$\varepsilon_p(t)$: median")
     plt.fill_between(
-        t, q["p_rel_error"][0.1], q["p_rel_error"][0.9], facecolor="gray", alpha=0.5
+        t,
+        q["p_rel_error"][0.1],
+        q["p_rel_error"][0.9],
+        facecolor="gray",
+        alpha=0.5,
+        label="10th--90th percentiles",
     )
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
+    dedup_legend(ax2, prop={"size": plt.rcParams["font.size"]})
     plt.title(error_title)
     plt.xlabel(r"Time($t$)")
     plt.tight_layout()
@@ -126,77 +141,64 @@ def fig_fan(
                 (p_f, dict(color="black", linestyle="dashed")),
             ],
             width_frac=0.02,
-            bbox=(0.5, 0.7, -0.3, -0.3),
+            bbox=inset_bbox,
+        )
+    if band_inset is not None:
+        band_zoom(
+            ax, q, p_f, band_inset[0], band_inset[1], rect=band_inset_rect,
+            train_T=train_T,
         )
     plt.savefig(path)
     plt.close()
 
 
+# Ensemble medians + bands, Contiguous vs the two sparse training grids.
 def fig_grids(g0, grid_1, grid_2, train_T, path):
-    r0, r1, r2 = (df[df["seed"] == 0] for df in (g0, grid_1, grid_2))
-    p_f = r0["p_f"].values
-    style((10, 9))
-    ax = plt.subplot(221)
-    plt.plot(p_f, "black", linestyle="dashed", label=r"$p_f(t)$")
-    plt.plot(r0["p_t"].values, "black", label=r"$\hat{p}(t)$: Contiguous")
-    plt.plot(
-        r1["p_t"].values,
-        "lightblue",
-        label=r"$\hat{p}(t)$: $\mathcal{X}_{train}$(Grid 1)",
-    )
-    plt.plot(
-        r2["p_t"].values,
-        "blue",
-        label=r"$\hat{p}(t)$: $\mathcal{X}_{train}$(Grid 2)",
-    )
-    plt.axvline(x=train_T, color="0.0", linestyle="dashed")
-    plt.title(PRICE_TITLE)
-    plt.xlabel(r"Time($t$)")
-    dedup_legend(ax, loc="lower left", fancybox=False, framealpha=1.0)
-
-    ax2 = plt.subplot(222, sharex=ax)
-    t = r0["t"].values
-    plt.plot(
-        t, r0["p_rel_error"].values, "black", label=r"$\varepsilon_p(t)$: Contiguous"
-    )
-    plt.plot(
-        t,
-        r1["p_rel_error"].values,
-        "lightblue",
-        label=r"$\varepsilon_p(t)$: Grid 1",
-    )
-    plt.plot(t, r2["p_rel_error"].values, "blue", label=r"$\varepsilon_p(t)$: Grid 2")
-    plt.axvline(x=train_T, color="0.0", linestyle="dashed")
-    plt.title(ERROR_TITLE)
-    plt.xlabel(r"Time($t$)")
-    dedup_legend(ax2, fancybox=False, framealpha=1.0)
-
-    q0, _ = bands(g0, ["p_t", "p_rel_error"])
+    q0, p_f = bands(g0, ["p_t", "p_rel_error"])
+    q1, _ = bands(grid_1, ["p_t", "p_rel_error"])
     q2, _ = bands(grid_2, ["p_t", "p_rel_error"])
-    plt.subplot(223, sharex=ax)
-    plt.plot(p_f, "black", linestyle="dashed", label=r"$p_f(t)$")
-    plt.plot(t, q0["p_t"][0.5], "black", label=r"$\hat{p}(t)$: Contiguous")
-    plt.fill_between(t, q0["p_t"][0.1], q0["p_t"][0.9], facecolor="black", alpha=0.15)
-    plt.plot(t, q2["p_t"][0.5], "blue", label=r"$\hat{p}(t)$: Grid 2")
-    plt.fill_between(t, q2["p_t"][0.1], q2["p_t"][0.9], facecolor="blue", alpha=0.15)
-    plt.axvline(x=train_T, color="0.0", linestyle="dashed")
-    plt.title(PRICE_TITLE)
-    plt.xlabel(r"Time($t$)")
+    t = p_f.index.values
+    style()
+    grids = [(q0, "black", 0.15), (q1, "cornflowerblue", 0.2), (q2, "blue", 0.15)]
+    grid_names = ["Contiguous", "Grid 1", "Grid 2"]
 
-    plt.subplot(224, sharex=ax)
-    plt.plot(
-        t, q0["p_rel_error"][0.5], "black", label=r"$\varepsilon_p(t)$: Contiguous"
+    # Combined legend keys (band patch + median line per grid): one entry stands for
+    # the whole ensemble, so neither "median" nor separate band entries are needed.
+    def ensemble_panel(col):
+        handles = []
+        for qi, color, alpha in grids:
+            (line,) = plt.plot(t, qi[col][0.5], color)
+            band = plt.fill_between(
+                t, qi[col][0.1], qi[col][0.9], facecolor=color, alpha=alpha
+            )
+            handles.append((band, line))
+        plt.axvline(x=train_T, color="0.0", linestyle="dashed")
+        plt.xlabel(r"Time($t$)")
+        return handles
+
+    ax = plt.subplot(121)
+    (pf_line,) = plt.plot(t, p_f.values, "black", linestyle="dashed")
+    handles = ensemble_panel("p_t")
+    plt.title(PRICE_TITLE)
+    ax.legend(
+        [pf_line] + handles,
+        [r"$p_f(t)$"] + [rf"$p_\theta(t)$: {name}" for name in grid_names],
+        handler_map={tuple: HandlerTuple(ndivide=None)},
+        loc="lower right",
+        fancybox=False,
+        framealpha=1.0,
     )
-    plt.fill_between(
-        t, q0["p_rel_error"][0.1], q0["p_rel_error"][0.9], facecolor="black", alpha=0.15
-    )
-    plt.plot(t, q2["p_rel_error"][0.5], "blue", label=r"$\varepsilon_p(t)$: Grid 2")
-    plt.fill_between(
-        t, q2["p_rel_error"][0.1], q2["p_rel_error"][0.9], facecolor="blue", alpha=0.15
-    )
-    plt.axvline(x=train_T, color="0.0", linestyle="dashed")
+
+    ax2 = plt.subplot(122, sharex=ax)
+    handles = ensemble_panel("p_rel_error")
     plt.title(ERROR_TITLE)
-    plt.xlabel(r"Time($t$)")
+    ax2.legend(
+        handles,
+        [rf"$\varepsilon_p(t)$: {name}" for name in grid_names],
+        handler_map={tuple: HandlerTuple(ndivide=None)},
+        fancybox=False,
+        framealpha=1.0,
+    )
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
@@ -204,10 +206,22 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
 
 def fan_panel(t, q, p_f, train_T, title, prices):
     col = "p_t" if prices else "p_rel_error"
-    plt.plot(t, q[col][0.5], "black", label=r"$\hat{p}(t)$" if prices else None)
+    plt.plot(
+        t,
+        q[col][0.5],
+        "black",
+        label=r"$p_\theta(t)$: median" if prices else r"$\varepsilon_p(t)$: median",
+    )
     if prices:
         plt.plot(t, p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
-    plt.fill_between(t, q[col][0.1], q[col][0.9], facecolor="gray", alpha=0.5)
+    plt.fill_between(
+        t,
+        q[col][0.1],
+        q[col][0.9],
+        facecolor="gray",
+        alpha=0.5,
+        label="10th--90th percentiles",
+    )
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
     if prices:
         mid = q["p_t"][0.5]
@@ -216,15 +230,35 @@ def fan_panel(t, q, p_f, train_T, title, prices):
     plt.xlabel(r"Time($t$)")
 
 
+# Band-aware zoom for the price fan panels: unlike zoom_inset, the y-limits track the
+# 10th/90th quantiles so the (very tight) ensemble band is actually visible.
+def band_zoom(ax, q, p_f, x0, x1, rect, train_T=None):
+    axins = ax.inset_axes(rect)
+    lo, hi = q["p_t"][0.1].loc[x0:x1], q["p_t"][0.9].loc[x0:x1]
+    t = lo.index.values
+    axins.plot(t, q["p_t"][0.5].loc[x0:x1], "black")
+    axins.plot(t, p_f.loc[x0:x1], "black", linestyle="dashed")
+    axins.fill_between(t, lo, hi, facecolor="gray", alpha=0.5)
+    if train_T is not None:
+        axins.axvline(x=train_T, color="0.0", linestyle="dashed")
+    pad = 0.25 * (hi.max() - lo.min())
+    axins.set_xlim(x0, x1)
+    axins.set_ylim(lo.min() - pad, hi.max() + pad)
+    axins.tick_params(labelsize=8)
+    axins.tick_params(axis="y", which="both", left=False, labelleft=False)
+    ax.indicate_inset_zoom(axins, edgecolor="0.5", linestyle="--", linewidth=0.7)
+
+
 def fig_combined(g0, train_T0, gp, train_Tp, path):
     q0, p_f0 = bands(g0, ["p_t", "p_rel_error"])
     qp, p_fp = bands(gp, ["p_t", "p_rel_error"])
     t0, tp = p_f0.index.values, p_fp.index.values
     style((10, 9))
     ax = plt.subplot(221)
-    fan_panel(t0, q0, p_f0, train_T0, r"Prices: $\hat{p}(t)$, $g=-0.1$", prices=True)
+    fan_panel(t0, q0, p_f0, train_T0, r"Prices: $p_\theta(t)$, $g=-0.1$", prices=True)
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
-    plt.subplot(222, sharex=ax)
+    band_zoom(ax, q0, p_f0, 40, 43, rect=[0.63, 0.1, 0.32, 0.26])
+    ax2 = plt.subplot(222, sharex=ax)
     fan_panel(
         t0,
         q0,
@@ -233,10 +267,14 @@ def fig_combined(g0, train_T0, gp, train_Tp, path):
         r"Relative errors: $\varepsilon_p(t)$, $g=-0.1$",
         prices=False,
     )
+    dedup_legend(ax2, prop={"size": plt.rcParams["font.size"]})
     ax3 = plt.subplot(223)
-    fan_panel(tp, qp, p_fp, train_Tp, r"Prices: $\hat{p}(t)$, $g=0.02$", prices=True)
+    fan_panel(tp, qp, p_fp, train_Tp, r"Prices: $p_\theta(t)$, $g=0.02$", prices=True)
     dedup_legend(ax3, prop={"size": plt.rcParams["font.size"]})
-    plt.subplot(224, sharex=ax3)
+    # No zoom inset here: for g=0.02 the ensemble band (~6e-4 of the price level) is two
+    # orders of magnitude thinner than the growth per period, so no window makes it
+    # visible in levels — the relative-error panel carries the dispersion instead.
+    ax4 = plt.subplot(224, sharex=ax3)
     fan_panel(
         tp,
         qp,
@@ -245,6 +283,7 @@ def fig_combined(g0, train_T0, gp, train_Tp, path):
         r"Relative errors: $\varepsilon_p(t)$, $g=0.02$",
         prices=False,
     )
+    dedup_legend(ax4, prop={"size": plt.rcParams["font.size"]})
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
@@ -274,16 +313,21 @@ def figures(output_dir: str = ".results"):
     t9, _, T9 = load("g0_t_max_9")
     fig_fan(t9, T9, path("g0_t_max_9"), decomp_beta=0.9)
     t14, _, T14 = load("g0_t_max_14")
-    fig_fan(t14, T14, path("g0_t_max_14"))
+    fig_fan(
+        t14,
+        T14,
+        path("g0_t_max_14"),
+        band_inset=(13, 15),
+        band_inset_rect=[0.68, 0.09, 0.28, 0.23],
+    )
 
     gp, gp_results, Tp = load("g_positive")
     fig_fan(
         gp,
         Tp,
         path("g_positive"),
-        price_title=r"Price: $\hat{p}(t)$",
+        price_title=r"Price: $p_\theta(t)$",
         error_title=r"Relative error: $\varepsilon_p(t)$",
-        inset=(24, 29),
     )
     fig_g_histogram(gp_results, path("g_histogram"))
     fig_g_pp_error(gp_results, path("g_pp_error"))
@@ -295,7 +339,7 @@ def figures(output_dir: str = ".results"):
         lin,
         Tl,
         path("g_positive_linear_scaling"),
-        price_title=r"Price: $\hat{p}(t)$",
+        price_title=r"Price: $p_\theta(t)$",
         error_title=r"Relative error: $\varepsilon_p(t)$",
     )
 

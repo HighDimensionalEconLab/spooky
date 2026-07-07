@@ -170,9 +170,20 @@ def fig_g_histogram(results_df, path):
     w = results_df["rescale_weight"]
     g = float(results_df["g"].iloc[0])
     style()
-    plt.hist(np.expm1(w), weights=np.ones(len(w)) / len(w), alpha=0.75)
-    plt.vlines(g, ymin=0.0, ymax=0.4, colors="red", linestyles="dashed")
+    plt.hist(
+        np.expm1(w),
+        weights=np.ones(len(w)) / len(w),
+        alpha=0.75,
+        label=r"$\hat{g}$: histogram",
+    )
+    # axvline rather than vlines: its legend handle keeps the color/style.
+    # ymax is in axes fraction, so 0.8 of the [0, 0.5] ylim reaches y=0.4.
+    plt.axvline(g, ymax=0.8, color="red", linestyle="dashed", label=r"True $g$")
     plt.ylim([0.0, 0.5])
+    plt.legend()
+    # Fewer x ticks: the default packs 7-digit labels tight enough to collide
+    # with the y-axis "0.0" at the corner.
+    plt.locator_params(axis="x", nbins=5)
     plt.title(r"$g$ approximation: $\hat{g}$")
     plt.xlabel(r"$\hat{g}$")
     plt.tight_layout()
@@ -187,9 +198,16 @@ def fig_g_pp_error(results_df, path):
     pad = 0.15 * (diff.max() - diff.min())
     xs = np.linspace(diff.min() - pad, diff.max() + pad, 300)
     style()
-    plt.plot(xs, gaussian_kde(diff)(xs), "C0", linewidth=1.8)
-    plt.axvline(0.0, color="red", linestyle="dashed")
-    plt.title(r"$g$ approximation error (kernel density)")
+    plt.plot(
+        xs,
+        gaussian_kde(diff)(xs),
+        "C0",
+        linewidth=1.8,
+        label=r"$\hat{g} - g$: density",
+    )
+    plt.axvline(0.0, color="red", linestyle="dashed", label="Zero error")
+    plt.legend()
+    plt.title(r"$g$ approximation: error density, $\hat{g} - g$")
     plt.xlabel(r"$\hat{g} - g$")
     plt.ylabel("Density")
     plt.tight_layout()
