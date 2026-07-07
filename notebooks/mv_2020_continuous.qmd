@@ -6,9 +6,12 @@ This notebook is a self-contained front-end over the top-level
 [`mv_red_2020_rbc_continuous.py`](../mv_red_2020_rbc_continuous.py) solver — the
 continuous-state Mendoza–Villalvazo (RED 2020) small open economy RBC. The
 exogenous shocks follow smooth AR(1) processes (the continuous analogue of the
-discrete chain in [`mv_2020_discrete.qmd`](mv_2020_discrete.qmd)). It runs the
-default solve, plots the test fan of economic variables and the smooth shock
-paths, and records a short training video.
+discrete chain in [`mv_2020_discrete.qmd`](mv_2020_discrete.qmd)), and the
+policy network chooses next period's stocks $(k_{t+1}, b_{t+1})$ directly, a
+functional form that fulfills the bond transversality condition automatically,
+so training needs only the Euler residuals. It runs the default solve, plots the
+test fan of economic variables and the smooth shock paths, and records a short
+training video.
 
 ## Setup
 
