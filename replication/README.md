@@ -29,9 +29,23 @@ Models: `asset_pricing_sequential`, `growth_sequential`, `growth_recursive`,
 ```
 
 The final step runs `collect_json.py`, which writes `.results/all_results.json` — the
-**authoritative source for every number embedded in the paper**. Selection and rounding
-to copy/paste significant digits happen there and only there; never recompute or
-re-round a paper number downstream.
+**authoritative source for every number embedded in the paper** (the successor of the
+paper's `tex_parameter_map.csv`). Selection and rounding to copy/paste form happen
+there and only there; never recompute or re-round a paper number downstream, and keep
+it selective — only values the paper text actually cites (add a number here when the
+paper needs it). Cross-seed statistics are medians (key suffix `_median`); error
+magnitudes below 0.1 are LaTeX math-mode strings like `1.11 \times 10^{-4}` — the
+`sci()` helper is the single place that format is decided.
+
+Values are copy/pasted into the paper manually. Each pasted value in the LaTeX source
+is annotated with a no-op comment macro giving its JSON path, so any number in the
+paper can be traced back to this file and verified:
+
+```latex
+\newcommand{\jsonpath}[1]{}  % no-op marker: JSON path of the adjacent number
+... a total of 49921\jsonpath{asset_pricing_sequential/architecture/total_params}
+parameters ...
+```
 
 ## Run one model
 
