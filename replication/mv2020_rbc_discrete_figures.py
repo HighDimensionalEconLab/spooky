@@ -8,13 +8,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-import mv_red_2020_rbc
+import mv2020_rbc_discrete
 from replication.utilities import dedup_legend, style
 
 CASES = [("creditor", "C0"), ("neutral", "C1"), ("debtor", "C2")]
 
 # Structural defaults off the solver signature, for the composite-consumption panel.
-SIG = inspect.signature(mv_red_2020_rbc.mv_red_2020_rbc).parameters
+SIG = inspect.signature(mv2020_rbc_discrete.mv2020_rbc_discrete).parameters
 BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
 
 
@@ -233,17 +233,17 @@ def figures(output_dir: str = ".results"):
     out = pathlib.Path(output_dir)
 
     def load(name):
-        return pd.read_parquet(out / f"mv2020_discrete_{name}_test_df.parquet")
+        return pd.read_parquet(out / f"mv2020_rbc_discrete_{name}_test_df.parquet")
 
-    fig_stochastic(load("stochastic"), str(out / "mv2020_discrete_stochastic.pdf"))
+    fig_stochastic(load("stochastic"), str(out / "mv2020_rbc_discrete_stochastic.pdf"))
     fig_stochastic_matlab(
-        load("stochastic"), str(out / "mv2020_discrete_stochastic_matlab.pdf")
+        load("stochastic"), str(out / "mv2020_rbc_discrete_stochastic_matlab.pdf")
     )
     fig_deterministic(
         [((label, color), load(f"det_{label}")) for label, color in CASES],
-        str(out / "mv2020_discrete_deterministic.pdf"),
+        str(out / "mv2020_rbc_discrete_deterministic.pdf"),
     )
-    print(f"wrote mv2020_discrete figures to {output_dir}/")
+    print(f"wrote mv2020_rbc_discrete figures to {output_dir}/")
 
 
 if __name__ == "__main__":

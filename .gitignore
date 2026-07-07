@@ -24,9 +24,9 @@ sweeps/logs/
 results_old/
 
 # RED 2020 FiPIT package: not licensed for redistribution. Downloaded on demand by
-# mv_red_2020_reference/regenerate_reference.sh; the committed reference is the small
-# mv_red_2020_reference/mv2020_rbc_reference.npz extracted from it.
-mv_red_2020_reference/original_matlab_code/
+# mv2020_rbc_reference/regenerate_reference.sh; the committed reference is the small
+# mv2020_rbc_reference/mv2020_rbc_reference.npz extracted from it.
+mv2020_rbc_reference/original_matlab_code/
 
 # OS
 .DS_Store

@@ -3,7 +3,7 @@ title: MV (RED 2020) RBC — Deterministic Perfect Foresight
 ---
 
 This notebook is a thin front-end over the top-level
-[`mv_red_2020_rbc.py`](../mv_red_2020_rbc.py) solver run in its
+[`mv2020_rbc_discrete.py`](../mv2020_rbc_discrete.py) solver run in its
 **perfect-foresight limit** (`deterministic=True`), where the discrete shock
 chain collapses to a single zero-shock successor with probability one. Dropping
 the uncertainty makes the solution theoretically verifiable on the test horizon:
@@ -25,10 +25,10 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from mv_red_2020_rbc import StoppingCriteria, mv_red_2020_rbc
+from mv2020_rbc_discrete import StoppingCriteria, mv2020_rbc_discrete
 
 # Structural defaults off the solver signature, used in the checks below.
-SIG = inspect.signature(mv_red_2020_rbc).parameters
+SIG = inspect.signature(mv2020_rbc_discrete).parameters
 BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
 
 # The deterministic solves early-stop in well under a second, so (as in the
@@ -170,7 +170,7 @@ COLORS = {"neutral": "C0", "debtor": "C1", "creditor": "C2"}
 groups = []
 det_results = {}
 for label, b0 in CASES:
-    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, stop_set=STOP, verbose=False)
+    res, ext = mv2020_rbc_discrete(deterministic=True, b_0=b0, stop_set=STOP, verbose=False)
     det_results[label] = res
     groups.append((label, COLORS[label], ext["test_df"]))
 k_ss = det_results["neutral"]["k_ss"]

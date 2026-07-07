@@ -53,10 +53,10 @@ def fig_stochastic(test_df, path):
 def figures(output_dir: str = ".results"):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
-    test_df = pd.read_parquet(out / "mv2020_continuous_stochastic_test_df.parquet")
-    fig_stochastic(test_df, str(out / "mv2020_continuous_stochastic.pdf"))
-    write_summary(out, "mv2020_continuous")
-    print(f"wrote mv2020_continuous figures to {output_dir}/")
+    test_df = pd.read_parquet(out / "mv2020_rbc_continuous_stochastic_test_df.parquet")
+    fig_stochastic(test_df, str(out / "mv2020_rbc_continuous_stochastic.pdf"))
+    write_summary(out, "mv2020_rbc_continuous")
+    print(f"wrote mv2020_rbc_continuous figures to {output_dir}/")
 
 
 if __name__ == "__main__":

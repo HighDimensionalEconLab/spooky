@@ -4,15 +4,15 @@
 # Downloads the Mendoza-Villalvazo (RED 2020) FiPIT replication package
 # which is git-ignored and fetched on demand.
 # Solves the RBC (non-binding collateral constraint) case in MATLAB, and rebuilds
-# the committed mv_red_2020_reference/mv2020_rbc_reference.npz.
+# the committed mv2020_rbc_reference/mv2020_rbc_reference.npz.
 #
 # Requires MATLAB and internet. macOS / Linux. Run:
-#   bash mv_red_2020_reference/regenerate_reference.sh
+#   bash mv2020_rbc_reference/regenerate_reference.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."  # repo root
 
 URL="https://red-files-public.s3.amazonaws.com/codes/19/19-424/ReplicationFiles.zip"
-REF="mv_red_2020_reference"
+REF="mv2020_rbc_reference"
 WORK="$REF/original_matlab_code"  # git-ignored download/build dir
 
 MATLAB_BIN="${MATLAB_BIN:-}"
@@ -65,6 +65,6 @@ PY
     "cd('$FIPIT_DIR'); set(groot,'defaultFigureVisible','off'); run('mainFiPItNew.m');"
 
 # 5. Extract the committed reference .npz from the fresh .mat.
-uv run python -m mv_red_2020_reference.export \
+uv run python -m mv2020_rbc_reference.export \
     "$FIPIT_DIR/solFiPIt_RBC.mat" "$REF/mv2020_rbc_reference.npz"
 echo "==> wrote $REF/mv2020_rbc_reference.npz"

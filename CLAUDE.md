@@ -33,9 +33,9 @@ or may not exist for a particular driver:
 - `notebooks/<driver>_minimal.py` — minimal, un-annotated Python version of the core
   solver (no engineering / CLI scaffolding).
 
-The `<driver>` stem can differ slightly between folders (e.g. the MV model). The
-top-level [README](README.md) lists the models; `generate_all_results.sh` is the
-source of truth for the replication driver names.
+The `<driver>` stem is identical across folders. The top-level [README](README.md)
+lists the models; `generate_all_results.sh` is the source of truth for the
+replication driver names.
 
 ## Notebooks
 

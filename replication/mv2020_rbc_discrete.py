@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import jsonargparse
 
-import mv_red_2020_rbc
+import mv2020_rbc_discrete
 from replication.utilities import enable_compilation_cache, ensemble, save_experiment
 
 enable_compilation_cache()
@@ -26,10 +26,10 @@ def run(use_float64: bool = True, verbose: bool = False):
     def go(name, **experiment):
         print(f"{name}: -> {output_dir}/")
         results_df, frames = ensemble(
-            mv_red_2020_rbc.mv_red_2020_rbc, 1, options={**common, **experiment}
+            mv2020_rbc_discrete.mv2020_rbc_discrete, 1, options={**common, **experiment}
         )
         save_experiment(
-            name, results_df, frames, output_dir, meta, prefix="mv2020_discrete"
+            name, results_df, frames, output_dir, meta, prefix="mv2020_rbc_discrete"
         )
 
     # ensemble of stochastic test trajectories from a debtor IC (b < 0); test_df

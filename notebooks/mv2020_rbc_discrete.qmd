@@ -1,17 +1,16 @@
 ---
-title: MV (RED 2020) RBC — Continuous
+title: MV (RED 2020) RBC — Discrete
 ---
 
 This notebook is a self-contained front-end over the top-level
-[`mv_red_2020_rbc_continuous.py`](../mv_red_2020_rbc_continuous.py) solver — the
-continuous-state Mendoza–Villalvazo (RED 2020) small open economy RBC. The
-exogenous shocks follow smooth AR(1) processes (the continuous analogue of the
-discrete chain in [`mv_2020_discrete.qmd`](mv_2020_discrete.qmd)), and the
-policy network chooses next period's stocks $(k_{t+1}, b_{t+1})$ directly, a
-functional form that fulfills the bond transversality condition automatically,
-so training needs only the Euler residuals. It runs the default solve, plots the
-test fan of economic variables and the smooth shock paths, and records a short
-training video.
+[`mv2020_rbc_discrete.py`](../mv2020_rbc_discrete.py) solver — the discrete Markov-chain
+Mendoza–Villalvazo (RED 2020) small open economy RBC. The policy network chooses
+next period's stocks $(k_{t+1}, b_{t+1})$ directly, a functional form that
+fulfills the bond transversality condition automatically, so training needs only
+the Euler residuals. It runs the **stochastic chain** solve (a fan of test
+trajectories driven by the discrete shock chain); the **deterministic**
+perfect-foresight baselines have their own companion notebook,
+[`mv2020_rbc_discrete_deterministic.qmd`](mv2020_rbc_discrete_deterministic.qmd).
 
 ## Setup
 
@@ -30,19 +29,21 @@ from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
 
-from mv_red_2020_rbc_continuous import mv_red_2020_rbc_continuous
+from mv2020_rbc_discrete import mv2020_rbc_discrete
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 ```
 
-Three helpers reused below.
+Three helpers reused across the runs below.
 
-`draw_paths` overlays one low-alpha line per trajectory (the test fan) with an
-optional dashed reference line. `plot_grid` lays a list of panels out in a
-near-square grid. `training_video` animates a `record_trajectories=True` run over
-the optimizer steps, with y-limits anchored on the converged final frame (so the
-untrained early transients clip in from off-screen rather than dominating the
-range) and inline base64 embedding via `to_html5_video()`.
+`draw_paths` overlays one low-alpha line per trajectory (the test fan), optionally
+as a step function (the discrete chain's visited shock levels) with a dashed
+reference line. `plot_grid` lays a list of panels out in a near-square grid, each
+panel drawing one or more `(label, color, df)` groups. `training_video` animates a
+`record_trajectories=True` run over the optimizer steps, with y-limits anchored on
+the converged final frame (so the untrained early transients clip in from
+off-screen rather than dominating the range) and inline base64 embedding via
+`to_html5_video()`.
 
 ```{python}
 def draw_paths(ax, df, col, color="C0", steps=False, hline=None, label=None):
@@ -122,19 +123,20 @@ def training_video(traj, panels, title=None, max_frames=40):
     return HTML(html)
 ```
 
-## Continuous AR(1)
+## Stochastic chain
 
-The default solve drives a fan of 50 test trajectories with continuous AR(1)
-shocks. `record_trajectories=True` keeps a per-step training simulation for the
-video.
+The default solve: the discrete shock chain drives a fan of 50 test trajectories.
+`record_trajectories=True` keeps a per-step training simulation for the training
+video below.
 
 ```{python}
-results, extras = mv_red_2020_rbc_continuous(record_trajectories=True, verbose=False)
+results, extras = mv2020_rbc_discrete(record_trajectories=True, verbose=False)
 pd.Series(results)[["k_0", "b_0", "k_ss", "mpk_ss", "test_euler_mean_abs", "stopping_reason", "solution_accepted"]]
 ```
 
 The test fan for the economic variables — capital $k$ (dashed $k_{ss}$), bonds $b$
-(dashed $b_0$), consumption $c$, and MPK (dashed $MPK_{ss}$):
+(dashed $b_0$), consumption $c$, and the marginal product of capital MPK (dashed
+$MPK_{ss}$):
 
 ```{python}
 test = extras["test_df"]
@@ -144,24 +146,33 @@ economic = [
     {"col": "c", "label": "c"},
     {"col": "mpk", "label": "MPK", "hline": results["mpk_ss"]},
 ]
-plot_grid([("", "C0", test)], economic, "Continuous — economic variables")
+plot_grid([("", "C0", test)], economic, "Stochastic chain — economic variables")
 plt.show()
 ```
 
-The smooth AR(1) shock paths (dashed 0 = the ergodic-mean anchor):
+The exogenous shocks, drawn as step functions over the visited chain states
+(dashed 0 = the anchor):
 
 ```{python}
 shocks = [
-    {"col": "z_A", "label": "z_A", "hline": 0.0},
-    {"col": "z_R", "label": "z_R", "hline": 0.0},
-    {"col": "z_p", "label": "z_p", "hline": 0.0},
+    {"col": "z_A", "label": "z_A", "hline": 0.0, "steps": True},
+    {"col": "z_R", "label": "z_R", "hline": 0.0, "steps": True},
+    {"col": "z_p", "label": "z_p", "hline": 0.0, "steps": True},
 ]
-plot_grid([("", "C0", test)], shocks, "Continuous — shocks")
+plot_grid([("", "C0", test)], shocks, "Stochastic chain — shocks")
 plt.show()
 ```
 
-The training video over the optimizer steps (training simulations, subsampled):
+The training video shows the economic variables and shocks as the policy
+converges (training simulations, subsampled across optimizer steps):
 
 ```{python}
-training_video(extras["trajectories"], economic + shocks, "Continuous")
+training_video(extras["trajectories"], economic + shocks, "Stochastic chain")
 ```
+
+## Deterministic baselines
+
+The perfect-foresight (`deterministic=True`) baselines — exact consumption
+smoothing of the GHH composite, the annuity formula across bond initial
+conditions, and the transversality saddle-path checks — live in the companion
+notebook [`mv2020_rbc_discrete_deterministic.qmd`](mv2020_rbc_discrete_deterministic.qmd).
