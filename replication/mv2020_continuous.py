@@ -17,6 +17,9 @@ def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
         data_set=dict(num_test_trajectories=128),  # ensemble of stochastic paths
     )
     meta = dict(use_float64=use_float64, n_seeds=n_seeds)
+    # Float64 affords a tighter early-stop polish bar than the solver default 2e-8;
+    # float32 validation MSE cannot reach this floor, so that path keeps the default.
+    stoch_stop = dict(val_euler_mse_threshold=2e-9) if use_float64 else {}
 
     def go(name, **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
@@ -30,7 +33,7 @@ def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
         )
 
     # ensemble of stochastic test trajectories from a debtor IC (b < 0)
-    go("stochastic", b_0=-120.0)
+    go("stochastic", b_0=-120.0, stop_set=stoch_stop)
 
 
 if __name__ == "__main__":

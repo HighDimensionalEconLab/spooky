@@ -25,11 +25,15 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from mv_red_2020_rbc import mv_red_2020_rbc
+from mv_red_2020_rbc import StoppingCriteria, mv_red_2020_rbc
 
 # Structural defaults off the solver signature, used in the checks below.
 SIG = inspect.signature(mv_red_2020_rbc).parameters
 BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
+
+# The deterministic solves early-stop in well under a second, so (as in the
+# replication) we use a tight validation bar to polish the Euler residuals.
+STOP = StoppingCriteria(val_euler_mse_threshold=1e-14)
 ```
 
 One plot helper: `plot_grid` lays a list of panels out in a near-square grid,
@@ -63,9 +67,11 @@ def plot_grid(groups, panels, title=None):
 
 The solver's state is $(k_t, b_t, \varepsilon_t)$ — capital, net foreign bonds,
 and the exogenous log-deviations of TFP, the world gross interest rate, and the
-import price — and the policy network maps the state to the Tobin's $q_t$ and
-the marginal utility of wealth $\lambda_t$; the full allocation is closed form
-given $(q_t, \lambda_t)$. With `deterministic=True` the shocks are pinned at
+import price — and the policy network maps the state to next period's stocks
+$(k_{t+1}, b_{t+1})$; the full allocation is closed form given that choice:
+Tobin's $q_t = 1 + a(k_{t+1}/k_t - 1)$, consumption from the budget identity at
+the chosen $b_{t+1}$, and the marginal utility of wealth $\lambda_t$ from the
+GHH first-order condition. With `deterministic=True` the shocks are pinned at
 their anchors, so in particular the gross rate is $R_t = \bar R = 1/\beta$
 forever.
 
@@ -103,10 +109,17 @@ though the composite is flat.
 $\lambda$ satisfies the bond Euler equation, so the bond level carries a unit
 root and the long-run bond position is history-dependent: different $b_0$ settle
 on permanently different levels rather than reverting to a common steady state.
-The Euler equations alone leave a one-parameter family of solutions; the solver
-selects the saddle path by enforcing the discounted bond transversality condition
-$\beta^T \lambda_T |b_T| \to 0$ during training and reporting both exact TVC
-residuals (max-in-log) at test time,
+The Euler equations alone leave a one-parameter family of solutions, and the
+transversality condition $\beta^T \lambda_T |b_T| \to 0$ picks out the saddle
+path. We parameterize the policy in $(k_{t+1}, b_{t+1})$ precisely because this
+form fulfills transversality automatically: choosing next period's bonds
+directly, starting from the near-flat initialization $b_{t+1} = b_t$, puts the
+network at the zero-drift (annuity) bond plan — which is also the saddle-path
+slope under $\beta R = 1$ — so training on the Euler residuals alone converges
+to the transversality-satisfying member of the family, with no terminal
+condition anywhere in the loss. The exact discounted transversality conditions
+are still computed post hoc, gate early stopping and acceptance, and are
+reported as max-in-log residuals,
 
 $$
 \texttt{log\_b\_tvc} = T \log \beta + \log \lambda_T + \log |b_T|, \qquad
@@ -157,7 +170,7 @@ COLORS = {"neutral": "C0", "debtor": "C1", "creditor": "C2"}
 groups = []
 det_results = {}
 for label, b0 in CASES:
-    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, verbose=False)
+    res, ext = mv_red_2020_rbc(deterministic=True, b_0=b0, stop_set=STOP, verbose=False)
     det_results[label] = res
     groups.append((label, COLORS[label], ext["test_df"]))
 k_ss = det_results["neutral"]["k_ss"]
@@ -199,8 +212,8 @@ pd.DataFrame({label: {k: det_results[label][k] for k in keys} for label, _ in CA
 The composite $\tilde c_t = (\lambda_t (1+\tau))^{-1/\sigma}$ along each test
 path: three flat lines whose levels rank by initial wealth (left), and the
 relative deviation from each path's mean on a log scale (right) — the deviations
-sit at the solver's accuracy floor (order $10^{-8}$, i.e. millionths of a
-percent) rather than showing any drift or transition dynamics:
+sit at the solver's accuracy floor (order $10^{-7}$, i.e. hundred-thousandths of
+a percent) rather than showing any drift or transition dynamics:
 
 ```{python}
 fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(9, 3.6))

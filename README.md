@@ -57,7 +57,7 @@ Or on Windows PowerShell with:
 ./generate_all_results.ps1
 ```
 
-This runs every solver then every figure script: **~15 minutes total** on a powerful desktop CPU such as a Mac Studio — roughly **2,000** individual model solves in all. For Float32 and other variations, see [`replication/README.md`](replication/README.md).
+This runs every solver then every figure script: **~15–20 minutes total** on a powerful desktop CPU such as a Mac Studio — roughly **2,000** individual model solves in all. For Float32 and other variations, see [`replication/README.md`](replication/README.md).
 
 (Optional) To regenerate the MATLAB reference solution for the discrete Mendoza–Villalvazo (RED 2020) model, see [`mv_red_2020_reference/README.md`](mv_red_2020_reference/README.md).  Pre-solved reference policies are included in this distribution, so this is not required for replication.
 

@@ -4,10 +4,13 @@ title: MV (RED 2020) RBC — Discrete
 
 This notebook is a self-contained front-end over the top-level
 [`mv_red_2020_rbc.py`](../mv_red_2020_rbc.py) solver — the discrete Markov-chain
-Mendoza–Villalvazo (RED 2020) small open economy RBC. It runs the **stochastic
-chain** solve (a fan of test trajectories driven by the discrete shock chain);
-the **deterministic** perfect-foresight baselines have their own companion
-notebook, [`mv_2020_discrete_deterministic.qmd`](mv_2020_discrete_deterministic.qmd).
+Mendoza–Villalvazo (RED 2020) small open economy RBC. The policy network chooses
+next period's stocks $(k_{t+1}, b_{t+1})$ directly, a functional form that
+fulfills the bond transversality condition automatically, so training needs only
+the Euler residuals. It runs the **stochastic chain** solve (a fan of test
+trajectories driven by the discrete shock chain); the **deterministic**
+perfect-foresight baselines have their own companion notebook,
+[`mv_2020_discrete_deterministic.qmd`](mv_2020_discrete_deterministic.qmd).
 
 ## Setup
 
