@@ -23,8 +23,12 @@ or may not exist for a particular driver:
   needs into `.results/` (parquet dataframes + JSON). Run as a module:
   `uv run python -m replication.<driver>`.
 - `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
-- `generate_all_results.sh` / `.ps1` — runs every driver then every figure script end
-  to end (~15 min on a fast desktop; `--float32` → `.results_float32/`).
+- `generate_all_results.sh` / `.ps1` — runs every driver, then every figure script,
+  then `replication/collect_json.py` end to end (~15 min on a fast desktop;
+  `--float32` → `.results_float32/`). The collect step writes
+  `.results/all_results.json` — the authoritative source for every number embedded in
+  the paper: any number that appears in the paper must come from that file; add it to
+  `collect_json.py` (selection and rounding happen there), never compute it downstream.
 - `notebooks/<driver>.qmd` — source for `notebooks/<driver>.ipynb`.
 - `notebooks/<driver>_annotated.qmd` — self-contained, pedagogical version that inlines
   the model, hypothesis class, and optimizer next to the math.

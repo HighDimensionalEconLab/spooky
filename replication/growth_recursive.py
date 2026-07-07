@@ -35,13 +35,19 @@ def run(
 
     def go(name, **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
-        results_df, frames = ensemble(
+        results_df, frames, hyperparameters = ensemble(
             growth_recursive.growth_recursive,
             n_seeds,
             options={**common, **experiment},
         )
         save_experiment(
-            name, results_df, frames, output_dir, meta, prefix="growth_recursive"
+            name,
+            results_df,
+            frames,
+            output_dir,
+            meta,
+            prefix="growth_recursive",
+            hyperparameters=hyperparameters,
         )
 
     std_stop = dict(
@@ -59,7 +65,7 @@ def run(
     gen_test_k0 = [0.3, 0.4, 1.2, 2.8, 3.6, 4.0]
     gen_test_cat = ["outside", "train", "between", "between", "train", "outside"]
     print(f"generalization: {n_seeds} seeds -> {output_dir}/")
-    gen_results, gen_frames = ensemble(
+    gen_results, gen_frames, gen_hyperparameters = ensemble(
         growth_recursive.growth_recursive,
         n_seeds,
         options={
@@ -81,6 +87,7 @@ def run(
         output_dir,
         meta,
         prefix="growth_recursive",
+        hyperparameters=gen_hyperparameters,
     )
 
     # Butterfly basin outcome (correct / false-positive / failed) over the k_0 grid.
@@ -95,8 +102,9 @@ def run(
             train_loss_threshold=1e-9 if use_float64 else 3e-8,
         )
         rows, trajs = [], []
+        bf_hyperparameters = None
         for k0 in grid:
-            results_df, frames = ensemble(
+            results_df, frames, hyperparameters = ensemble(
                 growth_recursive.growth_recursive,
                 seeds,
                 options={
@@ -112,6 +120,8 @@ def run(
                 },
             )
             rows.append(results_df)
+            if bf_hyperparameters is None:  # identical across ICs (up to k_0)
+                bf_hyperparameters = hyperparameters
             if seeds == 1:  # keep the single trajectory per IC for the basin plot
                 trajs.append(
                     frames["test_df"].assign(
@@ -131,6 +141,7 @@ def run(
             output_dir,
             dict(use_float64=use_float64, n_seeds=seeds),
             prefix="growth_recursive",
+            hyperparameters=bf_hyperparameters,
         )
 
     # One seed per initial condition; grids crossing the kink (retried until they converge --

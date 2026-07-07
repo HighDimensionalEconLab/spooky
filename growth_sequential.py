@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -565,11 +565,20 @@ def growth_sequential(
         for name, value in results.items():
             print(f"  {name}: {value}")
     snapshots_df = pd.concat(snapshots, ignore_index=True) if snapshots else None
+    hyperparameters = {
+        "hc_set": asdict(hc_set),
+        "data_set": asdict(data_set),
+        "stop_set": asdict(stop_set),
+        "initial_conditions": {"k_0": k_0, "z_0": z_0},
+    }
+    if butterfly:
+        hyperparameters["butterfly"] = {"a": a_value, "b_1": b1_value, "b_2": b2_value}
     return results, {
         "model": k,
         "train_df": train_df,
         "test_df": test_df,
         "snapshots": snapshots_df,
+        "hyperparameters": hyperparameters,
     }
 
 

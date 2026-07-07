@@ -53,6 +53,9 @@ Invoke-Py -m replication.growth_recursive_figures         --output_dir $outputDi
 Invoke-Py -m replication.mv2020_rbc_discrete_figures          --output_dir $outputDir
 Invoke-Py -m replication.mv2020_rbc_continuous_figures        --output_dir $outputDir
 
+Write-Host "==> paper numbers -> $outputDir/all_results.json"
+Invoke-Py -m replication.collect_json --output_dir $outputDir
+
 $elapsed = (Get-Date) - $start
 Write-Host "==> end: $(Get-Date)"
 Write-Host ("==> done -> $outputDir/  (elapsed {0:N0}s = {1}m {2}s)" -f `
