@@ -112,7 +112,9 @@ def write_summary(output_dir, prefix):
     out = pathlib.Path(output_dir)
     summary = {}
     for jf in sorted(out.glob(f"{prefix}_*.json")):
-        if jf.name == f"{prefix}_summary.json":
+        if jf.name == f"{prefix}_summary.json" or jf.name.endswith(
+            "_hyperparameters.json"
+        ):
             continue
         d = json.loads(jf.read_text())
         summary[d["experiment"]] = d
