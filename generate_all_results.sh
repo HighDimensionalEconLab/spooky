@@ -39,6 +39,9 @@ python -m replication.growth_recursive_figures --output_dir "$output_dir" --butt
 python -m replication.mv2020_rbc_discrete_figures --output_dir "$output_dir"
 python -m replication.mv2020_rbc_continuous_figures --output_dir "$output_dir"
 
+echo "==> paper numbers -> $output_dir/all_results.json"
+python -m replication.collect_json --output_dir "$output_dir"
+
 elapsed=$((SECONDS - start))
 echo "==> end: $(date)"
 echo "==> done -> $output_dir/  (elapsed ${elapsed}s = $((elapsed / 60))m $((elapsed % 60))s)"
