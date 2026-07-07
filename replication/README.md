@@ -10,7 +10,8 @@ asset-pricing-sequential, growth-sequential, growth-recursive, and mv2020 open-e
 
 - `<model>.py` — gram-LM ensemble driver (`--use_float64`); writes data to the output dir.
 - `<model>_figures.py` — figures + summary JSON (`--output_dir`).
-- `<model>_old.py` — lbfgs/float32 baseline (asset pricing + growth sequential only).
+- `collect_json.py` — collects every number embedded in the paper into
+  `all_results.json` (`--output_dir`); runs last.
 - `utilities.py` — shared ensemble / IO / plotting helpers.
 
 Models: `asset_pricing_sequential`, `growth_sequential`, `growth_recursive`,
@@ -27,6 +28,11 @@ Models: `asset_pricing_sequential`, `growth_sequential`, `growth_recursive`,
 ./generate_all_results.ps1 -Float32  # float32 -> .results_float32/
 ```
 
+The final step runs `collect_json.py`, which writes `.results/all_results.json` — the
+**authoritative source for every number embedded in the paper**. Selection and rounding
+to copy/paste significant digits happen there and only there; never recompute or
+re-round a paper number downstream.
+
 ## Run one model
 
 ```bash
@@ -34,4 +40,4 @@ uv run python -m replication.growth_sequential --use_float64 true     # data -> 
 uv run python -m replication.growth_sequential_figures --output_dir .results
 ```
 
-Output dirs are git-ignored: `.results/` (float64), `.results_float32/`, `results_old/`.
+Output dirs are git-ignored: `.results/` (float64) and `.results_float32/`.
