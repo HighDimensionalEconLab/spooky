@@ -36,9 +36,10 @@ def ensemble(func, n_seeds, start_seed=0, options=None):
         cfg = parser.parse_object({**options, "seed": seed})
         results, extra = func(**parser.instantiate_classes(cfg).as_dict())
         rows.append({**results, "seed": seed})
-        # Identical across seeds (the runtime-folded settings), so the first suffices.
+        # Required of every solver (collect_json depends on the saved file); identical
+        # across seeds (the runtime-folded settings), so the first suffices.
         if hyperparameters is None:
-            hyperparameters = extra.pop("hyperparameters", None)
+            hyperparameters = extra.pop("hyperparameters")
         for key, value in extra.items():
             if isinstance(value, pd.DataFrame):
                 frames.setdefault(key, []).append(value.assign(seed=seed))

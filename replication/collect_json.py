@@ -14,9 +14,9 @@ import pandas as pd
 # and fails loudly on any missing input.
 
 
-# Round to n significant digits; None/NaN become None and are pruned from the output.
+# Round to n significant digits; None/NaN/inf become None and are pruned from the output.
 def sig(x, n=3):
-    if x is None or math.isnan(x):
+    if x is None or not math.isfinite(x):
         return None
     if x == 0.0:
         return 0.0
@@ -31,9 +31,12 @@ def stats(block, n=3):
     return sig(block, n)
 
 
-# Cross-seed {median, q10, q90} of a test_df column at chosen times t.
-def at_t(out, stem, col, ts, n=3):
-    df = pd.read_parquet(out / f"{stem}_test_df.parquet")
+# Cross-seed {median, q10, q90} of a test_df column at chosen times t. A requested t
+# missing from the data would silently yield NaN quantiles (pruned), so fail loudly.
+def at_t(df, col, ts, n=3):
+    missing = [t for t in ts if not (df["t"] == t).any()]
+    if missing:
+        raise ValueError(f"t values {missing} not present in test_df")
     return {
         str(t): {
             "median": sig(df.loc[df["t"] == t, col].median(), n),
@@ -85,7 +88,11 @@ def asset_pricing_sequential(out):
     def exp(name, ts=()):
         j = load(out, f"{prefix}_{name}")
         data_set = load(out, f"{prefix}_{name}_hyperparameters")["data_set"]
-        block = {
+        errors_at_t = None
+        if ts:
+            td = pd.read_parquet(out / f"{prefix}_{name}_test_df.parquet")
+            errors_at_t = {"p_abs_rel_error": at_t(td, "p_abs_rel_error", ts)}
+        return {
             "parameters": {
                 "beta": j["beta"],
                 "g": j["g"],
@@ -115,18 +122,14 @@ def asset_pricing_sequential(out):
                 "bubble_mse": stats(j["bubble_mse"], 3),
                 "transversality_residual": stats(j["transversality_residual"], 3),
             },
-            "errors_at_t": {
-                "p_abs_rel_error": at_t(out, f"{prefix}_{name}", "p_abs_rel_error", ts)
-            }
-            if ts
-            else None,
+            "errors_at_t": errors_at_t,
             "timing": {
                 "train_time": stats(j["train_time"], 3),
                 "epochs": stats(j["epochs"], 3),
             },
         }
-        return block
 
+    gp = load(out, f"{prefix}_g_positive")
     experiments = {
         "g0": exp("g0", ts=(10, 29, 49)),
         "g0_grid_1": exp("g0_grid_1"),
@@ -135,10 +138,8 @@ def asset_pricing_sequential(out):
         "g0_t_max_14": exp("g0_t_max_14", ts=(14, 23)),
         "g_positive": {
             **exp("g_positive", ts=(29, 49)),
-            "learned_g": stats(load(out, f"{prefix}_g_positive")["learned_g"], 3),
-            "rescale_rel_error": stats(
-                load(out, f"{prefix}_g_positive")["rescale_rel_error"], 3
-            ),
+            "learned_g": stats(gp["learned_g"], 3),
+            "rescale_rel_error": stats(gp["rescale_rel_error"], 3),
         },
         "g_positive_linear_scaling": exp("g_positive_linear_scaling", ts=(29, 49)),
     }
@@ -168,6 +169,13 @@ def growth_sequential(out):
     def exp(name, ts=()):
         j = load(out, f"{prefix}_{name}")
         data_set = load(out, f"{prefix}_{name}_hyperparameters")["data_set"]
+        errors_at_t = None
+        if ts:
+            td = pd.read_parquet(out / f"{prefix}_{name}_test_df.parquet")
+            errors_at_t = {
+                "k_abs_rel_error": at_t(td, "k_abs_rel_error", ts),
+                "c_abs_rel_error": at_t(td, "c_abs_rel_error", ts),
+            }
         return {
             "parameters": {
                 "beta": j["beta"],
@@ -207,18 +215,14 @@ def growth_sequential(out):
                 ),
                 "log_tvc_residual": stats(j["log_tvc_residual"], 4),
             },
-            "errors_at_t": {
-                "k_abs_rel_error": at_t(out, f"{prefix}_{name}", "k_abs_rel_error", ts),
-                "c_abs_rel_error": at_t(out, f"{prefix}_{name}", "c_abs_rel_error", ts),
-            }
-            if ts
-            else None,
+            "errors_at_t": errors_at_t,
             "timing": {
                 "train_time": stats(j["train_time"], 3),
                 "epochs": stats(j["epochs"], 3),
             },
         }
 
+    gp = load(out, f"{prefix}_g_positive")
     experiments = {
         "g0": exp("g0", ts=(10, 29, 50)),
         "g0_grid_1": exp("g0_grid_1"),
@@ -228,10 +232,8 @@ def growth_sequential(out):
         "g0_small_k_0": exp("g0_small_k_0", ts=(10, 29, 50)),
         "g_positive": {
             **exp("g_positive", ts=(29, 50)),
-            "learned_g": stats(load(out, f"{prefix}_g_positive")["learned_g"], 3),
-            "rescale_rel_error": stats(
-                load(out, f"{prefix}_g_positive")["rescale_rel_error"], 3
-            ),
+            "learned_g": stats(gp["learned_g"], 3),
+            "rescale_rel_error": stats(gp["rescale_rel_error"], 3),
         },
         "g_positive_linear_scaling": exp("g_positive_linear_scaling", ts=(29, 50)),
     }
@@ -288,6 +290,9 @@ def growth_recursive(out):
                 "delta": j["delta"],
                 "g": j["g"],
                 "sigma": j["sigma"],
+                # Absent for generalization (its k_0 is the training list below).
+                "k_0": j.get("k_0"),
+                "z_0": j["z_0"],
             },
             "steady_state": {
                 "kappa_ss": sig(j["kappa_ss"], 4),
@@ -309,11 +314,8 @@ def growth_recursive(out):
 
     gen_ic = load(out, f"{prefix}_generalization_hyperparameters")["initial_conditions"]
     experiments = {
-        "g0": {**exp("g0"), "k_0": g0["k_0"]},
-        "g_positive": {
-            **exp("g_positive"),
-            "k_0": load(out, f"{prefix}_g_positive")["k_0"],
-        },
+        "g0": exp("g0"),
+        "g_positive": exp("g_positive"),
         "generalization": {
             **exp("generalization"),
             "train_k_0": gen_ic["k_0"],
