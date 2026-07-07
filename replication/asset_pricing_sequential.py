@@ -39,7 +39,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
 
     def go(name, output_rescaling="none", **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
-        results_df, frames = ensemble(
+        results_df, frames, hyperparameters = ensemble(
             asset_pricing_sequential.asset_pricing_sequential,
             n_seeds,
             options={
@@ -55,6 +55,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
             output_dir,
             meta,
             prefix="asset_pricing_sequential",
+            hyperparameters=hyperparameters,
         )
 
     # g = -0.1 (price reaches a steady state), dense training grid

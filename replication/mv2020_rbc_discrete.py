@@ -25,11 +25,17 @@ def run(use_float64: bool = True, verbose: bool = False):
 
     def go(name, **experiment):
         print(f"{name}: -> {output_dir}/")
-        results_df, frames = ensemble(
+        results_df, frames, hyperparameters = ensemble(
             mv2020_rbc_discrete.mv2020_rbc_discrete, 1, options={**common, **experiment}
         )
         save_experiment(
-            name, results_df, frames, output_dir, meta, prefix="mv2020_rbc_discrete"
+            name,
+            results_df,
+            frames,
+            output_dir,
+            meta,
+            prefix="mv2020_rbc_discrete",
+            hyperparameters=hyperparameters,
         )
 
     # ensemble of stochastic test trajectories from a debtor IC (b < 0); test_df

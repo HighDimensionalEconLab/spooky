@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import jax
@@ -990,11 +990,33 @@ def mv2020_rbc_discrete(
         print("\nFinal results:")
         for name, value in results.items():
             print(f"  {name}: {value}")
+    hyperparameters = {
+        "parameters": {
+            "sigma": sigma,
+            "omega": omega,
+            "beta": beta,
+            "a": a,
+            "phi": phi,
+            "delta": delta,
+            "alpha": alpha,
+            "eta": eta,
+            "gamma": gamma,
+            "tau": tau,
+            "A_bar": A_bar,
+            "p_bar": p_bar,
+            "R_bar": R_bar,
+        },
+        "hc_set": asdict(hc_set),
+        "data_set": asdict(data_set),
+        "stop_set": asdict(stop_set),
+        "initial_conditions": {"k_0": k_0, "b_0": b_0},
+    }
     return results, {
         "model": policy,
         "p": p,
         "test_df": test_df,
         "trajectories": df_trajectories,
+        "hyperparameters": hyperparameters,
     }
 
 

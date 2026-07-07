@@ -48,7 +48,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
 
     def go(name, output_rescaling="none", **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
-        results_df, frames = ensemble(
+        results_df, frames, hyperparameters = ensemble(
             growth_sequential.growth_sequential,
             n_seeds,
             options={
@@ -58,7 +58,13 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
             },
         )
         save_experiment(
-            name, results_df, frames, output_dir, meta, prefix="growth_sequential"
+            name,
+            results_df,
+            frames,
+            output_dir,
+            meta,
+            prefix="growth_sequential",
+            hyperparameters=hyperparameters,
         )
 
     # g = 0 (capital settles at the steady state), dense training grid
@@ -144,8 +150,9 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         )
         rows = []
         trajs = []
+        bf_hyperparameters = None
         for k0 in grid:
-            results_df, frames = ensemble(
+            results_df, frames, hyperparameters = ensemble(
                 growth_sequential.growth_sequential,
                 seeds,
                 options={
@@ -161,6 +168,8 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
                 },
             )
             rows.append(results_df)
+            if bf_hyperparameters is None:  # identical across ICs (up to k_0)
+                bf_hyperparameters = hyperparameters
             if seeds == 1:  # keep the single trajectory per IC for the basin plot
                 trajs.append(
                     frames["test_df"].assign(
@@ -180,6 +189,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
             output_dir,
             dict(use_float64=use_float64, n_seeds=seeds),
             prefix="growth_sequential",
+            hyperparameters=bf_hyperparameters,
         )
 
     # one seed per initial condition; dense g=0 grid (retried until it converges),

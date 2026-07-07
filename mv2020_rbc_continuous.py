@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -813,10 +813,41 @@ def mv2020_rbc_continuous(
         print("\nFinal results:")
         for name, value in results.items():
             print(f"  {name}: {value}")
+    hyperparameters = {
+        "parameters": {
+            "sigma": sigma,
+            "omega": omega,
+            "beta": beta,
+            "a": a,
+            "phi": phi,
+            "delta": delta,
+            "alpha": alpha,
+            "eta": eta,
+            "gamma": gamma,
+            "tau": tau,
+            "A_bar": A_bar,
+            "p_bar": p_bar,
+            "R_bar": R_bar,
+            "rho_A": rho_A,
+            "rho_R": rho_R,
+            "rho_p": rho_p,
+            "sigma_A": sigma_A,
+            "sigma_R": sigma_R,
+            "sigma_p": sigma_p,
+            "corr_AR": corr_AR,
+            "corr_Ap": corr_Ap,
+            "corr_Rp": corr_Rp,
+        },
+        "hc_set": asdict(hc_set),
+        "data_set": asdict(data_set),
+        "stop_set": asdict(stop_set),
+        "initial_conditions": {"k_0": k_0, "b_0": b_0},
+    }
     return results, {
         "model": policy,
         "test_df": test_df,
         "trajectories": df_trajectories,
+        "hyperparameters": hyperparameters,
     }
 
 

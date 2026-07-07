@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -591,11 +591,20 @@ def growth_recursive(
         print("\nFinal results:")
         for name, value in results.items():
             print(f"  {name}: {value}")
+    hyperparameters = {
+        "hc_set": asdict(hc_set),
+        "data_set": asdict(data_set),
+        "stop_set": asdict(stop_set),
+        "initial_conditions": {"k_0": k_0, "z_0": z_0, "test_k_0": test_k_0},
+    }
+    if butterfly:
+        hyperparameters["butterfly"] = {"a": a_value, "b_1": b1_value, "b_2": b2_value}
     return results, {
         "model": policy,
         "test_df": test_df,
         "policy_df": policy_df,
         "trajectories": pd.concat(frames, ignore_index=True) if frames else None,
+        "hyperparameters": hyperparameters,
     }
 
 

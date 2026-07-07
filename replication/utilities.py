@@ -31,17 +31,21 @@ def ensemble(func, n_seeds, start_seed=0, options=None):
 
     rows = []
     frames: dict[str, list[pd.DataFrame]] = {}
+    hyperparameters = None
     for seed in range(start_seed, start_seed + n_seeds):
         cfg = parser.parse_object({**options, "seed": seed})
         results, extra = func(**parser.instantiate_classes(cfg).as_dict())
         rows.append({**results, "seed": seed})
+        # Identical across seeds (the runtime-folded settings), so the first suffices.
+        if hyperparameters is None:
+            hyperparameters = extra.pop("hyperparameters", None)
         for key, value in extra.items():
             if isinstance(value, pd.DataFrame):
                 frames.setdefault(key, []).append(value.assign(seed=seed))
 
     results_df = pd.DataFrame(rows)
     frames_df = {key: pd.concat(dfs, ignore_index=True) for key, dfs in frames.items()}
-    return results_df, frames_df
+    return results_df, frames_df, hyperparameters
 
 
 def summary_stats(series, collapse_tol=None):
@@ -64,7 +68,13 @@ def summary_stats(series, collapse_tol=None):
 
 
 def save_experiment(
-    name, results_df, frames, output_dir, meta, prefix="asset_pricing_sequential"
+    name,
+    results_df,
+    frames,
+    output_dir,
+    meta,
+    prefix="asset_pricing_sequential",
+    hyperparameters=None,
 ):
     out = pathlib.Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -72,6 +82,10 @@ def save_experiment(
     results_df.to_parquet(out / f"{stem}_results.parquet")
     for key, df in frames.items():
         df.to_parquet(out / f"{stem}_{key}.parquet")
+    if hyperparameters is not None:
+        (out / f"{stem}_hyperparameters.json").write_text(
+            json.dumps(hyperparameters, indent=2)
+        )
 
     numeric = results_df.select_dtypes("number").drop(columns=["seed"], errors="ignore")
     # Threshold for collapsing a constant column to a scalar: ~sqrt(machine eps)
