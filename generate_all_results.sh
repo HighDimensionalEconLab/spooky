@@ -29,15 +29,15 @@ echo "==> data -> $output_dir/"
 python -m replication.asset_pricing_sequential --use_float64 "$use_float64"
 python -m replication.growth_sequential --use_float64 "$use_float64"
 python -m replication.growth_recursive --use_float64 "$use_float64" --butterfly true
-python -m replication.mv2020_discrete --use_float64 "$use_float64"
-python -m replication.mv2020_continuous --use_float64 "$use_float64"
+python -m replication.mv2020_rbc_discrete --use_float64 "$use_float64"
+python -m replication.mv2020_rbc_continuous --use_float64 "$use_float64"
 
 echo "==> figures -> $output_dir/"
 python -m replication.asset_pricing_sequential_figures --output_dir "$output_dir"
 python -m replication.growth_sequential_figures --output_dir "$output_dir"
 python -m replication.growth_recursive_figures --output_dir "$output_dir" --butterfly true
-python -m replication.mv2020_discrete_figures --output_dir "$output_dir"
-python -m replication.mv2020_continuous_figures --output_dir "$output_dir"
+python -m replication.mv2020_rbc_discrete_figures --output_dir "$output_dir"
+python -m replication.mv2020_rbc_continuous_figures --output_dir "$output_dir"
 
 elapsed=$((SECONDS - start))
 echo "==> end: $(date)"

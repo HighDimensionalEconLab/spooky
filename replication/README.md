@@ -14,7 +14,7 @@ asset-pricing-sequential, growth-sequential, growth-recursive, and mv2020 open-e
 - `utilities.py` — shared ensemble / IO / plotting helpers.
 
 Models: `asset_pricing_sequential`, `growth_sequential`, `growth_recursive`,
-`mv2020_discrete`, `mv2020_continuous`.
+`mv2020_rbc_discrete`, `mv2020_rbc_continuous`.
 
 ## Generate everything
 

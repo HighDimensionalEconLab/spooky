@@ -84,6 +84,9 @@ def main():
         wandb.init(mode=settings["wandb_mode"])
 
     script_path = Path(settings["script"]).resolve()
+    # The target script imports its own siblings (e.g. utilities.py), so its
+    # directory must be importable regardless of where the agent launches from.
+    sys.path.insert(0, str(script_path.parent))
     module_name = script_path.stem
     function_name = settings["function_name"] or module_name
     spec = importlib.util.spec_from_file_location(module_name, script_path)

@@ -449,7 +449,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
-def mv_red_2020_rbc_continuous(
+def mv2020_rbc_continuous(
     k_0: float = 731.0,
     b_0: float = 0.0,
     seed: int = 6,
@@ -821,4 +821,4 @@ def mv_red_2020_rbc_continuous(
 
 
 if __name__ == "__main__":
-    jsonargparse.CLI(mv_red_2020_rbc_continuous)
+    jsonargparse.CLI(mv2020_rbc_continuous)

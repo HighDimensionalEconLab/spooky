@@ -2,7 +2,7 @@
 
 Reference solution for the `mv_red_2020` RBC example, computed with the
 Mendoza–Villalvazo (RED 2020) FiPIT MATLAB code. The discrete RBC solve
-(`mv_red_2020_rbc.py`) compares its trained policy against this on the visited
+(`mv2020_rbc_discrete.py`) compares its trained policy against this on the visited
 states.
 
 - `mv2020_rbc_reference.npz` — the committed reference (RBC case, `pKappa = 1.1`,
@@ -23,7 +23,7 @@ Economic Dynamics* 37.
 ## Regenerating the reference (needs MATLAB + internet + macOS/Linux)
 
 ```bash
-bash mv_red_2020_reference/regenerate_reference.sh
+bash mv2020_rbc_reference/regenerate_reference.sh
 ```
 
 It downloads the RED package, applies two edits to the downloaded `mainFiPItNew.m`

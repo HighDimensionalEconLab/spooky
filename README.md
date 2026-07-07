@@ -11,8 +11,8 @@ Each model has a self-contained core solver at the top level, with a
 - `asset_pricing_sequential` — sequence-space asset pricing (fundamental price, bubble, TVC diagnostic).
 - `growth_sequential` — sequence-space optimal growth (incl. the butterfly multiple-steady-state variant).
 - `growth_recursive` — recursive (state-space) optimal growth.
-- `mv_red_2020_rbc` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
-- `mv_red_2020_rbc_continuous` — continuous-state version of the same model.
+- `mv2020_rbc_discrete` — Mendoza–Villalvazo (RED 2020) small open economy RBC, discrete shocks.
+- `mv2020_rbc_continuous` — continuous-state version of the same model.
 
 Around each `<driver>` the repo follows these file patterns (present where applicable):
 
@@ -59,7 +59,7 @@ Or on Windows PowerShell with:
 
 This runs every solver then every figure script: **~15–20 minutes total** on a powerful desktop CPU such as a Mac Studio — roughly **2,000** individual model solves in all. For Float32 and other variations, see [`replication/README.md`](replication/README.md).
 
-(Optional) To regenerate the MATLAB reference solution for the discrete Mendoza–Villalvazo (RED 2020) model, see [`mv_red_2020_reference/README.md`](mv_red_2020_reference/README.md).  Pre-solved reference policies are included in this distribution, so this is not required for replication.
+(Optional) To regenerate the MATLAB reference solution for the discrete Mendoza–Villalvazo (RED 2020) model, see [`mv2020_rbc_reference/README.md`](mv2020_rbc_reference/README.md).  Pre-solved reference policies are included in this distribution, so this is not required for replication.
 
 ## Running individual experiments
 

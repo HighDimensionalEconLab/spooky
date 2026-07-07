@@ -1,0 +1,34 @@
+# Example wandb sweep: grid over the policy-network width/depth for the discrete
+# mv2020 RBC solver, judged by the median-seed test Euler mean-abs across 5 seeds.
+# Launch with `wandb sweep sweeps/example_width_depth.yaml` then one or more
+# `wandb agent <entity>/spooky/<id>` workers (see README.md). To smoke-test one
+# grid point locally without wandb credentials:
+#
+#   uv run python sweeps/wandb_sweep_wrapper.py \
+#       --sweep_settings.script=mv2020_rbc_discrete.py \
+#       --sweep_settings.sort_criteria=test_euler_mean_abs \
+#       --sweep_settings.num_seeds=2 --sweep_settings.wandb_mode=disabled \
+#       --hc_set.mlp_width=16 --hc_set.mlp_depth=3 --verbose=false
+program: sweeps/wandb_sweep_wrapper.py
+project: spooky
+method: grid
+metric:
+  name: test_euler_mean_abs   # median seed's value (plain key); smaller = better
+  goal: minimize
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
+parameters:
+  # --- wrapper config (consumed by wandb_sweep_wrapper.py) ---
+  sweep_settings.script:        {value: mv2020_rbc_discrete.py}
+  sweep_settings.sort_criteria: {value: test_euler_mean_abs}
+  sweep_settings.num_seeds:     {value: 5}
+  sweep_settings.starting_seed: {value: 0}
+  sweep_settings.wandb_mode:    {value: online}
+  # --- fixed solver settings (passed through to the solver CLI) ---
+  verbose:                      {value: false}
+  # --- grid axes: 3 x 3 = 9 points ---
+  hc_set.mlp_width:             {values: [8, 16, 32]}
+  hc_set.mlp_depth:             {values: [2, 3, 4]}

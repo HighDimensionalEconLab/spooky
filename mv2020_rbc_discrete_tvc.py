@@ -31,7 +31,7 @@ from utilities import ACTIVATIONS, OptimizerSettings
 
 MATLAB_REFERENCE_FILE = str(
     Path(__file__).resolve().parent
-    / "mv_red_2020_reference"
+    / "mv2020_rbc_reference"
     / "mv2020_rbc_reference.npz"
 )
 
@@ -536,7 +536,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
-def mv_red_2020_rbc_tvc(
+def mv2020_rbc_discrete_tvc(
     k_0: float = 731.0,
     b_0: float = 0.0,
     seed: int = 0,
@@ -978,5 +978,5 @@ def mv_red_2020_rbc_tvc(
 
 
 if __name__ == "__main__":
-    # `uv run mv_red_2020_rbc_tvc.py` runs a default solve with the MATLAB comparison on.
-    jsonargparse.CLI(mv_red_2020_rbc_tvc)
+    # `uv run mv2020_rbc_discrete_tvc.py` runs a default solve with the MATLAB comparison on.
+    jsonargparse.CLI(mv2020_rbc_discrete_tvc)

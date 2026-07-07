@@ -1,6 +1,6 @@
 """Extract the MATLAB FiPIT `.mat` solution into the small reference `.npz`.
 
-Pulls only the arrays the Python comparison in `mv_red_2020_rbc.py` actually
+Pulls only the arrays the Python comparison in `mv2020_rbc_discrete.py` actually
 uses, reordered into the repo's Python shock order `(A_idx, R_idx, p_idx)`:
 
     k_grid, b_grid                         state grids
