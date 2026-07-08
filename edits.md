@@ -2,10 +2,11 @@
 
 Running list of planned/flagged edits from the figure review.
 
-1. **Remove the butterfly example with positive growth** — drop the
-   `growth_sequential_butterfly_g_positive` experiment and its figure
-   (`growth_sequential_butterfly_g_positive_trajectories.pdf`). Context: with the
-   3×32 network it lands at 43 correct / 3 wrong / 4 non-converged of 50 ICs.
+1. **Remove the butterfly example with positive growth** — DONE 2026-07-08: the
+   `growth_sequential_butterfly_g_positive` experiment and its figure are removed
+   from the replication driver and figures script; `butterfly_g0` (200 ICs) stays.
+   Context for the removal: with the 3×32 network it landed at 43 correct / 3
+   wrong / 4 non-converged of 50 ICs.
 2. **Butterfly recursive is not needed** — DONE 2026-07-08: fully removed from the
    replication pipeline (`butterfly_grid` + `--butterfly` flag deleted from
    `replication/growth_recursive.py`, `fig_butterfly_trajectories` + flag deleted

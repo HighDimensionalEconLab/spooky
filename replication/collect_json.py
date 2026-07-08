@@ -305,7 +305,6 @@ def growth_sequential(out):
                 g0["total_params"] / g0["num_train_t"], 2
             ),
             **errors(g0, "g0", ts=(29, 50)),
-            "log_tvc_residual_median": sig(med(g0["log_tvc_residual"]), 4),
             "train_time_median": sig(med(g0["train_time"])),
             "epochs_median": sig(med(g0["epochs"])),
         },
@@ -348,7 +347,6 @@ def growth_sequential(out):
             "steady_state": steady_state(gp),
             "learned_g_median": sig(med(gp["learned_g"]), 4),
             **errors(gp, "g_positive", ts=(29, 50)),
-            "log_tvc_residual_median": sig(med(gp["log_tvc_residual"]), 4),
         },
         "g_positive_linear_scaling": {
             **errors(gp_lin, "g_positive_linear_scaling", ts=(29, 50)),
@@ -386,7 +384,6 @@ def growth_sequential(out):
                 "butterfly"
             ],
             "g0": butterfly("butterfly_g0"),
-            "g_positive": butterfly("butterfly_g_positive"),
         },
     }
 
@@ -445,20 +442,6 @@ def growth_recursive(out):
         },
     }
 
-    bf_hp = load(out, f"{prefix}_butterfly_g0_hyperparameters")
-    bf_g0 = load(out, f"{prefix}_butterfly_g0")
-
-    def butterfly(name):
-        j = load(out, f"{prefix}_{name}")
-        return {
-            "steady_states": {
-                "kappa_ss_low": sig(j["kappa_ss_low"], 4),
-                "kappa_ss_high": sig(j["kappa_ss_high"], 4),
-                "kappa_thr": sig(j["kappa_thr"], 6),
-            },
-            **basin_counts(out, f"{prefix}_{name}"),
-        }
-
     return {
         "architecture": {
             "mlp_depth": hp["hc_set"]["mlp_depth"],
@@ -473,16 +456,6 @@ def growth_recursive(out):
         },
         "n_seeds": g0["n_seeds"],
         "experiments": experiments,
-        "butterfly": {
-            "parameters": bf_hp["butterfly"],
-            "architecture": {
-                "mlp_depth": bf_hp["hc_set"]["mlp_depth"],
-                "mlp_width": bf_hp["hc_set"]["mlp_width"],
-                "total_params": int(bf_g0["total_params"]),
-            },
-            "g0": butterfly("butterfly_g0"),
-            "g_positive": butterfly("butterfly_g_positive"),
-        },
     }
 
 

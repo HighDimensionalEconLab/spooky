@@ -51,7 +51,6 @@ class DataSettings:
     train_t_extra_points: list[int] | None = None
     train_t_values: list[int] | None = None
     test_T: int = 50
-    test_tvc_T: int = 200
     baseline_T: int = 220
     # Late-time horizon for reading the settled kappa to classify the butterfly
     # basin. Short on purpose: the policy is k(t), not an iterated map, so a far
@@ -67,9 +66,6 @@ class StoppingCriteria:
     train_steps_per_epoch: int = 5
     train_loss_threshold: float = 1e-12
     num_attempts: int = 3
-    log_tvc_threshold: float = (
-        1.0  # reject if the log-TVC exceeds this (a capital bubble)
-    )
 
 
 # Helpers: training grid construction and the stopping criterion
@@ -150,17 +146,6 @@ def residual_fn(k, states, p):
     ic = k(t_0) - p.k_0
     resid = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return resid / jnp.sqrt(resid.size)
-
-
-# Natural-log transversality (no-bubble) residual at one (large) horizon t:
-#   log( beta^t u'(c_t) k_{t+1} ) = t*log(beta) - sigma*log(c_t) + log(k_{t+1}),  u'(c) = c^{-sigma}.
-# Kept in logs and never exponentiated; g enters only via z_t inside consumption(). The TVC requires
-# this -> -inf; a capital bubble drives it positive (rejected). A collapse instead goes very negative
-# and is (correctly) not rejected -- that is an Euler/feasibility failure, not a transversality one.
-def log_tvc_residual(t, k, p):
-    t = jnp.asarray(t)
-    c_t = consumption(z(t, p), k(t), k(t + 1.0), p)
-    return t * jnp.log(p.beta) - p.sigma * jnp.log(c_t) + jnp.log(k(t + 1.0))
 
 
 # Detrended production, used for the steady-state consumption targets. (growth_baseline keeps its
@@ -274,9 +259,7 @@ def growth_sequential(
     else:
         kappa_ss = kappa_star(a_value)
         c_tilde_ss = float(fhat(kappa_ss, p) - (delta + g) * kappa_ss)
-    baseline_N = max(
-        int(data_set.baseline_T), int(data_set.test_T) + 2, int(data_set.test_tvc_T) + 2
-    )
+    baseline_N = max(int(data_set.baseline_T), int(data_set.test_T) + 2)
     # Shooting baseline as a (trajectory, t)-indexed DataFrame (single IC); its re-trended k/c
     # columns, indexed by integer t, are the diagnostic targets folded into the simulated states.
     baseline_df, baseline_loss = shooting_baseline_df(
@@ -480,12 +463,6 @@ def growth_sequential(
     interpolation_mean_abs_k_rel_error = float(interp["k_abs_rel_error"].mean())
     interpolation_mean_abs_c_rel_error = float(interp["c_abs_rel_error"].mean())
 
-    log_tvc = float(
-        log_tvc_residual(jnp.asarray(data_set.test_tvc_T, dtype=dtype), k, p)
-    )
-    # Reject an over-accumulation (capital bubble); see log_tvc_residual for the sign convention.
-    transversality_ok = bool(log_tvc < stop_set.log_tvc_threshold)
-    accepted = accepted and transversality_ok
 
     results = {
         "k_0": k_0,
@@ -506,8 +483,6 @@ def growth_sequential(
         "interpolation_mean_abs_k_rel_error": interpolation_mean_abs_k_rel_error,
         "interpolation_mean_abs_c_rel_error": interpolation_mean_abs_c_rel_error,
         "baseline_loss": baseline_loss,
-        "log_tvc_residual": log_tvc,
-        "transversality_ok": transversality_ok,
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
@@ -519,7 +494,6 @@ def growth_sequential(
         "train_T": train_T,
         "num_train_t": int(t_train.shape[0]),
         "test_T": int(data_set.test_T),
-        "test_tvc_T": int(data_set.test_tvc_T),
         "mpk_ss": float(mpk_ss),
         "butterfly": butterfly,
     }

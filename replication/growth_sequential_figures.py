@@ -482,10 +482,7 @@ def figures(output_dir: str = ".results"):
     # single-seed butterfly: capital trajectories from each IC (wrong basin in red,
     # non-converged ICs omitted). g=0 always converges, so its title is just
     # correct/total; g>0 also reports the wrong and non-converged counts.
-    for name, report_failures in (
-        ("butterfly_g0", False),
-        ("butterfly_g_positive", True),
-    ):
+    for name, report_failures in (("butterfly_g0", False),):
         tf = out / f"growth_sequential_{name}_test_df.parquet"
         if tf.exists():
             results = pd.read_parquet(out / f"growth_sequential_{name}_results.parquet")

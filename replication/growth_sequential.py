@@ -140,7 +140,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     def butterfly_grid(name, g, output_rescaling, seeds, num_attempts, n_points):
         grid = np.linspace(BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX, n_points)
         bf_data = dict(
-            train_t_min=0, train_t_max=29, test_T=50, test_tvc_T=200, settle_T=50
+            train_t_min=0, train_t_max=29, test_T=50, settle_T=50
         )
         bf_stop = dict(
             num_attempts=num_attempts,
@@ -192,10 +192,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
             hyperparameters=bf_hyperparameters,
         )
 
-    # one seed per initial condition; dense g=0 grid (retried until it converges),
-    # coarser g>0 grid with few attempts (the exponential-rescaling runs are the
-    # expensive ones; near-kink ICs that miss are reported as non-converged rather
-    # than retried indefinitely).
+    # one seed per initial condition; dense g=0 grid (retried until it converges).
     butterfly_grid(
         "butterfly_g0",
         g=0.0,
@@ -203,14 +200,6 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         seeds=1,
         num_attempts=10,
         n_points=200,
-    )
-    butterfly_grid(
-        "butterfly_g_positive",
-        g=0.02,
-        output_rescaling="exponential",
-        seeds=1,
-        num_attempts=2,
-        n_points=50,
     )
 
 
