@@ -170,22 +170,24 @@ def fig_g_histogram(results_df, path):
     w = results_df["rescale_weight"]
     g = float(results_df["g"].iloc[0])
     style()
-    plt.hist(
+    shares, _, _ = plt.hist(
         np.expm1(w),
         weights=np.ones(len(w)) / len(w),
         alpha=0.75,
         label=r"$\hat{g}$: histogram",
     )
-    # axvline rather than vlines: its legend handle keeps the color/style.
-    # ymax is in axes fraction, so 0.8 of the [0, 0.5] ylim reaches y=0.4.
+    # axvline rather than vlines: its legend handle keeps the color/style
+    # (ymax is in axes fraction, so the marker stays below the top).
     plt.axvline(g, ymax=0.8, color="red", linestyle="dashed", label=r"True $g$")
-    plt.ylim([0.0, 0.5])
+    # Adaptive top: a fixed cap clips the modal bin when seeds concentrate
+    # (e.g. growth_sequential g_positive puts 60% of seeds in one bin).
+    plt.ylim([0.0, max(0.5, 1.15 * float(shares.max()))])
     plt.legend()
     # Fewer x ticks: the default packs 7-digit labels tight enough to collide
     # with the y-axis "0.0" at the corner.
     plt.locator_params(axis="x", nbins=5)
     plt.title(r"$g$ approximation: $\hat{g}$")
-    plt.xlabel(r"$\hat{g}$")
+    plt.xlabel(r"$\hat{g} = e^\phi - 1$")
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
