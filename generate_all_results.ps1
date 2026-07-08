@@ -42,14 +42,14 @@ Write-Host "==> start: $start"
 Write-Host "==> data -> $outputDir/"
 Invoke-Py -m replication.asset_pricing_sequential --use_float64 $useFloat64
 Invoke-Py -m replication.growth_sequential        --use_float64 $useFloat64
-Invoke-Py -m replication.growth_recursive         --use_float64 $useFloat64 --butterfly true
+Invoke-Py -m replication.growth_recursive         --use_float64 $useFloat64
 Invoke-Py -m replication.mv2020_rbc_discrete          --use_float64 $useFloat64
 Invoke-Py -m replication.mv2020_rbc_continuous        --use_float64 $useFloat64
 
 Write-Host "==> figures -> $outputDir/"
 Invoke-Py -m replication.asset_pricing_sequential_figures --output_dir $outputDir
 Invoke-Py -m replication.growth_sequential_figures        --output_dir $outputDir
-Invoke-Py -m replication.growth_recursive_figures         --output_dir $outputDir --butterfly true
+Invoke-Py -m replication.growth_recursive_figures         --output_dir $outputDir
 Invoke-Py -m replication.mv2020_rbc_discrete_figures          --output_dir $outputDir
 Invoke-Py -m replication.mv2020_rbc_continuous_figures        --output_dir $outputDir
 

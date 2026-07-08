@@ -73,6 +73,10 @@ class StoppingCriteria:
     log_tvc_threshold: float = (
         1.0  # reject if the log-TVC exceeds this (a capital bubble)
     )
+    # Off by default: the TVC is recorded as a diagnostic only. Set true to also
+    # reject (and retry) solutions whose log-TVC exceeds the threshold. This is a
+    # post-training acceptance filter -- the TVC is never part of the training loss.
+    reject_tvc_violations: bool = False
 
 
 # Bespoke architecture settings for HomotheticPolicyMLP (override via hc_set), mirroring the
@@ -259,7 +263,7 @@ def growth_recursive(
     data_set: DataSettings = DataSettings(),
     # Prominent MLP fields pinned inline; runtime k_scale and kappa_0 are folded in via replace().
     hc_set: HomotheticPolicyMLPSettings = HomotheticPolicyMLPSettings(
-        mlp_width=16,
+        mlp_width=32,
         mlp_depth=3,
         hidden_activation="silu",
     ),
@@ -444,16 +448,15 @@ def growth_recursive(
         if record_trajectories:
             record_frame(attempt, epoch + 1, 0, theta, train_ics)
 
-        # Accept when training converged (Euler) AND the long-horizon transversality holds.
-        # The short-horizon training Euler can pass for a bubble path, so the log-TVC simulated
-        # out to train_tvc_T is what rejects it and triggers a retry. Unlike the path-fitting
-        # growth_sequential (whose Euler residual already sees a bubble, so its TVC is a single
-        # post-hoc check), the recursive policy needs the TVC inside the accept loop. Logs only.
+        # Accept on training convergence (Euler); the log-TVC is recorded as a diagnostic
+        # and only filters acceptance (reject + retry) when stop_set.reject_tvc_violations.
         max_log_tvc_residual = float(
             jnp.max(log_tvc_residual(train_ics, train_tvc_T, policy, p))
         )
         transversality_ok = bool(max_log_tvc_residual < stop_set.log_tvc_threshold)
-        accepted = stopping_reason == "early_stopping_met" and transversality_ok
+        accepted = stopping_reason == "early_stopping_met" and (
+            transversality_ok or not stop_set.reject_tvc_violations
+        )
         if accepted:
             break
 
@@ -495,8 +498,9 @@ def growth_recursive(
     test_mean_abs_k_rel_error = float(test_df["k_abs_rel_error"].mean())
 
     # Detrended policy kappa'(kappa): trained net vs the shooting baseline (consecutive path points
-    # trace the optimal policy), detrended by z' = (1+g) so the 45-degree fixed points are the
-    # steady states.
+    # trace the optimal policy), detrended by z' = (1+g) so the policy's fixed points lie on
+    # the 45-degree line. Computed ex post for diagnostics only -- never used in training, and
+    # not used by any paper figure; kept for exploration.
     margin = 0.05 * (grid_hi - grid_lo) + 1e-6
     kappa_grid = np.linspace(
         grid_lo - margin, grid_hi + margin, data_set.policy_grid_size

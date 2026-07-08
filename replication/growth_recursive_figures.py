@@ -5,10 +5,12 @@ import pathlib
 import jsonargparse
 import matplotlib.pyplot as plt
 import pandas as pd
+from matplotlib.legend_handler import HandlerTuple
 
 from replication.utilities import QUANTILES, dedup_legend, style, write_summary
 
 FAN = dict(facecolor="gray", alpha=0.5)
+BLUE_FAN = dict(facecolor="b", alpha=0.25)
 
 
 def bands(test_df, cols):
@@ -26,12 +28,17 @@ def fan_panel(
     benchmark=None,
     label=None,
     bench_label=None,
+    line_color="black",
+    fan_kw=None,
 ):
-    plt.plot(t, median, "black", label=label)
+    plt.plot(t, median, color=line_color, label=label)
     if benchmark is not None:
         plt.plot(t, benchmark, "black", linestyle="dashed", label=bench_label)
-    plt.fill_between(t, fan_low, fan_high, **FAN)
-    plt.axvline(x=train_T, color="0.0", linestyle="dashed")
+    plt.fill_between(
+        t, fan_low, fan_high, label="10th--90th percentiles", **(fan_kw or FAN)
+    )
+    if train_T is not None:
+        plt.axvline(x=train_T, color="0.0", linestyle="dashed")
     plt.title(title)
     plt.xlabel(r"Time($t$)")
 
@@ -48,14 +55,14 @@ def fig_fan_kc(test_df, train_T, path):
         q["k"][0.1],
         q["k"][0.9],
         train_T,
-        r"Capital: $\hat{k}(t)$",
+        r"Capital: $k_\theta(t)$",
         benchmark=bar["k_baseline"].values,
-        label=r"$\hat{k}(t)$",
-        bench_label=r"$\bar{k}(t)$",
+        label=r"$k_\theta(t)$: median",
+        bench_label=r"$k(t)$",
     )
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
 
-    plt.subplot(222, sharex=ax)
+    ax2 = plt.subplot(222, sharex=ax)
     fan_panel(
         t,
         q["k_rel_error"][0.5],
@@ -63,7 +70,9 @@ def fig_fan_kc(test_df, train_T, path):
         q["k_rel_error"][0.9],
         train_T,
         r"Relative errors: $\varepsilon_k(t)$",
+        label=r"$\varepsilon_k(t)$: median",
     )
+    dedup_legend(ax2, prop={"size": plt.rcParams["font.size"]})
 
     ax3 = plt.subplot(223, sharex=ax)
     fan_panel(
@@ -72,14 +81,16 @@ def fig_fan_kc(test_df, train_T, path):
         q["c"][0.1],
         q["c"][0.9],
         train_T,
-        r"Consumption: $\hat{c}(t)$",
+        r"Consumption: $c_\theta(t)$",
         benchmark=bar["c_baseline"].values,
-        label=r"$\hat{c}(t)$",
-        bench_label=r"$\bar{c}(t)$",
+        label=r"$c_\theta(t)$: median",
+        bench_label=r"$c(t)$",
+        line_color="b",
+        fan_kw=BLUE_FAN,
     )
     dedup_legend(ax3, prop={"size": plt.rcParams["font.size"]})
 
-    plt.subplot(224, sharex=ax)
+    ax4 = plt.subplot(224, sharex=ax)
     fan_panel(
         t,
         q["c_rel_error"][0.5],
@@ -87,70 +98,56 @@ def fig_fan_kc(test_df, train_T, path):
         q["c_rel_error"][0.9],
         train_T,
         r"Relative errors: $\varepsilon_c(t)$",
+        label=r"$\varepsilon_c(t)$: median",
+        line_color="b",
+        fan_kw=BLUE_FAN,
     )
+    dedup_legend(ax4, prop={"size": plt.rcParams["font.size"]})
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
 
 
-def fig_policy(policy_df, kappa_ss, path):
-    # Steady states (fixed points) are where the policy crosses the 45-degree line.
-    q = (
-        policy_df.groupby("kappa")[["kappa_next_nn", "kappa_next_baseline"]]
-        .quantile(QUANTILES)
-        .unstack()
-    )
-    kappa = q.index.values
-    style((6, 5))
-    ax = plt.gca()
-    plt.plot(kappa, kappa, color="0.6", linestyle=":", label=r"$45^\circ$")
-    plt.plot(
-        kappa,
-        q["kappa_next_baseline"][0.5],
-        "blue",
-        linestyle="dashed",
-        label=r"$\bar{\kappa}'(\kappa)$",
-    )
-    plt.plot(kappa, q["kappa_next_nn"][0.5], "black", label=r"$\hat{\kappa}'(\kappa)$")
-    plt.fill_between(kappa, q["kappa_next_nn"][0.1], q["kappa_next_nn"][0.9], **FAN)
-    for kss in kappa_ss:
-        plt.axvline(kss, color="0.3", linestyle=":", linewidth=0.8)
-    plt.xlabel(r"$\kappa$")
-    plt.ylabel(r"$\kappa'$")
-    plt.title(r"Policy: $\hat{\kappa}'(\kappa)$")
-    dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
-    plt.tight_layout()
-    plt.savefig(path)
-    plt.close()
+# 1x2 overview: capital and consumption paths together on the left, both relative
+# errors on the right; combined band+line legend keys (mirrors the sequential g0).
+def fig_kc_overview(test_df, train_T, path):
+    q, bar = bands(test_df, ["k", "c", "k_rel_error", "c_rel_error"])
+    t = bar.index.values
+    style()
 
+    def series(ax, col, color, fan_kw):
+        (line,) = ax.plot(t, q[col][0.5], color=color)
+        band = ax.fill_between(t, q[col][0.1], q[col][0.9], **fan_kw)
+        return (band, line)
 
-def fig_butterfly_trajectories(test_df, results_df, path):
-    # Capital k over time from each initial condition (the ICs sit on the t=0 axis).
-    # Correct basin in grey, wrong basin in red; non-converged ICs are not plotted. The title
-    # reports how many of the total landed in the correct basin. The dashed lines are the two
-    # steady states k_ss*z(t), the dotted line the kink k_thr*z(t) that splits the basins.
-    k_low = float(results_df["kappa_ss_low"].iloc[0])
-    k_high = float(results_df["kappa_ss_high"].iloc[0])
-    k_thr = float(results_df["kappa_thr"].iloc[0])
-    correct = test_df.groupby("k_0")["basin_correct"].first()
-    n_total, n_correct = int(correct.size), int(correct.sum())
-    z = test_df.groupby("t")["z"].first()
-    style((7, 5))
-    ax = plt.gca()
-    for _, grp in test_df.groupby("k_0"):
-        if grp["basin_correct"].iloc[0]:
-            ax.plot(grp["t"], grp["k"], color="0.5", linewidth=0.8, alpha=0.6)
-    for _, grp in test_df.groupby("k_0"):
-        if grp["false_positive"].iloc[0]:  # converged to the wrong basin
-            ax.plot(grp["t"], grp["k"], color="red", linewidth=1.3, alpha=0.95)
-    ax.plot(z.index, k_low * z, color="k", linestyle="--", linewidth=0.9)
-    ax.plot(z.index, k_high * z, color="k", linestyle="--", linewidth=0.9)
-    ax.plot(z.index, k_thr * z, color="0.4", linestyle=":", linewidth=0.9)
+    ax = plt.subplot(121)
+    (bench_k,) = ax.plot(t, bar["k_baseline"].values, "black", linestyle="dashed")
+    (bench_c,) = ax.plot(t, bar["c_baseline"].values, "b", linestyle="dashed")
+    hk = series(ax, "k", "black", FAN)
+    hc = series(ax, "c", "b", BLUE_FAN)
+    ax.set_title(r"Paths: $k_\theta(t)$, $c_\theta(t)$")
     ax.set_xlabel(r"Time($t$)")
-    ax.set_ylabel(r"$k_t$")
-    ax.set_title(
-        f"Capital trajectories by initial condition\n"
-        f"({n_correct}/{n_total} in correct basin)"
+    ax.legend(
+        [hk, bench_k, hc, bench_c],
+        [r"$k_\theta(t)$", r"$k(t)$", r"$c_\theta(t)$", r"$c(t)$"],
+        handler_map={tuple: HandlerTuple(ndivide=None)},
+        fancybox=False,
+        framealpha=1.0,
+    )
+
+    ax2 = plt.subplot(122, sharex=ax)
+    hek = series(ax2, "k_rel_error", "black", FAN)
+    hec = series(ax2, "c_rel_error", "b", BLUE_FAN)
+    # Plain decimals: the default 1e-5 offset notation is easy to miss at the top.
+    ax2.ticklabel_format(axis="y", style="plain")
+    ax2.set_title(r"Relative errors: $\varepsilon_k(t)$, $\varepsilon_c(t)$")
+    ax2.set_xlabel(r"Time($t$)")
+    ax2.legend(
+        [hek, hec],
+        [r"$\varepsilon_k(t)$", r"$\varepsilon_c(t)$"],
+        handler_map={tuple: HandlerTuple(ndivide=None)},
+        fancybox=False,
+        framealpha=1.0,
     )
     plt.tight_layout()
     plt.savefig(path)
@@ -209,7 +206,7 @@ def fig_generalization(test_df, path):
     plt.close()
 
 
-def figures(output_dir: str = ".results", butterfly: bool = True):
+def figures(output_dir: str = ".results"):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
 
@@ -218,27 +215,17 @@ def figures(output_dir: str = ".results", butterfly: bool = True):
 
     for name in ("g0", "g_positive"):
         test = pd.read_parquet(out / f"growth_recursive_{name}_test_df.parquet")
-        policy = pd.read_parquet(out / f"growth_recursive_{name}_policy_df.parquet")
         results = pd.read_parquet(out / f"growth_recursive_{name}_results.parquet")
         train_T = int(results["train_T"].iloc[0])
-        kappa_ss = [float(results["kappa_ss"].iloc[0])]
-        fig_fan_kc(test, train_T, path(name))
-        fig_policy(policy, kappa_ss, path(f"{name}_policy"))
+        if name == "g_positive":
+            fig_kc_overview(test, train_T, path(name))
+        else:
+            fig_fan_kc(test, train_T, path(name))
 
     # Train-on-two / test-on-six generalization: interpolation vs extrapolation policy error.
     gen = out / "growth_recursive_generalization_test_df.parquet"
     if gen.exists():
         fig_generalization(pd.read_parquet(gen), path("generalization"))
-
-    # Single-seed butterfly basin grids (Euler-only, no transversality trajectory). Off by
-    # default; g0 is the dense grid, g_positive checks basin selection on a balanced-growth path.
-    for bname in ("butterfly_g0", "butterfly_g_positive"):
-        bf = out / f"growth_recursive_{bname}_test_df.parquet"
-        if butterfly and bf.exists():
-            results = pd.read_parquet(out / f"growth_recursive_{bname}_results.parquet")
-            fig_butterfly_trajectories(
-                pd.read_parquet(bf), results, path(f"{bname}_trajectories")
-            )
 
     write_summary(out, "growth_recursive")
     print(f"wrote figures + growth_recursive_summary.json to {output_dir}/")
