@@ -39,7 +39,6 @@ class DataSettings:
     train_t_extra_points: list[int] | None = None
     train_t_values: list[int] | None = None
     test_T: int = 29
-    test_tvc_T: int = 200
 
 
 # Stopping / training-loop criteria (override via stop_set).
@@ -103,8 +102,8 @@ def euler_residual(state, p, sp):
 
 
 # residual = Euler / sqrt(size). Unlike growth there is no initial-condition term: the price
-# has no pinned p(0) (it is forward-looking); the no-bubble selection is checked post hoc via
-# the transversality residual below, not imposed here.
+# has no pinned p(0) (it is forward-looking); no-bubble selection comes from the inductive
+# bias alone and is assessed via the bubble error against p_f on the test range.
 def residual_fn(p, states, sp):
     r = euler_residual(states, p, sp)
     return r / jnp.sqrt(r.size)
@@ -369,9 +368,6 @@ def asset_pricing_sequential(
     interpolation_mean_abs_price_rel_error = float(interp["p_abs_rel_error"].mean())
     interpolation_bubble_mse = float((interp["p_bubble"] ** 2).mean())
 
-    # Transversality (TVC) residual at a long horizon
-    test_tvc_T = jnp.asarray(data_set.test_tvc_T, dtype=dtype)
-    transversality_residual = float(jnp.abs(sp.beta**test_tvc_T * p(test_tvc_T)))
 
     results = {
         "y_0": y_0,
@@ -388,7 +384,6 @@ def asset_pricing_sequential(
         "interpolation_mean_abs_price_rel_error": interpolation_mean_abs_price_rel_error,
         "interpolation_bubble_mse": interpolation_bubble_mse,
         "bubble_mse": bubble_mse,
-        "transversality_residual": transversality_residual,
         "epochs": epoch + 1,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
@@ -400,7 +395,6 @@ def asset_pricing_sequential(
         "train_T": train_T,
         "num_train_t": int(t_train.shape[0]),
         "test_T": int(data_set.test_T),
-        "test_tvc_T": int(data_set.test_tvc_T),
         "H_0": float(jax.device_get(sp.H[0])),
         "H_1": float(jax.device_get(sp.H[1])),
     }

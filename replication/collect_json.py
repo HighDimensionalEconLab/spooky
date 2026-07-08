@@ -175,14 +175,12 @@ def asset_pricing_sequential(out):
                 "num_train_t": int(g0["num_train_t"]),
                 "train_T": int(g0["train_T"]),
                 "test_T": int(g0["test_T"]),
-                "test_tvc_T": int(g0["test_tvc_T"]),
             },
             "overparameterization_ratio": sig(
                 g0["total_params"] / g0["num_train_t"], 2
             ),
             **errors(g0, "g0", ts=(29, 49)),
             "bubble_mse_median": sci(med(g0["bubble_mse"])),
-            "transversality_residual": sci(g0["transversality_residual"]),
             "train_time_median": sig(med(g0["train_time"])),
             "epochs_median": sig(med(g0["epochs"])),
         },
@@ -302,7 +300,6 @@ def growth_sequential(out):
                 "num_train_t": int(g0["num_train_t"]),
                 "train_T": int(g0["train_T"]),
                 "test_T": int(g0["test_T"]),
-                "test_tvc_T": int(g0["test_tvc_T"]),
             },
             "overparameterization_ratio": sig(
                 g0["total_params"] / g0["num_train_t"], 2
