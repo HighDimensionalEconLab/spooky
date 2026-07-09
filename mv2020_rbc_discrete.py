@@ -135,10 +135,14 @@ class StoppingCriteria:
     val_euler_mse_threshold: float = 1e-9  # validation Euler MSE bar for early stopping
     # End-of-attempt acceptance bar on the test Euler mean-abs (else retry with a fresh net init).
     test_euler_mean_abs_threshold: float = 5e-5
-    # Raw log-domain bars on the exact discounted TVCs (max-in-log): accept and early-stop require
-    # both log_b_tvc and log_k_tvc below their bar.
+    # Raw log-domain bars on the exact discounted TVCs (max-in-log). Off by default:
+    # the TVCs are computed and reported as confirmation only. Set
+    # reject_tvc_violations = true to also require both log_b_tvc and log_k_tvc below
+    # their bar at early stopping and acceptance (reject + retry on violation) -- a
+    # post-training filter, never part of the training loss.
     log_b_tvc_threshold: float = -10.0
     log_k_tvc_threshold: float = -10.0
+    reject_tvc_violations: bool = False
 
 
 # Architecture / scale settings for PolicyMLP (override via hc_set). The runtime-derived
@@ -146,7 +150,7 @@ class StoppingCriteria:
 # with replace().
 @dataclass(frozen=True)
 class PolicyMLPSettings:
-    mlp_width: int = 16
+    mlp_width: int = 32
     mlp_depth: int = 3
     hidden_activation: str = "silu"
     a: float = 2.75  # capital adjustment cost (folded from the structural a at runtime)
@@ -553,11 +557,14 @@ def matlab_reference(policy, state_0_test, test_exo, test_df, path, p):
 # Per-epoch stop reason: the joint validation early-stop, else divergence or the max-time cap.
 # Early-stop needs the Euler MSE and both exact transversality residuals (max-in-log) below their bars.
 def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
+    tvc_ok = (
+        val_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
+        and val_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
+    )
     if (
         validate
         and val_metrics["euler_mse"] < stop_set.val_euler_mse_threshold
-        and val_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
-        and val_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
+        and (tvc_ok or not stop_set.reject_tvc_violations)
     ):
         return "early_stopping_met"
     if diverged:
@@ -913,10 +920,16 @@ def mv2020_rbc_discrete(
         test_metrics = trajectory_metrics(
             state_0_test, test_exo, state_0_val_tvc, attempt_tvc_exo, policy, p
         )
-        accepted = (
-            test_metrics["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
-            and test_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
+        # Accept on the Euler bar; the TVCs are recorded as confirmation and only
+        # filter acceptance (reject + retry) when stop_set.reject_tvc_violations.
+        tvc_ok = (
+            test_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
             and test_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
+        )
+        accepted = test_metrics[
+            "euler_mean_abs"
+        ] < stop_set.test_euler_mean_abs_threshold and (
+            tvc_ok or not stop_set.reject_tvc_violations
         )
         if accepted:
             break

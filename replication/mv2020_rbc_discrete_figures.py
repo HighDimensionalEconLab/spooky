@@ -35,23 +35,23 @@ def fig_stochastic(test_df, path):
     ax = plt.subplot(221)
     for _, g in paths:
         plt.plot(g["t"], g["k"], "black", alpha=alpha)
-    plt.title(r"Capital: $k_t$")
+    plt.title(r"Capital paths: $\hat{k}_t$")
     plt.subplot(222, sharex=ax)
     for _, g in paths:
-        plt.plot(g["t"], g["b"], "black", alpha=alpha)
-    plt.title(r"Bonds: $b_t$")
+        plt.plot(g["t"], g["b"], "b", alpha=alpha)
+    plt.title(r"Bond paths: $\hat{b}_t$")
 
     ax_res = plt.subplot(223, sharex=ax)
     for _, g in paths:
-        plt.plot(g["t"], g["bond_res"], "C3", alpha=alpha)
+        plt.plot(g["t"], g["cap_res"], "gray", alpha=alpha)
     plt.yscale("log")
-    plt.title(r"Abs. bond Euler residual")
+    plt.title(r"Abs. capital Euler residual")
     plt.xlabel(r"Time($t$)")
     plt.subplot(224, sharex=ax, sharey=ax_res)
     for _, g in paths:
-        plt.plot(g["t"], g["cap_res"], "C3", alpha=alpha)
+        plt.plot(g["t"], g["bond_res"], "lightblue", alpha=alpha)
     plt.yscale("log")
-    plt.title(r"Abs. capital Euler residual")
+    plt.title(r"Abs. bond Euler residual")
     plt.xlabel(r"Time($t$)")
 
     plt.tight_layout()
@@ -66,8 +66,9 @@ def fig_stochastic_matlab(test_df, path):
     # policy error vs MATLAB as dots, partitioned by who is more Euler-accurate at the
     # point -- middle row = points where the NN wins (red; the discrepancy reflects
     # MATLAB's local inaccuracy), bottom row = points where MATLAB wins (gray; the
-    # NN's). Every point falls in exactly one of the two bottom rows. Columns are
-    # bond/lambda (left) and capital/q (right); the four error panes share a log y.
+    # NN's). Every point falls in exactly one of the two bottom rows. Top row runs
+    # capital (left) / bond (right); the error rows run bond/lambda (left) and
+    # capital/q (right); the four error panes share a log y.
     ig = test_df[test_df["euler_b_matlab"].notna()].assign(
         q_err=lambda d: ((d["q"] - d["q_matlab"]) / d["q_matlab"]).abs(),
         lam_err=lambda d: ((d["lam"] - d["lam_matlab"]) / d["lam_matlab"]).abs(),
@@ -78,15 +79,16 @@ def fig_stochastic_matlab(test_df, path):
     style((10, 11))
 
     ax = plt.subplot(321)
-    plt.plot(share.index, share["bond_better"], "C0")
-    plt.axhline(0.5, ls="--", color="0.6", lw=0.8)
-    plt.ylim(0, 1)
-    plt.title(r"Bond Euler: share NN more accurate")
+    plt.plot(share.index, 100 * share["cap_better"], "C0")
+    plt.axhline(50, ls="--", color="0.6", lw=0.8)
+    plt.ylim(0, 100)
+    plt.ylabel(r"\% of trajectories")
+    plt.title(r"Capital Euler: NN more accurate than FiPIt")
     plt.subplot(322, sharex=ax)
-    plt.plot(share.index, share["cap_better"], "C0")
-    plt.axhline(0.5, ls="--", color="0.6", lw=0.8)
-    plt.ylim(0, 1)
-    plt.title(r"Capital Euler: share NN more accurate")
+    plt.plot(share.index, 100 * share["bond_better"], "C0")
+    plt.axhline(50, ls="--", color="0.6", lw=0.8)
+    plt.ylim(0, 100)
+    plt.title(r"Bond Euler: NN more accurate than FiPIt")
 
     def err_pane(idx, sub, err_col, color, title, share_ax, xlabel):
         a = plt.subplot(idx, sharex=ax, sharey=share_ax)
@@ -120,7 +122,7 @@ def fig_stochastic_matlab(test_df, path):
         ig[~ig["bond_better"]],
         "lam_err",
         "0.4",
-        r"$|\hat{\lambda}-\lambda^*|/|\lambda^*|$, MATLAB lower bond Euler",
+        r"$|\hat{\lambda}-\lambda^*|/|\lambda^*|$, FiPIt lower bond Euler",
         ax_e,
         True,
     )
@@ -129,7 +131,7 @@ def fig_stochastic_matlab(test_df, path):
         ig[~ig["cap_better"]],
         "q_err",
         "0.4",
-        r"$|\hat{q}-q^*|/|q^*|$, MATLAB lower capital Euler",
+        r"$|\hat{q}-q^*|/|q^*|$, FiPIt lower capital Euler",
         ax_e,
         True,
     )
