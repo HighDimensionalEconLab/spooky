@@ -89,7 +89,7 @@ def fig_kc_overview(test_df, train_T, path):
     hk = series(ax, "k", "black", FAN)
     hc = series(ax, "c", "b", BLUE_FAN)
     ax.axvline(x=train_T, color="0.0", linestyle="dashed")
-    ax.set_title(r"Paths: $k_\theta(t)$, $c_\theta(t)$")
+    ax.set_title(r"Capital and Consumption: $k_\theta(t)$, $c_\theta(t)$")
     ax.set_xlabel(r"Time($t$)")
     ax.legend(
         [hk, bench_k, hc, bench_c],

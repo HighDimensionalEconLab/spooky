@@ -55,9 +55,9 @@ def fig_fan_kc(test_df, train_T, path):
         q["k"][0.1],
         q["k"][0.9],
         train_T,
-        r"Capital: $k_\theta(t)$",
+        r"Capital: $\hat{k}(t)$",
         benchmark=bar["k_baseline"].values,
-        label=r"$k_\theta(t)$: median",
+        label=r"$\hat{k}(t)$: median",
         bench_label=r"$k(t)$",
     )
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
@@ -81,9 +81,9 @@ def fig_fan_kc(test_df, train_T, path):
         q["c"][0.1],
         q["c"][0.9],
         train_T,
-        r"Consumption: $c_\theta(t)$",
+        r"Consumption: $\hat{c}(t)$",
         benchmark=bar["c_baseline"].values,
-        label=r"$c_\theta(t)$: median",
+        label=r"$\hat{c}(t)$: median",
         bench_label=r"$c(t)$",
         line_color="b",
         fan_kw=BLUE_FAN,
@@ -125,11 +125,11 @@ def fig_kc_overview(test_df, train_T, path):
     (bench_c,) = ax.plot(t, bar["c_baseline"].values, "b", linestyle="dashed")
     hk = series(ax, "k", "black", FAN)
     hc = series(ax, "c", "b", BLUE_FAN)
-    ax.set_title(r"Paths: $k_\theta(t)$, $c_\theta(t)$")
+    ax.set_title(r"Capital and Consumption: $\hat{k}(t)$, $\hat{c}(t)$")
     ax.set_xlabel(r"Time($t$)")
     ax.legend(
         [hk, bench_k, hc, bench_c],
-        [r"$k_\theta(t)$", r"$k(t)$", r"$c_\theta(t)$", r"$c(t)$"],
+        [r"$\hat{k}(t)$", r"$k(t)$", r"$\hat{c}(t)$", r"$c(t)$"],
         handler_map={tuple: HandlerTuple(ndivide=None)},
         fancybox=False,
         framealpha=1.0,
@@ -160,18 +160,32 @@ def fig_generalization(test_df, path):
     # horizontals mark the two TRAIN ICs, so the band between them is the interpolation region
     # and outside it is extrapolation. Right: |relative policy error| on a log scale -- the two
     # extrapolation ICs (started outside the training range) are visibly worse.
-    cat_color = {"train": "black", "between": "C0", "outside": "C3"}
+    cat_color = {"train": "black", "between": "C0", "outside": "black"}
     train_ics = sorted(test_df.loc[test_df["category"] == "train", "k_0"].unique())
     style((11, 4.5))
 
     ax_k = plt.subplot(121)
+    ax_k.axhspan(
+        train_ics[0], train_ics[-1], color="0.92", zorder=0, label="interpolation region"
+    )
     for k0, grp in test_df.groupby("k_0"):
+        if grp["category"].iloc[0] != "outside":
+            continue  # only the extrapolation ICs; the in-range ones clutter the point
         med = grp.groupby("t")["k"].median()
         ax_k.plot(
             med.index,
             med.values,
             color=cat_color[grp["category"].iloc[0]],
-            label=grp["category"].iloc[0],
+            label=r"$\hat{k}(t)$: two different initial conditions",
+        )
+        bench = grp.groupby("t")["k_baseline"].mean()
+        ax_k.plot(
+            bench.index,
+            bench.values,
+            color="black",
+            linestyle="dashed",
+            linewidth=0.9,
+            label=r"$k(t)$",
         )
     for j, k_train in enumerate(train_ics):
         ax_k.axhline(
@@ -179,27 +193,35 @@ def fig_generalization(test_df, path):
             color="0.5",
             linestyle=":",
             linewidth=1.0,
-            label="training $k_0$" if j == 0 else None,
         )
     ax_k.set_xlabel(r"Time($t$)")
     ax_k.set_ylabel(r"$k_t$")
     ax_k.set_title("Capital by initial condition")
     dedup_legend(ax_k, prop={"size": plt.rcParams["font.size"]})
 
-    ax_e = plt.subplot(122)
+    ax_c = plt.subplot(122)
     for k0, grp in test_df.groupby("k_0"):
-        med = grp.groupby("t")["k_abs_rel_error"].median().clip(lower=1e-12)
-        ax_e.plot(
+        if grp["category"].iloc[0] != "outside":
+            continue
+        med = grp.groupby("t")["c"].median()
+        ax_c.plot(
             med.index,
             med.values,
-            color=cat_color[grp["category"].iloc[0]],
-            label=grp["category"].iloc[0],
+            color="b",
+            label=r"$\hat{c}(t)$: two different initial conditions",
         )
-    ax_e.set_yscale("log")
-    ax_e.set_xlabel(r"Time($t$)")
-    ax_e.set_ylabel(r"$|\varepsilon_k(t)|$")
-    ax_e.set_title("Relative policy error")
-    dedup_legend(ax_e, prop={"size": plt.rcParams["font.size"]})
+        bench = grp.groupby("t")["c_baseline"].mean()
+        ax_c.plot(
+            bench.index,
+            bench.values,
+            color="b",
+            linestyle="dashed",
+            linewidth=0.9,
+            label=r"$c(t)$",
+        )
+    ax_c.set_xlabel(r"Time($t$)")
+    ax_c.set_title("Consumption by initial condition")
+    dedup_legend(ax_c, prop={"size": plt.rcParams["font.size"]})
 
     plt.tight_layout()
     plt.savefig(path)
@@ -217,10 +239,7 @@ def figures(output_dir: str = ".results"):
         test = pd.read_parquet(out / f"growth_recursive_{name}_test_df.parquet")
         results = pd.read_parquet(out / f"growth_recursive_{name}_results.parquet")
         train_T = int(results["train_T"].iloc[0])
-        if name == "g_positive":
-            fig_kc_overview(test, train_T, path(name))
-        else:
-            fig_fan_kc(test, train_T, path(name))
+        fig_kc_overview(test, train_T, path(name))
 
     # Train-on-two / test-on-six generalization: interpolation vs extrapolation policy error.
     gen = out / "growth_recursive_generalization_test_df.parquet"
