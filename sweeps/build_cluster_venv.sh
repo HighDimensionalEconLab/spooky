@@ -29,7 +29,6 @@ MODE="${1:-cpu}"
 # arrive via jax but are listed so a missing wheel fails loudly. pyarrow is NOT here --
 # it comes from the arrow module loaded below (the wheelhouse wheel is a dummy).
 WHEELS="jax jaxlib flax jsonargparse numpy pandas scipy optax matplotlib wandb"
-GRAM_DEPS="jaxtyping wadler-lindig lineax equinox"   # nlls-gram runtime deps, all in wheelhouse
 
 case "$MODE" in
   cpu) module load gcc arrow/24.0.0 python/3.12;                           VENV=.venv-cpu ;;
@@ -44,7 +43,6 @@ python -m venv "$VENV"
 source "$VENV/bin/activate"
 pip install --no-index --upgrade pip >/dev/null
 pip install --no-index $WHEELS
-pip install --no-index $GRAM_DEPS
-pip install --no-deps 'nlls-gram>=0.5.1'
+pip install --no-deps 'nlls-gram>=1.7'
 python -c "import jax, flax, jsonargparse, optax, matplotlib, pandas, pyarrow, scipy, nlls_gram; print('venv ok | jax', jax.__version__, '| devices', jax.devices())"
 echo "BUILD_DONE (${VENV})"

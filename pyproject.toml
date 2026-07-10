@@ -24,6 +24,9 @@ dependencies = [
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+# The committed .ipynb are rendered outputs of the .qmd sources (kept for GitHub
+# preview); lint the sources, not the build artifacts.
+extend-exclude = ["notebooks/*.ipynb"]
 
 [tool.ruff.lint]
 # Ruff defaults (E4/E7/E9 + F) plus import sorting. The example scripts use a

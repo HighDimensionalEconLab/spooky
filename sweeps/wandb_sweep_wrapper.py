@@ -21,7 +21,7 @@ import numpy as np
 #       --sweep_settings.script=stochastic_growth_rl.py \
 #       --sweep_settings.sort_criteria=test_abs_rel_error \
 #       --sweep_settings.num_seeds=5 \
-#       --mlp_depth=3 --opt_set.max_epochs=20   # passed through to the function
+#       --mlp_depth=3 --stop_set.max_epochs=20   # passed through to the function
 
 
 def main():
