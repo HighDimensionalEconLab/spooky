@@ -26,23 +26,23 @@ def fig_stochastic(test_df, path):
     ax = plt.subplot(221)
     for _, g in paths:
         plt.plot(g["t"], g["k"], "black", alpha=alpha)
-    plt.title(r"Capital: $k_t$")
+    plt.title(r"Capital paths: $\hat{k}(t)$")
     plt.subplot(222, sharex=ax)
     for _, g in paths:
-        plt.plot(g["t"], g["b"], "black", alpha=alpha)
-    plt.title(r"Bonds: $b_t$")
+        plt.plot(g["t"], g["b"], "b", alpha=alpha)
+    plt.title(r"Bond paths: $\hat{b}(t)$")
 
     ax_res = plt.subplot(223, sharex=ax)
     for _, g in paths:
-        plt.plot(g["t"], g["bond_res"], "C3", alpha=alpha)
+        plt.plot(g["t"], g["cap_res"], "gray", alpha=alpha)
     plt.yscale("log")
-    plt.title(r"Abs. bond Euler residual")
+    plt.title(r"Abs. capital Euler residual")
     plt.xlabel(r"Time($t$)")
     plt.subplot(224, sharex=ax, sharey=ax_res)
     for _, g in paths:
-        plt.plot(g["t"], g["cap_res"], "C3", alpha=alpha)
+        plt.plot(g["t"], g["bond_res"], "lightblue", alpha=alpha)
     plt.yscale("log")
-    plt.title(r"Abs. capital Euler residual")
+    plt.title(r"Abs. bond Euler residual")
     plt.xlabel(r"Time($t$)")
 
     plt.tight_layout()
@@ -53,8 +53,13 @@ def fig_stochastic(test_df, path):
 def figures(output_dir: str = ".results"):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
-    test_df = pd.read_parquet(out / "mv2020_rbc_continuous_stochastic_test_df.parquet")
-    fig_stochastic(test_df, str(out / "mv2020_rbc_continuous_stochastic.pdf"))
+    # one figure per bond IC (debtor / neutral / creditor); skip any not generated
+    for name in ("stochastic", "stochastic_neutral", "stochastic_creditor"):
+        f = out / f"mv2020_rbc_continuous_{name}_test_df.parquet"
+        if f.exists():
+            fig_stochastic(
+                pd.read_parquet(f), str(out / f"mv2020_rbc_continuous_{name}.pdf")
+            )
     write_summary(out, "mv2020_rbc_continuous")
     print(f"wrote mv2020_rbc_continuous figures to {output_dir}/")
 

@@ -38,8 +38,11 @@ def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
             hyperparameters=hyperparameters,
         )
 
-    # ensemble of stochastic test trajectories from a debtor IC (b < 0)
-    go("stochastic", b_0=-120.0, stop_set=stoch_stop)
+    # ensembles of stochastic test trajectories from three bond ICs (debtor /
+    # neutral / creditor), matching the JME-response sweep at k_0 = 630
+    go("stochastic", b_0=-100.0, stop_set=stoch_stop)
+    go("stochastic_neutral", b_0=0.0, stop_set=stoch_stop)
+    go("stochastic_creditor", b_0=100.0, stop_set=stoch_stop)
 
 
 if __name__ == "__main__":

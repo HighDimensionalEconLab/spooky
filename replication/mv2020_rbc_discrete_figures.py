@@ -35,11 +35,11 @@ def fig_stochastic(test_df, path):
     ax = plt.subplot(221)
     for _, g in paths:
         plt.plot(g["t"], g["k"], "black", alpha=alpha)
-    plt.title(r"Capital paths: $\hat{k}_t$")
+    plt.title(r"Capital paths: $\hat{k}(t)$")
     plt.subplot(222, sharex=ax)
     for _, g in paths:
         plt.plot(g["t"], g["b"], "b", alpha=alpha)
-    plt.title(r"Bond paths: $\hat{b}_t$")
+    plt.title(r"Bond paths: $\hat{b}(t)$")
 
     ax_res = plt.subplot(223, sharex=ax)
     for _, g in paths:
