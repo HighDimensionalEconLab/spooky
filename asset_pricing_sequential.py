@@ -100,11 +100,21 @@ def euler_residual(state, p, sp):
     return y_t + sp.beta * p(t + 1.0) - p(t)
 
 
-# residual = Euler / sqrt(size). Unlike growth there is no initial-condition term: the price
-# has no pinned p(0) (it is forward-looking); no-bubble selection comes from the inductive
-# bias alone and is assessed via the bubble error against p_f on the test range.
-def residual_fn(p, states, sp):
-    r = euler_residual(states, p, sp)
+# Solver-inert residual inputs: the fixed architecture (static) and the simulated
+# training states.
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    train_states: jax.Array
+
+
+# residual = Euler / sqrt(size), pure over (theta, args, sp). Unlike growth there is no
+# initial-condition term: the price has no pinned p(0) (it is forward-looking); no-bubble
+# selection comes from the inductive bias alone and is assessed via the bubble error
+# against p_f on the test range.
+def residual_fn(theta, args, sp):
+    p = nnx.merge(args.graphdef, theta)
+    r = euler_residual(args.train_states, p, sp)
     return r / jnp.sqrt(r.size)
 
 
@@ -190,12 +200,10 @@ def asset_pricing_sequential(
     graphdef, _ = nnx.split(
         SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
     )
-
-    def lm_residual(theta, states):
-        return residual_fn(nnx.merge(graphdef, theta), states, sp)
+    args = ResidualArgs(graphdef=graphdef, train_states=train_states)
 
     solver = UnderdeterminedLevenbergMarquardt(
-        lm_residual,
+        residual_fn,
         linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
@@ -206,8 +214,8 @@ def asset_pricing_sequential(
 
     # solver.update takes a single step forward over the trainable weights theta
     @jax.jit
-    def train_step(theta, lm_state):
-        return solver.update(theta, lm_state, train_states)
+    def train_step(theta, lm_state, args, sp):
+        return solver.update(theta, lm_state, args, p=sp)
 
     compile_time = np.nan
     if measure_compilation:
@@ -218,7 +226,7 @@ def asset_pricing_sequential(
         )
         compile_start = time.perf_counter()
         jax.block_until_ready(
-            train_step(warm_theta, solver.init(warm_theta, train_states))
+            train_step(warm_theta, solver.init(warm_theta, args, p=sp), args, sp)
         )
         compile_time = time.perf_counter() - compile_start
 
@@ -227,7 +235,7 @@ def asset_pricing_sequential(
         p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
         # Get the initial trainable weights theta of the approximation
         _, theta = nnx.split(p, nnx.Param)
-        lm_state = solver.init(theta, train_states)
+        lm_state = solver.init(theta, args, p=sp)
         snapshots = [snapshot(test_states, p, sp, 0)] if record_snapshots else []
 
         start_time = time.perf_counter()
@@ -237,7 +245,7 @@ def asset_pricing_sequential(
         for epoch in range(stop_set.max_epochs):
             for _ in range(stop_set.train_steps_per_epoch):
                 # Step returns updated weights theta, LM solver state, and step info
-                theta, lm_state, info = train_step(theta, lm_state)
+                theta, lm_state, info = train_step(theta, lm_state, args, sp)
                 step_idx += 1
                 if record_snapshots:
                     snapshots.append(

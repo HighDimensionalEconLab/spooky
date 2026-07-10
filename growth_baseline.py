@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+from flax import struct
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
 # Detrended economics (kappa = k/z) and the shooting-method reference solution, shared across the
@@ -24,6 +25,47 @@ def fhat_k(kappa, p):  # detrended marginal product, kinked at kappa = kappa_thr
     return jnp.where(kappa > p.kappa_thr, p.b1 * base, base)
 
 
+# Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'.
+def c_tilde(kappa, kappa_next, p):
+    return jnp.maximum(
+        fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
+    )
+
+
+# Detrended Euler residual.
+def euler_det(kappa, kappa_next, kappa_next2, p):
+    c_t = c_tilde(kappa, kappa_next, p)
+    c_next = c_tilde(kappa_next, kappa_next2, p)
+    fhat_k_next = fhat_k(kappa_next, p)
+    return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
+        p.beta * (1.0 - p.delta + fhat_k_next)
+    )
+
+
+# Endpoint pins of the two-point problem (each shape (1,), in the solve dtype).
+@struct.dataclass
+class ShootingArgs:
+    kappa_0: jax.Array
+    kappa_ss: jax.Array
+
+
+# Euler rows on the interior nodes; euler_det is elementwise, so slice instead of vmap.
+def shooting_residual(interior, args, p):
+    path = jnp.concatenate([args.kappa_0, interior, args.kappa_ss])
+    return euler_det(path[:-2], path[1:-1], path[2:], p)
+
+
+shooting_solver = UnderdeterminedLevenbergMarquardt(
+    shooting_residual, init_damping=1e-3, geodesic_acceleration=False
+)
+
+
+# One compilation per grid size n, shared across every (p, kappa_0, kappa_ss).
+@jax.jit
+def shooting_step(x, state, args, p):
+    return shooting_solver.update(x, state, args, p=p)
+
+
 # Shooting-method baseline in detrended kappa-space: solve the deterministic Euler two-point problem
 # from kappa_0 to the steady state kappa_ss with an underdetermined LM solver, returning the optimal
 # path (n+1 points) and its final residual loss. lru_cached on p, so repeated ICs across seeds reuse
@@ -32,45 +74,14 @@ def fhat_k(kappa, p):  # detrended marginal product, kinked at kappa = kappa_thr
 def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
     # Detrended kappa-space.
     dtype = jnp.float64 if use_float64 else jnp.float32
-
-    # Detrended resource constraint c~ = fhat(kappa) + (1-delta)kappa - (1+g)kappa'.
-    def c_tilde(kappa, kappa_next):
-        return jnp.maximum(
-            fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
-        )
-
-    # Detrended Euler residual.
-    def euler_det(kappa, kappa_next, kappa_next2):
-        c_t = c_tilde(kappa, kappa_next)
-        c_next = c_tilde(kappa_next, kappa_next2)
-        fhat_k_next = fhat_k(kappa_next, p)
-        return p.sigma * jnp.log((1.0 + p.g) * c_next / c_t) - jnp.log(
-            p.beta * (1.0 - p.delta + fhat_k_next)
-        )
-
-    # Euler rows on the interior nodes; euler_det is elementwise, so slice instead of vmap.
-    def residual(interior, _batch):
-        path = jnp.concatenate(
-            [
-                jnp.array([kappa_0], dtype=dtype),
-                interior,
-                jnp.array([kappa_ss], dtype=dtype),
-            ]
-        )
-        return euler_det(path[:-2], path[1:-1], path[2:])
-
-    solver = UnderdeterminedLevenbergMarquardt(
-        residual, init_damping=1e-3, geodesic_acceleration=False
+    args = ShootingArgs(
+        kappa_0=jnp.array([kappa_0], dtype=dtype),
+        kappa_ss=jnp.array([kappa_ss], dtype=dtype),
     )
-
-    @jax.jit
-    def step(x, state):
-        return solver.update(x, state, None)
-
     x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    state = solver.init(x)
+    state = shooting_solver.init(x, args, p=p)
     for _ in range(400):
-        x, state, info = step(x, state)
+        x, state, info = shooting_step(x, state, args, p)
         loss = float(info.loss)
         if loss < 1e-22:
             break
@@ -95,9 +106,7 @@ def shooting_baseline_df(kappa_0s, targets, z_0, p, n, use_float64):
         kappa = kappa_path[:-1]
         kappa_next = kappa_path[1:]
         z = z_0 * (1.0 + g) ** np.arange(len(kappa))
-        c_tilde = jnp.maximum(
-            fhat(kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa_next, 1e-12
-        )
+        c_tilde_path = c_tilde(kappa, kappa_next, p)
         pieces.append(
             pd.DataFrame(
                 {
@@ -107,7 +116,7 @@ def shooting_baseline_df(kappa_0s, targets, z_0, p, n, use_float64):
                     "kappa_next": kappa_next,
                     "k": z * kappa,
                     "k_next": (1.0 + g) * z * kappa_next,
-                    "c": z * np.asarray(c_tilde),
+                    "c": z * np.asarray(c_tilde_path),
                     "mpk": np.asarray(fhat_k(kappa, p)),
                 }
             )

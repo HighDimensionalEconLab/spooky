@@ -536,6 +536,41 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
+# Solver-inert residual inputs: the fixed architecture (static), the repeated initial
+# states for the Euler and no-Ponzi simulations, the sampled exo-state index paths for
+# both (resampled at each epoch boundary via args.replace(...), which keeps the treedef
+# stable so nothing recompiles), and the no-Ponzi weight/normalization scalars.
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    state_0: jax.Array
+    state_0_tvc: jax.Array
+    exo: jax.Array
+    exo_tvc: jax.Array
+    tvc_penalty: jax.Array
+    y_0: jax.Array
+
+
+# Euler rows on the policy's own simulation (/sqrt(n)), plus the terminal no-Ponzi row on
+# the longer auxiliary simulation (weighted by tvc_penalty); pure over (theta, args, p).
+def residual_fn(theta, args, p):
+    policy = nnx.merge(args.graphdef, theta)
+    traj, _ = simulate(args.state_0, p.states[args.exo[:, 1:]], policy, p)
+    euler_b, euler_k = euler_residuals(
+        traj.reshape(-1, 5), args.exo[:, :-1].reshape(-1), policy, p
+    )
+    euler = jnp.concatenate([euler_b, euler_k])
+    resid = euler / jnp.sqrt(euler.size)
+    # Terminal no-Ponzi row from the terminal states: the present value of terminal debt
+    # discounted at the world rate (beta = 1/R_bar exactly here), normalized by initial
+    # output -- beta^T |b_T| / y_0 -> 0 on the saddle path, weighted by tvc_penalty. Selects
+    # the bond level like the exact discounted TVC but with no marginal-utility factor.
+    T = args.exo_tvc.shape[1] - 1
+    _, final = simulate(args.state_0_tvc, p.states[args.exo_tvc[:, 1:]], policy, p)
+    b_row = p.beta**T * jnp.abs(final[:, 1]) / args.y_0
+    return jnp.concatenate([resid, args.tvc_penalty * b_row])
+
+
 def mv2020_rbc_discrete_tvc(
     k_0: float = 731.0,
     b_0: float = 0.0,
@@ -675,26 +710,6 @@ def mv2020_rbc_discrete_tvc(
     # Fixed policy architecture as a graphdef; the trained weights theta live in the Param pytree.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Euler rows on the policy's own simulation (/sqrt(n)), plus the terminal no-Ponzi row on the
-    # longer auxiliary simulation (weighted by tvc_penalty).
-    def residual_fn(theta, batch):
-        policy = nnx.merge(graphdef, theta)
-        exo, exo_tvc = batch
-        traj, _ = simulate(state_0_train, p.states[exo[:, 1:]], policy, p)
-        euler_b, euler_k = euler_residuals(
-            traj.reshape(-1, 5), exo[:, :-1].reshape(-1), policy, p
-        )
-        euler = jnp.concatenate([euler_b, euler_k])
-        resid = euler / jnp.sqrt(euler.size)
-        # Terminal no-Ponzi row from the terminal states: the present value of terminal debt
-        # discounted at the world rate (beta = 1/R_bar exactly here), normalized by initial
-        # output -- beta^T |b_T| / y_0 -> 0 on the saddle path, weighted by tvc_penalty. Selects
-        # the bond level like the exact discounted TVC but with no marginal-utility factor.
-        T = exo_tvc.shape[1] - 1
-        _, final = simulate(state_0_train_tvc, p.states[exo_tvc[:, 1:]], policy, p)
-        b_row = p.beta**T * jnp.abs(final[:, 1]) / y_0
-        return jnp.concatenate([resid, data_set.tvc_penalty * b_row])
-
     # Gram-form Levenberg-Marquardt: more parameters than rows, so the damped step factors the
     # small n x n dual system; a step is accepted iff the SSQ decreases. One architecture across
     # attempts, so train_step compiles once.
@@ -709,8 +724,14 @@ def mv2020_rbc_discrete_tvc(
     )
 
     @jax.jit
-    def train_step(theta, lm_state, batch):
-        return solver.update(theta, lm_state, batch)
+    def train_step(theta, lm_state, args, p):
+        return solver.update(theta, lm_state, args, p=p)
+
+    # Fresh LM state (reset damping + Jacobian cache) at attempt starts and data-lifetime
+    # boundaries; jitted since init evaluates the residual once to size the cache.
+    @jax.jit
+    def init_lm_state(theta, args, p):
+        return solver.init(theta, args, p=p)
 
     # Validation/test diagnostics: Euler MSE / mean-abs on the (short) Euler simulation, plus the
     # bond/capital transversality (max-in-log) on the (long) TVC simulation. trajectory_metrics
@@ -769,18 +790,23 @@ def mv2020_rbc_discrete_tvc(
         _, theta = nnx.split(policy, nnx.Param)
         # One training data lifetime: fresh exogenous trajectories for the Euler and TVC
         # simulations, resampled at each epoch boundary.
-        batch = (
-            simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs),
-            simulate_markov_chain(
+        args = ResidualArgs(
+            graphdef=graphdef,
+            state_0=state_0_train,
+            state_0_tvc=state_0_train_tvc,
+            exo=simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs),
+            exo_tvc=simulate_markov_chain(
                 s_0_train_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
             ),
+            tvc_penalty=jnp.asarray(data_set.tvc_penalty, dtype=dtype),
+            y_0=jnp.asarray(y_0, dtype=dtype),
         )
-        lm_state = solver.init(theta, batch)
+        lm_state = init_lm_state(theta, args, p)
 
         # Warm up the jitted loop functions so train_time excludes compilation.
         if measure_compilation:
             compile_start = time.perf_counter()
-            warmup = train_step(theta, lm_state, batch)
+            warmup = train_step(theta, lm_state, args, p)
             if validate:
                 warmup_val_exo = simulate_markov_chain(
                     s_0_val, p.P_cumsum, data_set.train_T, rngs
@@ -820,8 +846,8 @@ def mv2020_rbc_discrete_tvc(
         for epoch in range(stop_set.max_epochs):
             for step in range(stop_set.train_steps_per_epoch):
                 if record_trajectories:
-                    record_frame(attempt, epoch, step, theta, batch[0])
-                theta, lm_state, info = train_step(theta, lm_state, batch)
+                    record_frame(attempt, epoch, step, theta, args.exo)
+                theta, lm_state, info = train_step(theta, lm_state, args, p)
             train_loss = float(info.loss)
             if not np.isfinite(train_loss):
                 # Candidate overflowed to nan; report the kept (prior finite) iterate.
@@ -868,19 +894,21 @@ def mv2020_rbc_discrete_tvc(
             if reason is not None:
                 stopping_reason = reason
                 break
-            batch = (
-                simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs),
-                simulate_markov_chain(
+            args = args.replace(
+                exo=simulate_markov_chain(
+                    s_0_train, p.P_cumsum, data_set.train_T, rngs
+                ),
+                exo_tvc=simulate_markov_chain(
                     s_0_train_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
                 ),
             )
             # Reset the LM damping between data lifetimes.
-            lm_state = solver.init(theta, batch)
+            lm_state = init_lm_state(theta, args, p)
         train_time = time.perf_counter() - start_time
         policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, theta, batch[0])
+            record_frame(attempt, epoch + 1, 0, theta, args.exo)
         test_exo = simulate_markov_chain(s_0_test, p.P_cumsum, data_set.test_T, rngs)
         test_df = simulation_df(state_0_test, test_exo, policy, p)
         # Euler on fresh test data, bond/capital TVC on a fresh long simulation (reusing the val TVC

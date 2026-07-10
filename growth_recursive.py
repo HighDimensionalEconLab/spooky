@@ -243,6 +243,26 @@ def fhat(kappa, p):
     return p.a * jnp.maximum(base, p.b1 * base - p.b2)
 
 
+# Solver-inert residual inputs: the fixed architecture and simulation horizon (both
+# static) and the training initial conditions.
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    train_T: int = struct.field(pytree_node=False)
+    train_ics: jax.Array
+
+
+# Training residual: Euler rows on the simulated trajectory, scaled by 1/sqrt(size), pure
+# over (theta, args, p). The softplus(0) flat init (z*k_scale*softplus(0) = z*k_0) selects
+# the butterfly basin, so no transversality penalty row is needed in training; the log-TVC
+# enters only at the accept/retry gate in the driver.
+def residual_fn(theta, args, p):
+    policy = nnx.merge(args.graphdef, theta)
+    traj, _ = simulate(args.train_ics, args.train_T, policy, p)
+    euler = euler_residual(traj.reshape(-1, 2), policy, p)
+    return euler / jnp.sqrt(euler.size)
+
+
 def growth_recursive(
     k_0: float | list[float] = 0.4,
     z_0: float = 1.0,
@@ -365,16 +385,7 @@ def growth_recursive(
 
     train_T = data_set.train_T
     train_tvc_T = data_set.train_tvc_T  # transversality accept/retry simulation horizon
-
-    # Training residual: Euler rows on the simulated trajectory, scaled by 1/sqrt(size).
-    # The softplus(0) flat init (z*k_scale*softplus(0) = z*k_0) selects the butterfly basin,
-    # so no transversality penalty row is needed in training; the log-TVC enters only at the
-    # accept/retry gate below.
-    def residual_fn(theta, state0s):
-        policy = nnx.merge(graphdef, theta)
-        traj, _ = simulate(state0s, train_T, policy, p)
-        euler = euler_residual(traj.reshape(-1, 2), policy, p)
-        return euler / jnp.sqrt(euler.size)
+    args = ResidualArgs(graphdef=graphdef, train_T=train_T, train_ics=train_ics)
 
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
@@ -387,8 +398,8 @@ def growth_recursive(
     )
 
     @jax.jit
-    def train_step(theta, lm_state, batch):
-        return solver.update(theta, lm_state, batch)
+    def train_step(theta, lm_state, args, p):
+        return solver.update(theta, lm_state, args, p=p)
 
     frames = []
 
@@ -405,12 +416,12 @@ def growth_recursive(
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        lm_state = solver.init(theta, train_ics)
+        lm_state = solver.init(theta, args, p=p)
 
         if measure_compilation:
             # Warm up train_step once to isolate its compile time (the only jit in the loop).
             compile_start = time.perf_counter()
-            warm_theta, warm_lm_state, _ = train_step(theta, lm_state, train_ics)
+            warm_theta, warm_lm_state, _ = train_step(theta, lm_state, args, p)
             jax.block_until_ready((warm_theta, warm_lm_state))
             compile_time = time.perf_counter() - compile_start
 
@@ -421,7 +432,7 @@ def growth_recursive(
             for step in range(stop_set.train_steps_per_epoch):
                 if record_trajectories:
                     record_frame(attempt, epoch, step, theta, train_ics)
-                theta, lm_state, info = train_step(theta, lm_state, train_ics)
+                theta, lm_state, info = train_step(theta, lm_state, args, p)
             train_loss = float(info.loss)
             if not np.isfinite(train_loss):
                 train_loss = float(info.loss_old)

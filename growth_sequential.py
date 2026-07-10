@@ -138,11 +138,20 @@ def euler_residual(state, k, p):
     )
 
 
-# residual = [Euler ; k(0) - k_0] / sqrt(size)
-def residual_fn(k, states, p):
-    euler = euler_residual(states, k, p)
-    t_0 = jnp.asarray(0.0, dtype=euler.dtype)
-    ic = k(t_0) - p.k_0
+# Solver-inert residual inputs: the fixed architecture (static), the simulated training
+# states, and the initial-condition time as a dtype scalar.
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    train_states: jax.Array
+    t_0: jax.Array
+
+
+# residual = [Euler ; k(t_0) - k_0] / sqrt(size), pure over (theta, args, p).
+def residual_fn(theta, args, p):
+    k = nnx.merge(args.graphdef, theta)
+    euler = euler_residual(args.train_states, k, p)
+    ic = k(args.t_0) - p.k_0
     resid = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return resid / jnp.sqrt(resid.size)
 
@@ -296,13 +305,15 @@ def growth_sequential(
     graphdef, _ = nnx.split(
         SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
     )
+    args = ResidualArgs(
+        graphdef=graphdef,
+        train_states=train_states,
+        t_0=jnp.zeros((), dtype=dtype),
+    )
     accepted = False
 
-    def lm_residual(theta, states):
-        return residual_fn(nnx.merge(graphdef, theta), states, p)
-
     solver = UnderdeterminedLevenbergMarquardt(
-        lm_residual,
+        residual_fn,
         linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
@@ -312,8 +323,8 @@ def growth_sequential(
     )
 
     @jax.jit
-    def train_step(theta, lm_state):
-        return solver.update(theta, lm_state, train_states)
+    def train_step(theta, lm_state, args, p):
+        return solver.update(theta, lm_state, args, p=p)
 
     compile_time = np.nan
     if measure_compilation:
@@ -324,14 +335,14 @@ def growth_sequential(
         )
         compile_start = time.perf_counter()
         jax.block_until_ready(
-            train_step(warm_theta, solver.init(warm_theta, train_states))
+            train_step(warm_theta, solver.init(warm_theta, args, p=p), args, p)
         )
         compile_time = time.perf_counter() - compile_start
 
     for attempt in range(1, stop_set.num_attempts + 1):
         k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(k, nnx.Param)
-        lm_state = solver.init(theta, train_states)
+        lm_state = solver.init(theta, args, p=p)
         snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
 
         start_time = time.perf_counter()
@@ -340,7 +351,7 @@ def growth_sequential(
         step_idx = 0
         for epoch in range(stop_set.max_epochs):
             for _ in range(stop_set.train_steps_per_epoch):
-                theta, lm_state, info = train_step(theta, lm_state)
+                theta, lm_state, info = train_step(theta, lm_state, args, p)
                 step_idx += 1
                 if record_snapshots:
                     snapshots.append(

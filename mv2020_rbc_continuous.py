@@ -456,6 +456,28 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
+# Solver-inert residual inputs: the fixed architecture (static), the repeated initial
+# states, and the sampled AR(1) exo paths (resampled at each epoch boundary via
+# args.replace(exo=...), which keeps the treedef stable so nothing recompiles).
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    state_0: jax.Array
+    exo: jax.Array
+
+
+# Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss, pure over
+# (theta, args, p). Saddle-path selection comes from the (k', b') parameterization's
+# identity-map inductive bias; the exact transversality conditions are checked post hoc
+# by the early-stop/acceptance gates.
+def residual_fn(theta, args, p):
+    policy = nnx.merge(args.graphdef, theta)
+    traj, _ = simulate(args.state_0, args.exo[:, 1:], policy, p)
+    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
+    euler = jnp.concatenate([euler_b, euler_k])
+    return euler / jnp.sqrt(euler.size)
+
+
 def mv2020_rbc_continuous(
     k_0: float = 630.0,
     b_0: float = 0.0,
@@ -600,16 +622,6 @@ def mv2020_rbc_continuous(
     # Fixed policy architecture as a graphdef; the trained weights theta live in the Param pytree.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss. Saddle-path
-    # selection comes from the (k', b') parameterization's identity-map inductive bias; the exact
-    # transversality conditions are checked post hoc by the early-stop/acceptance gates.
-    def residual_fn(theta, exo):
-        policy = nnx.merge(graphdef, theta)
-        traj, _ = simulate(state_0_train, exo[:, 1:], policy, p)
-        euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
-        euler = jnp.concatenate([euler_b, euler_k])
-        return euler / jnp.sqrt(euler.size)
-
     # Gram-form Levenberg-Marquardt: more parameters than rows, so the damped step factors the
     # small n x n dual system; a step is accepted iff the SSQ decreases. One architecture across
     # attempts, so train_step compiles once.
@@ -624,8 +636,14 @@ def mv2020_rbc_continuous(
     )
 
     @jax.jit
-    def train_step(theta, lm_state, batch):
-        return solver.update(theta, lm_state, batch)
+    def train_step(theta, lm_state, args, p):
+        return solver.update(theta, lm_state, args, p=p)
+
+    # Fresh LM state (reset damping + Jacobian cache) at attempt starts and data-lifetime
+    # boundaries; jitted since init evaluates the residual once to size the cache.
+    @jax.jit
+    def init_lm_state(theta, args, p):
+        return solver.init(theta, args, p=p)
 
     # Validation/test diagnostics: Euler MSE / mean-abs on the (short) Euler simulation, plus the
     # bond/capital transversality (max-in-log) on the (long) TVC simulation. trajectory_metrics
@@ -674,13 +692,17 @@ def mv2020_rbc_continuous(
         _, theta = nnx.split(policy, nnx.Param)
         # One training data lifetime: fresh exogenous trajectories for the Euler simulation,
         # resampled at each epoch boundary.
-        batch = simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs)
-        lm_state = solver.init(theta, batch)
+        args = ResidualArgs(
+            graphdef=graphdef,
+            state_0=state_0_train,
+            exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs),
+        )
+        lm_state = init_lm_state(theta, args, p)
 
         # Warm up the jitted loop functions so train_time excludes compilation.
         if measure_compilation:
             compile_start = time.perf_counter()
-            warmup = train_step(theta, lm_state, batch)
+            warmup = train_step(theta, lm_state, args, p)
             if validate:
                 warmup_val_exo = simulate_exo(
                     exo_0_val, p.rho, L_shock, data_set.train_T, rngs
@@ -712,8 +734,8 @@ def mv2020_rbc_continuous(
         for epoch in range(stop_set.max_epochs):
             for step in range(stop_set.train_steps_per_epoch):
                 if record_trajectories:
-                    record_frame(attempt, epoch, step, theta, batch)
-                theta, lm_state, info = train_step(theta, lm_state, batch)
+                    record_frame(attempt, epoch, step, theta, args.exo)
+                theta, lm_state, info = train_step(theta, lm_state, args, p)
             train_loss = float(info.loss)
             if not np.isfinite(train_loss):
                 # Candidate overflowed to nan; report the kept (prior finite) iterate.
@@ -760,14 +782,16 @@ def mv2020_rbc_continuous(
             if reason is not None:
                 stopping_reason = reason
                 break
-            batch = simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs)
+            args = args.replace(
+                exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs)
+            )
             # Reset the LM damping between data lifetimes.
-            lm_state = solver.init(theta, batch)
+            lm_state = init_lm_state(theta, args, p)
         train_time = time.perf_counter() - start_time
         policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, theta, batch)
+            record_frame(attempt, epoch + 1, 0, theta, args.exo)
         test_exo = simulate_exo(exo_0_test, p.rho, L_shock, data_set.test_T, rngs)
         test_df = simulation_df(state_0_test, test_exo, policy, p)
         # Euler on fresh test data, bond/capital TVC on a fresh long simulation (reusing the val TVC
