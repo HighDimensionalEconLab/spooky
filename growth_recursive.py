@@ -378,7 +378,6 @@ def growth_recursive(
 
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
-        jac="vjp",
         linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
@@ -406,7 +405,7 @@ def growth_recursive(
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        lm_state = solver.init(dtype)
+        lm_state = solver.init(theta, train_ics)
 
         if measure_compilation:
             # Warm up train_step once to isolate its compile time (the only jit in the loop).

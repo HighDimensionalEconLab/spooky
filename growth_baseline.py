@@ -59,14 +59,16 @@ def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
         )
         return euler_det(path[:-2], path[1:-1], path[2:])
 
-    solver = UnderdeterminedLevenbergMarquardt(residual, jac="vjp", init_damping=1e-3)
+    solver = UnderdeterminedLevenbergMarquardt(
+        residual, init_damping=1e-3, geodesic_acceleration=False
+    )
 
     @jax.jit
     def step(x, state):
         return solver.update(x, state, None)
 
     x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    state = solver.init(dtype)
+    state = solver.init(x)
     for _ in range(400):
         x, state, info = step(x, state)
         loss = float(info.loss)

@@ -131,7 +131,7 @@ for attempt in range(N_ATTEMPTS):
         PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED + attempt)),
         nnx.Param,
     )
-    lm_state = solver.init(jnp.float64)
+    lm_state = solver.init(theta)
     for _ in range(N_STEPS):
         theta, lm_state, info = train_step(theta, lm_state)
     policy = nnx.merge(graphdef, theta)

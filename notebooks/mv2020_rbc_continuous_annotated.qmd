@@ -656,8 +656,8 @@ the next lifetime. Training-fan snapshots are recorded every `RECORD_EVERY` step
 
 ```{python}
 rngs = nnx.Rngs(SEED)
-lm_state = solver.init(jnp.float32)
 batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
+lm_state = solver.init(theta, batch)
 frames = []
 global_step = 0
 if SAVE_VIDEO:
@@ -686,7 +686,7 @@ for epoch in range(MAX_EPOCHS):
         print(f"early stop at epoch {epoch}")
         break
     batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
-    lm_state = solver.init(jnp.float32)  # reset damping for the next data lifetime
+    lm_state = solver.init(theta, batch)  # reset damping for the next data lifetime
 policy = nnx.merge(graphdef, theta)
 if SAVE_VIDEO:
     snap = simulation_df(state_0_train, batch, policy)

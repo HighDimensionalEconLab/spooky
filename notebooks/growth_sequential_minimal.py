@@ -80,7 +80,7 @@ def train_step(theta, lm_state):
     return solver.update(theta, lm_state, t_train)
 
 
-lm_state = solver.init(jnp.float64)
+lm_state = solver.init(theta, t_train)
 for step in range(N_STEPS):
     theta, lm_state, info = train_step(theta, lm_state)
 k = nnx.merge(graphdef, theta)

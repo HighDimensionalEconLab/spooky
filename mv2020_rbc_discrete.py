@@ -738,7 +738,6 @@ def mv2020_rbc_discrete(
     # attempts, so train_step compiles once.
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
-        jac="vjp",
         linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
@@ -806,10 +805,10 @@ def mv2020_rbc_discrete(
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        lm_state = solver.init(dtype)
         # One training data lifetime: fresh exogenous trajectories for the Euler simulation,
         # resampled at each epoch boundary.
         batch = simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs)
+        lm_state = solver.init(theta, batch)
 
         # Warm up the jitted loop functions so train_time excludes compilation.
         if measure_compilation:
@@ -904,7 +903,7 @@ def mv2020_rbc_discrete(
                 break
             batch = simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs)
             # Reset the LM damping between data lifetimes.
-            lm_state = solver.init(dtype)
+            lm_state = solver.init(theta, batch)
         train_time = time.perf_counter() - start_time
         policy = nnx.merge(graphdef, theta)
 

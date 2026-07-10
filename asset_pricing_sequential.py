@@ -282,7 +282,6 @@ def asset_pricing_sequential(
 
         solver = UnderdeterminedLevenbergMarquardt(
             lm_residual,
-            jac="vjp",
             linear_solver="cholesky",
             init_damping=opt_set.init_damping,
             damping_decrease=opt_set.damping_decrease,
@@ -304,7 +303,9 @@ def asset_pricing_sequential(
                 SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
             )
             compile_start = time.perf_counter()
-            jax.block_until_ready(train_step(warm_theta, solver.init(dtype)))
+            jax.block_until_ready(
+                train_step(warm_theta, solver.init(warm_theta, train_states))
+            )
             compile_time = time.perf_counter() - compile_start
 
         accepted = False
@@ -312,7 +313,7 @@ def asset_pricing_sequential(
             p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
             # Get the initial trainable weights theta of the approximation
             _, theta = nnx.split(p, nnx.Param)
-            lm_state = solver.init(dtype)
+            lm_state = solver.init(theta, train_states)
             snapshots = [snapshot(test_states, p, sp, 0)] if record_snapshots else []
 
             start_time = time.perf_counter()
@@ -367,7 +368,6 @@ def asset_pricing_sequential(
     interpolation_euler_mean_abs = float(interp["euler_residual"].abs().mean())
     interpolation_mean_abs_price_rel_error = float(interp["p_abs_rel_error"].mean())
     interpolation_bubble_mse = float((interp["p_bubble"] ** 2).mean())
-
 
     results = {
         "y_0": y_0,
