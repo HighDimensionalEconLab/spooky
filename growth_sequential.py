@@ -9,7 +9,6 @@ import jax
 import jax.numpy as jnp
 import jsonargparse
 import numpy as np
-import optax
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
@@ -293,162 +292,82 @@ def growth_sequential(
     hc_set = replace(hc_set, output_scale=output_scale)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are
-    # all differentiable; shared by both optimizer interfaces below.
+    # all differentiable.
     graphdef, _ = nnx.split(
         SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
     )
     accepted = False
 
-    # The LM has a different iteration interface than the optax optimizers
-    if opt_set.optimizer != "gram-lm":
-        if opt_set.optimizer == "lbfgs":
-            tx = optax.lbfgs(
-                memory_size=opt_set.lbfgs_memory_size,
-                linesearch=optax.scale_by_zoom_linesearch(
-                    max_linesearch_steps=opt_set.lbfgs_linesearch_steps
-                ),
-            )
-        else:  # adam
-            schedule = optax.exponential_decay(
-                init_value=opt_set.lr,
-                transition_steps=opt_set.decay_steps,
-                decay_rate=opt_set.decay_rate,
-                staircase=True,
-            )
-            tx = optax.adam(schedule, b1=opt_set.adam_b1, b2=opt_set.adam_b2)
+    def lm_residual(theta, states):
+        return residual_fn(nnx.merge(graphdef, theta), states, p)
 
-        @nnx.jit
-        def train_step(k, optimizer):
-            def loss_fn(m):
-                return jnp.sum(residual_fn(m, train_states, p) ** 2)
+    solver = UnderdeterminedLevenbergMarquardt(
+        lm_residual,
+        linear_solver="cholesky",
+        init_damping=opt_set.init_damping,
+        damping_decrease=opt_set.damping_decrease,
+        damping_increase=opt_set.damping_increase,
+        geodesic_acceleration=opt_set.geodesic_acceleration,
+        geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
+    )
 
-            # Line-search value_fn over the trainable weights theta; harmlessly
-            # ignored by optimizers without a line search (e.g. adam).
-            def loss_theta(theta):
-                return loss_fn(nnx.merge(graphdef, theta))
+    @jax.jit
+    def train_step(theta, lm_state):
+        return solver.update(theta, lm_state, train_states)
 
-            loss, grads = nnx.value_and_grad(loss_fn)(k)
-            optimizer.update(k, grads, grad=grads, value=loss, value_fn=loss_theta)
-            return loss
-
-        compile_time = np.nan
-        if measure_compilation:
-            # Warmup only triggers/times JIT compilation; Rngs(0) since the random
-            # draw is discarded.
-            warm_k = SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0))
-            warm_opt = nnx.Optimizer(warm_k, tx, wrt=nnx.Param)
-            compile_start = time.perf_counter()
-            jax.block_until_ready(train_step(warm_k, warm_opt))
-            compile_time = time.perf_counter() - compile_start
-
-        for attempt in range(1, stop_set.num_attempts + 1):
-            k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
-            optimizer = nnx.Optimizer(k, tx, wrt=nnx.Param)
-            snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
-
-            start_time = time.perf_counter()
-            stopping_reason = "max_epochs"
-            train_loss = np.nan
-            step_idx = 0
-            for epoch in range(stop_set.max_epochs):
-                for _ in range(stop_set.train_steps_per_epoch):
-                    loss = train_step(k, optimizer)
-                    step_idx += 1
-                    if record_snapshots:
-                        snapshots.append(snapshot(test_states, k, p, step_idx))
-                train_loss = float(loss)
-                if verbose:
-                    print(
-                        f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e}"
-                    )
-                reason = stop_reason(
-                    train_loss,
-                    not np.isfinite(train_loss),
-                    time.perf_counter() - start_time,
-                    stop_set,
-                )
-                if reason:
-                    stopping_reason = reason
-                    break
-            train_time = time.perf_counter() - start_time
-            accepted = stopping_reason == "early_stopping_met"
-            if accepted:
-                break
-
-    else:  # gram-lm
-
-        def lm_residual(theta, states):
-            return residual_fn(nnx.merge(graphdef, theta), states, p)
-
-        solver = UnderdeterminedLevenbergMarquardt(
-            lm_residual,
-            linear_solver="cholesky",
-            init_damping=opt_set.init_damping,
-            damping_decrease=opt_set.damping_decrease,
-            damping_increase=opt_set.damping_increase,
-            geodesic_acceleration=opt_set.geodesic_acceleration,
-            geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
+    compile_time = np.nan
+    if measure_compilation:
+        # Warmup only triggers/times JIT compilation; Rngs(0) since the random
+        # draw is discarded.
+        _, warm_theta = nnx.split(
+            SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
         )
+        compile_start = time.perf_counter()
+        jax.block_until_ready(
+            train_step(warm_theta, solver.init(warm_theta, train_states))
+        )
+        compile_time = time.perf_counter() - compile_start
 
-        @jax.jit
-        def train_step(theta, lm_state):
-            return solver.update(theta, lm_state, train_states)
+    for attempt in range(1, stop_set.num_attempts + 1):
+        k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
+        _, theta = nnx.split(k, nnx.Param)
+        lm_state = solver.init(theta, train_states)
+        snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
 
-        compile_time = np.nan
-        if measure_compilation:
-            # Warmup only triggers/times JIT compilation; Rngs(0) since the random
-            # draw is discarded.
-            _, warm_theta = nnx.split(
-                SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
-            )
-            compile_start = time.perf_counter()
-            jax.block_until_ready(
-                train_step(warm_theta, solver.init(warm_theta, train_states))
-            )
-            compile_time = time.perf_counter() - compile_start
-
-        for attempt in range(1, stop_set.num_attempts + 1):
-            k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
-            _, theta = nnx.split(k, nnx.Param)
-            lm_state = solver.init(theta, train_states)
-            snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
-
-            start_time = time.perf_counter()
-            stopping_reason = "max_epochs"
-            train_loss = np.nan
-            step_idx = 0
-            for epoch in range(stop_set.max_epochs):
-                for _ in range(stop_set.train_steps_per_epoch):
-                    theta, lm_state, info = train_step(theta, lm_state)
-                    step_idx += 1
-                    if record_snapshots:
-                        snapshots.append(
-                            snapshot(
-                                test_states, nnx.merge(graphdef, theta), p, step_idx
-                            )
-                        )
-                train_loss = float(info.loss)
-                if not np.isfinite(train_loss):
-                    train_loss = float(info.loss_old)
-                if verbose:
-                    print(
-                        f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
-                        f"damping={float(lm_state.damping):.1e}"
+        start_time = time.perf_counter()
+        stopping_reason = "max_epochs"
+        train_loss = np.nan
+        step_idx = 0
+        for epoch in range(stop_set.max_epochs):
+            for _ in range(stop_set.train_steps_per_epoch):
+                theta, lm_state, info = train_step(theta, lm_state)
+                step_idx += 1
+                if record_snapshots:
+                    snapshots.append(
+                        snapshot(test_states, nnx.merge(graphdef, theta), p, step_idx)
                     )
-                reason = stop_reason(
-                    train_loss,
-                    not np.isfinite(float(info.loss_candidate)),
-                    time.perf_counter() - start_time,
-                    stop_set,
+            train_loss = float(info.loss)
+            if not np.isfinite(train_loss):
+                train_loss = float(info.loss_old)
+            if verbose:
+                print(
+                    f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
+                    f"damping={float(lm_state.damping):.1e}"
                 )
-                if reason:
-                    stopping_reason = reason
-                    break
-            train_time = time.perf_counter() - start_time
-            k = nnx.merge(graphdef, theta)
-            accepted = stopping_reason == "early_stopping_met"
-            if accepted:
+            reason = stop_reason(
+                train_loss,
+                not np.isfinite(float(info.loss_candidate)),
+                time.perf_counter() - start_time,
+                stop_set,
+            )
+            if reason:
+                stopping_reason = reason
                 break
+        train_time = time.perf_counter() - start_time
+        k = nnx.merge(graphdef, theta)
+        accepted = stopping_reason == "early_stopping_met"
+        if accepted:
+            break
 
     train_df = snapshot(train_states, k, p)
     test_df = snapshot(test_states, k, p)
@@ -473,7 +392,6 @@ def growth_sequential(
         "g": g,
         "sigma": sigma,
         "seed": seed,
-        "optimizer": opt_set.optimizer,
         "train_loss": train_loss,
         "test_loss": test_loss,
         "test_euler_mean_abs": test_euler_mean_abs,

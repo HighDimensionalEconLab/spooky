@@ -35,7 +35,7 @@ g = -0.1          # dividend growth rate
 c = 0.01          # dividend drift
 ```
 
-Parameters used for the algorithm.  The main driver supports other optimizers such as Adam and LBFGS, but we will use the classic Levenberg–Marquardt optimizer.  By using the NLLS structure, Levenberg-Marquardt tends to be far faster and require far less tuning than alternatives.
+Parameters used for the algorithm.  We use the classic Levenberg–Marquardt optimizer: by using the NLLS structure, it tends to be far faster and require far less tuning than first-order alternatives such as Adam or LBFGS.
 
 ```{python}
 WIDTH = 32        # hidden width of the price network

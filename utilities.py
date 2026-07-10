@@ -16,25 +16,14 @@ ACTIVATIONS = {
 }
 
 
-# Optimizer settings shared across solvers; gram-lm-only drivers read just the LM subset.
+# Gram-form Levenberg-Marquardt settings shared across solvers (override via opt_set).
 @dataclass(frozen=True)
 class OptimizerSettings:
-    optimizer: str = "gram-lm"  # "gram-lm" | "adam" | "lbfgs"
-    # LM settings
     init_damping: float = 1e-5
     damping_decrease: float = 0.35
     damping_increase: float = 8.0
     geodesic_acceleration: bool = True
     geodesic_acceptance_ratio: float = 0.8
-    # Adam settings
-    lr: float = 1e-3
-    decay_rate: float = 0.99
-    decay_steps: int = 100
-    adam_b1: float = 0.9
-    adam_b2: float = 0.999
-    # L-BFGS settings
-    lbfgs_memory_size: int = 100
-    lbfgs_linesearch_steps: int = 20
 
 
 # MLP architecture / output settings for SequentialMLP (override via hc_set).

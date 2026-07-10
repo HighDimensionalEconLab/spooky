@@ -75,7 +75,7 @@ uv run python asset_pricing_sequential.py
 uv run python growth_sequential.py --use_float64=false --seed=1 --stop_set.train_loss_threshold=1e-7
 
 # nested settings via inline JSON (opt_set = optimizer, stop_set = stopping criteria)
-uv run python asset_pricing_sequential.py --opt_set='{"optimizer": "gram-lm", "geodesic_acceleration": false}'
+uv run python asset_pricing_sequential.py --opt_set='{"geodesic_acceleration": false}'
 
 # dump config to a yaml file
 uv run python asset_pricing_sequential.py --print_config > config.yaml
@@ -99,30 +99,9 @@ Two variations per `<driver>` (in `notebooks/`, present where applicable):
 - **Annotated** `<driver>_annotated.ipynb` — self-contained version with the algorithm inlined and exposition on each step.
 
 ## Optimization
-The default optimizer is the classic NLLS algorithm [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm), which mixes [Gauss–Newton](https://en.wikipedia.org/wiki/Gauss–Newton_algorithm) with gradient descent. Since the underdetermined system is typically fat rather than tall, the ideal algorithm solves the dual form using gram matrices. See the package [`nlls-gram`](https://pypi.org/project/nlls-gram/) for details.
+The optimizer is the classic NLLS algorithm [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm), which mixes [Gauss–Newton](https://en.wikipedia.org/wiki/Gauss–Newton_algorithm) with gradient descent. Since the underdetermined system is typically fat rather than tall, the ideal algorithm solves the dual form using gram matrices. See the package [`nlls-gram`](https://pypi.org/project/nlls-gram/) for details. By using the NLLS structure, Levenberg–Marquardt is both the fastest and most robust for this class of problems, with little tuning required, and it tends to converge to the zero-residual solution for underdetermined problems.
 
-The annotated notebooks implement this directly, but all drivers have additional support for `lbfgs` and `adam`.
-
-For example, all optimizers reach the same default `1e-12` tolerance on `asset_pricing_sequential` — `lbfgs` needs more steps than the gram-LM default, and `adam` needs far more:
-
-```bash
-uv run python asset_pricing_sequential.py \
-  --opt_set='{"optimizer": "lbfgs"}' \
-  --stop_set='{"max_epochs": 500, "train_steps_per_epoch": 10}'
-
-uv run python asset_pricing_sequential.py \
-  --opt_set='{"optimizer": "adam", "lr": 0.01, "decay_rate": 0.9, "decay_steps": 2000}' \
-  --stop_set='{"max_epochs": 4000, "train_steps_per_epoch": 50, "max_train_time": 600}'
-```
-
-**NOTES ON OPTIMIZER CHOICE**:
-- `lm`: By using the NLLS structure, Levenberg-Marquardt is both the fastest and most robust for this class of problems, with little tuning required.  The `geodesic` option can give a significant speedup for some problems, but will sometimes lead to divergence.
-- `lbfgs` tends to be fast and require limited tuning when it works.
-  - However, it is sometimes less robust since it does not use the NLLS structure of the residuals, and it can get stuck above the interpolation threshold and fail to converge.  This is unlike LM which tends to converge to the zero-residual solution for underdetermined problems.
-  - The `lbfgs` optimizer requires a line search to be stable - which makes calling the optimizer more verbose, but it is a good choice for many problems.
-- `adam` can sometimes be fast when perfectly tuned, but is almost always the least robust and slowest solver for this class of problems.
-  - Unlike the others, `adam` typically requires a tuning process of choosing the `lr` parameter and the decay schedule
-  - With `adam` and other `sgd` tuning is often required to gain any convergence at all, and is not simply a question of small increases in performance.  However, once well tuned `adam` can sometimes provide good generalization performance (although it is sometimes more likely to overfit if it is run without any early stopping).
+For comparison with first-order scalar-loss optimizers, `growth_sequential_optax.py` is a standalone [optax](https://github.com/google-deepmind/optax) variant of the sequential growth solver (L-BFGS by default, Adam optionally); see its header comment for usage.
 
 ## License
 
