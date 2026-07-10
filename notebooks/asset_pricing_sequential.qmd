@@ -181,7 +181,7 @@ plt.show()
 ```
 
 ```{python}
-pd.Series(results_x)[["test_mean_abs_price_rel_error", "transversality_residual", "stopping_reason"]]
+pd.Series(results_x)[["test_mean_abs_price_rel_error", "bubble_mse", "stopping_reason"]]
 ```
 
 ## Experiment 3 — positive growth + exponential rescaling
