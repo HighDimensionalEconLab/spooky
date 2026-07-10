@@ -111,9 +111,8 @@ class DataSettings:
     train_tvc_T: int = 200  # auxiliary TVC simulation horizon
     num_train_trajectories: int = 4
     num_train_tvc_trajectories: int = 8  # auxiliary simulations carrying the TVC row
-    num_val_trajectories: int = (
-        4  # Euler validation simulations (0 = no val/early stop)
-    )
+    # Euler validation simulations (0 = no val/early stop)
+    num_val_trajectories: int = 4
     num_val_tvc_trajectories: int = 4
     test_T: int = 50
     num_test_trajectories: int = 50
