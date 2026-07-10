@@ -577,7 +577,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
 # args.replace(exo=...), which keeps the treedef stable so nothing recompiles).
 @struct.dataclass
 class ResidualArgs:
-    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    graphdef: nnx.GraphDef
     state_0: jax.Array
     exo: jax.Array
 

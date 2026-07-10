@@ -541,7 +541,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
 # stable so nothing recompiles), and the no-Ponzi weight/normalization scalars.
 @struct.dataclass
 class ResidualArgs:
-    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    graphdef: nnx.GraphDef
     state_0: jax.Array
     state_0_tvc: jax.Array
     exo: jax.Array

@@ -104,7 +104,7 @@ def euler_residual(state, p, sp):
 # training states.
 @struct.dataclass
 class ResidualArgs:
-    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    graphdef: nnx.GraphDef
     train_states: jax.Array
 
 
