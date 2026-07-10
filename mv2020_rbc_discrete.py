@@ -756,16 +756,6 @@ def mv2020_rbc_discrete(
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
 
-    @jax.jit
-    def train_step(theta, lm_state, args, p):
-        return solver.update(theta, lm_state, args, p=p)
-
-    # Fresh LM state (reset damping + Jacobian cache) at attempt starts and data-lifetime
-    # boundaries; jitted since init evaluates the residual once to size the cache.
-    @jax.jit
-    def init_lm_state(theta, args, p):
-        return solver.init(theta, args, p=p)
-
     # Validation/test diagnostics: Euler MSE / mean-abs on the (short) Euler simulation, plus the
     # bond/capital transversality (max-in-log) on the (long) TVC simulation. trajectory_metrics
     # returns plain host floats, so callers read scalars directly.
@@ -828,12 +818,19 @@ def mv2020_rbc_discrete(
             state_0=state_0_train,
             exo=simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs),
         )
-        lm_state = init_lm_state(theta, args, p)
 
-        # Warm up the jitted loop functions so train_time excludes compilation.
+        # Warm up the jitted loop functions so train_time excludes compilation --
+        # atol=inf stops the solve at its initial convergence check.
         if measure_compilation:
             compile_start = time.perf_counter()
-            warmup = train_step(theta, lm_state, args, p)
+            warmup = solver.solve(
+                theta,
+                args,
+                p=p,
+                max_steps=stop_set.train_steps_per_epoch,
+                atol=jnp.inf,
+                save_steps=record_trajectories,
+            ).x
             if validate:
                 warmup_val_exo = simulate_markov_chain(
                     s_0_val, p.P_cumsum, data_set.train_T, rngs
@@ -871,10 +868,27 @@ def mv2020_rbc_discrete(
         train_loss = np.nan
         epoch = -1
         for epoch in range(stop_set.max_epochs):
-            for step in range(stop_set.train_steps_per_epoch):
-                if record_trajectories:
-                    record_frame(attempt, epoch, step, theta, args.exo)
-                theta, lm_state, info = train_step(theta, lm_state, args, p)
+            # One data lifetime: a fixed block of LM steps in a single jitted solve,
+            # started from a fresh LM state (the between-lifetime damping reset).
+            result = solver.solve(
+                theta,
+                args,
+                p=p,
+                max_steps=stop_set.train_steps_per_epoch,
+                save_steps=record_trajectories,
+            )
+            theta, lm_state, info = result.x, result.lm_state, result.info
+            if record_trajectories:
+                # Rows 0..steps-1 of the history are this lifetime's pre-step
+                # iterates; the final iterate is recorded once after the loop.
+                for step in range(int(result.steps)):
+                    record_frame(
+                        attempt,
+                        epoch,
+                        step,
+                        jax.tree.map(lambda buf, s=step: buf[s], result.x_history),
+                        args.exo,
+                    )
             train_loss = float(info.loss)
             if not np.isfinite(train_loss):
                 # Candidate overflowed to nan; report the kept (prior finite) iterate.
@@ -924,8 +938,6 @@ def mv2020_rbc_discrete(
             args = args.replace(
                 exo=simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs)
             )
-            # Reset the LM damping between data lifetimes.
-            lm_state = init_lm_state(theta, args, p)
         train_time = time.perf_counter() - start_time
         policy = nnx.merge(graphdef, theta)
 

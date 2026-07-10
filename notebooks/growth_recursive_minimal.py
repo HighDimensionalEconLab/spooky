@@ -118,12 +118,6 @@ def residual_fn(theta, _data):
 
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
 
-
-@jax.jit
-def train_step(theta, lm_state):
-    return solver.update(theta, lm_state, None)
-
-
 # Solve, then check transversality ex post; a low Euler loss can still hide a capital
 # bubble, so a flagged run is retried from a fresh initialization.
 for attempt in range(N_ATTEMPTS):
@@ -131,19 +125,19 @@ for attempt in range(N_ATTEMPTS):
         PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED + attempt)),
         nnx.Param,
     )
-    lm_state = solver.init(theta)
-    for _ in range(N_STEPS):
-        theta, lm_state, info = train_step(theta, lm_state)
-    policy = nnx.merge(graphdef, theta)
+    result = solver.solve(theta, max_steps=N_STEPS)
+    policy = nnx.merge(graphdef, result.x)
     tvc = log_tvc(jnp.array([z_0, k_0]), TVC_T, policy)
-    if float(info.loss) < 1e-9 and math.isfinite(tvc) and tvc < 1.0:
+    if float(result.info.loss) < 1e-9 and math.isfinite(tvc) and tvc < 1.0:
         break
 
 traj, _ = simulate(train_ics, TEST_T, policy)
 euler = euler_residual(traj.reshape(-1, 2), policy)
 kappa_settled = float(traj[0, -1, 1] / traj[0, -1, 0])
 
-print(f"final loss: {float(info.loss):.3e}   (accepted on attempt {attempt + 1})")
+print(
+    f"final loss: {float(result.info.loss):.3e}   (accepted on attempt {attempt + 1})"
+)
 print(f"mean |Euler residual|: {float(jnp.abs(euler).mean()):.3e}")
 print(f"log-TVC at t={TVC_T}: {tvc:.3f}   (should be << 0)")
 print(f"settled kappa={kappa_settled:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")

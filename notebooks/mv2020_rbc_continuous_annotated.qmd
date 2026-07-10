@@ -534,13 +534,15 @@ enter only as held-out **diagnostics** that gate early stopping.
 
 Training proceeds in **epochs**, exactly as in the production solver. One epoch is one
 *data lifetime*: a freshly drawn shock realization held fixed for `STEPS_PER_EPOCH`
-Gram-form Levenberg–Marquardt steps. At each epoch boundary we evaluate a held-out
-**validation** set and **early-stop** once its Euler MSE and both transversality
-residuals fall below their bars; otherwise we resample the shocks and reset the LM
-damping for the next lifetime. The solver
+Gram-form Levenberg–Marquardt steps, run as one jitted `solver.solve` call per
+lifetime (each solve starts from a fresh LM state, which is the between-lifetime
+damping reset). At each epoch boundary we evaluate a held-out **validation** set and
+**early-stop** once its Euler MSE and both transversality residuals fall below their
+bars; otherwise we resample the shocks for the next lifetime. The solver
 ([`nlls-gram`](https://pypi.org/project/nlls-gram/)) is built with the production's
 tuned damping schedule and geodesic acceptance — the known-good single-precision
-settings — and `residual_fn` closes over the current epoch's shock draw.
+settings — and `residual_fn` takes the current epoch's shock draw as its data
+argument.
 
 ```{python}
 TRAIN_T = 40          # horizon the Euler equations are collocated on
@@ -590,10 +592,6 @@ solver = UnderdeterminedLevenbergMarquardt(
     damping_decrease=0.3,
     damping_increase=8.0,
 )
-
-@jax.jit
-def train_step(theta, lm_state, batch):
-    return solver.update(theta, lm_state, batch)
 ```
 
 
@@ -657,20 +655,23 @@ the next lifetime. Training-fan snapshots are recorded every `RECORD_EVERY` step
 ```{python}
 rngs = nnx.Rngs(SEED)
 batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
-lm_state = solver.init(theta, batch)
 frames = []
-global_step = 0
 if SAVE_VIDEO:
-    print(f"SAVE_VIDEO = True: recording a training-fan snapshot every {RECORD_EVERY} steps — "
-          "this re-simulates the fan each time and slows the loop (set SAVE_VIDEO = False to skip).")
+    print(f"SAVE_VIDEO = True: recording a training-fan snapshot every {RECORD_EVERY} steps "
+          "from the solve's saved iterate history (set SAVE_VIDEO = False to skip).")
 for epoch in range(MAX_EPOCHS):
-    for step in range(STEPS_PER_EPOCH):
-        if SAVE_VIDEO and global_step % RECORD_EVERY == 0:
-            snap = simulation_df(state_0_train, batch, nnx.merge(graphdef, theta))
-            snap.insert(0, "frame", len(frames))
-            frames.append(snap)
-        theta, lm_state, info = train_step(theta, lm_state, batch)
-        global_step += 1
+    # One data lifetime in a single jitted solve, started from a fresh LM state
+    # (the between-lifetime damping reset).
+    result = solver.solve(theta, batch, max_steps=STEPS_PER_EPOCH, save_steps=SAVE_VIDEO)
+    theta, info = result.x, result.info
+    if SAVE_VIDEO:
+        # Rows 0..steps-1 of the history are this lifetime's pre-step iterates.
+        for step in range(int(result.steps)):
+            if (epoch * STEPS_PER_EPOCH + step) % RECORD_EVERY == 0:
+                theta_s = jax.tree.map(lambda buf, s=step: buf[s], result.x_history)
+                snap = simulation_df(state_0_train, batch, nnx.merge(graphdef, theta_s))
+                snap.insert(0, "frame", len(frames))
+                frames.append(snap)
     m = validation_metrics(
         theta,
         simulate_exo(exo_0_val, TRAIN_T, rngs),
@@ -686,7 +687,6 @@ for epoch in range(MAX_EPOCHS):
         print(f"early stop at epoch {epoch}")
         break
     batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
-    lm_state = solver.init(theta, batch)  # reset damping for the next data lifetime
 policy = nnx.merge(graphdef, theta)
 if SAVE_VIDEO:
     snap = simulation_df(state_0_train, batch, policy)

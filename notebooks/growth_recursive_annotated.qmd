@@ -278,27 +278,21 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
         graphdef, theta = nnx.split(net, nnx.Param)
 
-        def residual_fn(theta, _batch):
+        def residual_fn(theta):
             policy = nnx.merge(graphdef, theta)
             traj, _ = simulate(train_ics, TRAIN_T, policy, p)
             r = euler_residual(traj.reshape(-1, 2), policy, p)
             return r / jnp.sqrt(r.size)
 
         solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-
-        @jax.jit
-        def train_step(theta, lm_state):
-            return solver.update(theta, lm_state, None)
-
-        lm_state = solver.init(theta)
-        for _ in range(n_steps):
-            theta, lm_state, info = train_step(theta, lm_state)
-        policy = nnx.merge(graphdef, theta)
+        result = solver.solve(theta, max_steps=n_steps)
+        loss = float(result.info.loss)
+        policy = nnx.merge(graphdef, result.x)
 
         max_tvc = max(log_tvc(ic, TVC_T, policy, p) for ic in train_ics)
-        if float(info.loss) < 1e-9 and math.isfinite(max_tvc) and max_tvc < 1.0:
-            return policy, float(info.loss)
-    return policy, float(info.loss)
+        if loss < 1e-9 and math.isfinite(max_tvc) and max_tvc < 1.0:
+            return policy, loss
+    return policy, loss
 ```
 
 The learned **detrended policy** $\kappa'(\kappa)$ on a grid: feed states

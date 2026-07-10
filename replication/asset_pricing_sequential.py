@@ -10,7 +10,7 @@ enable_compilation_cache()
 
 def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     output_dir = ".results" if use_float64 else ".results_float32"
-    train_loss_threshold = 1e-12 if use_float64 else 1e-7
+    train_loss_threshold = 5e-14 if use_float64 else 5e-9
     mlp = dict(
         mlp_depth=3,
         mlp_width=32,
@@ -27,8 +27,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         measure_compilation=False,
         stop_set=dict(
             train_loss_threshold=train_loss_threshold,
-            max_epochs=200,
-            max_train_time=60.0,
+            max_steps=1000,
         ),
     )
     meta = dict(

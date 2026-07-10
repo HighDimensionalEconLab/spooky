@@ -60,12 +60,6 @@ shooting_solver = UnderdeterminedLevenbergMarquardt(
 )
 
 
-# One compilation per grid size n, shared across every (p, kappa_0, kappa_ss).
-@jax.jit
-def shooting_step(x, state, args, p):
-    return shooting_solver.update(x, state, args, p=p)
-
-
 # Shooting-method baseline in detrended kappa-space: solve the deterministic Euler two-point problem
 # from kappa_0 to the steady state kappa_ss with an underdetermined LM solver, returning the optimal
 # path (n+1 points) and its final residual loss. lru_cached on p, so repeated ICs across seeds reuse
@@ -79,16 +73,10 @@ def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
         kappa_ss=jnp.array([kappa_ss], dtype=dtype),
     )
     x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    state = shooting_solver.init(x, args, p=p)
-    for _ in range(400):
-        x, state, info = shooting_step(x, state, args, p)
-        loss = float(info.loss)
-        if loss < 1e-22:
-            break
-    path = jnp.concatenate(
-        [jnp.array([kappa_0], dtype=dtype), x, jnp.array([kappa_ss], dtype=dtype)]
-    )
-    return np.asarray(path), loss
+    # atol = sqrt(1e-22): stop at a machine-noise Euler SSQ on the path.
+    result = shooting_solver.solve(x, args, p=p, max_steps=400, atol=1e-11)
+    path = jnp.concatenate([args.kappa_0, result.x, args.kappa_ss])
+    return np.asarray(path), float(result.info.loss)
 
 
 # Re-trended shooting baseline over a set of test ICs, as a (trajectory, t)-indexed DataFrame.

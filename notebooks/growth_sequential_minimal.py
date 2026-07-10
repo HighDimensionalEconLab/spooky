@@ -73,17 +73,8 @@ def residual_fn(theta, t):
 
 
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-
-
-@jax.jit
-def train_step(theta, lm_state):
-    return solver.update(theta, lm_state, t_train)
-
-
-lm_state = solver.init(theta, t_train)
-for step in range(N_STEPS):
-    theta, lm_state, info = train_step(theta, lm_state)
-k = nnx.merge(graphdef, theta)
+result = solver.solve(theta, t_train, max_steps=N_STEPS)
+k = nnx.merge(graphdef, result.x)
 
 k_test = jax.vmap(k)(t_test)
 euler_train = euler_residual(t_train, k)
@@ -94,7 +85,7 @@ T_tvc = jnp.asarray(200.0)
 c_tvc = consumption(k(T_tvc), k(T_tvc + 1.0))
 log_tvc = T_tvc * jnp.log(beta) - sigma * jnp.log(c_tvc) + jnp.log(k(T_tvc + 1.0))
 
-print(f"final loss: {float(info.loss):.3e}")
+print(f"final loss: {float(result.info.loss):.3e}")
 print(
     f"mean |Euler residual| train: {float(jnp.abs(euler_train).mean()):.3e}"
     f"   test: {float(jnp.abs(euler_test).mean()):.3e}"

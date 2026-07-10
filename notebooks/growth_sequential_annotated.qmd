@@ -225,24 +225,19 @@ We minimize with Levenberg–Marquardt solver ([`nlls-gram`](https://pypi.org/pr
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
 ```
 
-`solver.update` takes one LM step over `theta`, returning the new weights, the
-updated solver state, and step info. We wrap it in
-[`jax.jit`](https://jax.readthedocs.io/en/latest/jit-compilation.html): the first
-call traces and compiles.
+`solver.solve` runs the whole training loop as one jitted
+[`while_loop`](https://jax.readthedocs.io/en/latest/_autosummary/jax.lax.while_loop.html)
+of LM steps (each step is `solver.update`), returning the trained weights, the final
+step info, and the step count on an `LMSolveResult`. `max_steps` bounds the loop and
+an optional `atol` stops early when the residual norm falls below it.
 
 ```{python}
-@jax.jit
-def train_step(theta, lm_state):
-    return solver.update(theta, lm_state, t_train)
-
 graphdef, theta = nnx.split(k_net, nnx.Param)
-lm_state = solver.init(theta, t_train)
-for step in range(N_STEPS):
-    theta, lm_state, info = train_step(theta, lm_state)
-print(f"final loss: {float(info.loss):.3e}")
+result = solver.solve(theta, t_train, max_steps=N_STEPS)
+print(f"final loss: {float(result.info.loss):.3e} after {int(result.steps)} steps")
 
 # map from theta back to k_{\theta}
-k = nnx.merge(graphdef, theta)
+k = nnx.merge(graphdef, result.x)
 ```
 
 ## Results

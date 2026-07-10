@@ -63,25 +63,15 @@ def residual_fn(theta, data):
 
 
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-train_data = (t_train, y_train)
-
-
-@jax.jit
-def train_step(theta, lm_state):
-    return solver.update(theta, lm_state, train_data)
-
-
-lm_state = solver.init(theta, train_data)
-for step in range(N_STEPS):
-    theta, lm_state, info = train_step(theta, lm_state)
-p = nnx.merge(graphdef, theta)
+result = solver.solve(theta, (t_train, y_train), max_steps=N_STEPS)
+p = nnx.merge(graphdef, result.x)
 
 p_test = jax.vmap(p)(t_test)
 p_f_test = H[0] + H[1] * y_test
 euler_test = euler_residual(t_test, y_test, p)
 rel_error = jnp.abs(p_test - p_f_test) / jnp.maximum(jnp.abs(p_f_test), 1e-12)
 
-print(f"final loss: {float(info.loss):.3e}")
+print(f"final loss: {float(result.info.loss):.3e}")
 print(f"mean |Euler residual| test: {float(jnp.abs(euler_test).mean()):.3e}")
 print(
     f"max rel error vs fundamental (train): {float(rel_error[: TRAIN_T_MAX + 1].max()):.3e}"
