@@ -42,3 +42,20 @@ Running list of planned/flagged edits from the figure review.
    on 2026-07-08 (they may break on render if they read `transversality_residual`),
    and still use the old `\hat{p}` notation instead of `p_theta`. Re-render after
    fixing (`uv run quarto render notebooks`).
+6. **[PRIORITY] MV across ~10 parameter sets (editor's core demand)** — TODO: solve
+   the MV model under ~10 ex-ante reasonable structural parameterizations with the
+   same method and hyperparameters, no per-run tuning ("effortlessly"), and report
+   acceptance / Euler / TVC-confirmation across all of them. Motivation (editor's
+   email 12/12/2025): MV has no steady state, so grid-based methods can't be set up
+   reliably when parameters move the ergodic distribution. Infrastructure (ensemble
+   runner + certification tables) is already in place.
+7. **Hard initial conditions (R1)** — TODO: add deliberately challenging ICs to the
+   IC figure(s), including cases where the method degrades; show failures honestly
+   rather than only successes.
+8. **Network-size comparison (R2)** — TODO: systematic width/depth sweep
+   (e.g. 3×8 → 4×128): accuracy, convergence, stability by size, to quantify the
+   marginal benefit of overparameterization. Partial pieces exist (3×32 vs 4×128
+   equivalence; the two-input ablation).
+9. **Minimum-norm quantification (R2)** — TODO/consider: report solution norms and
+   contrast against TVC-violating solutions (e.g. from the weak-inductive-bias
+   two-input variant) to make the minimum-norm mechanism measurable.
