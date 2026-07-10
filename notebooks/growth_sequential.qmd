@@ -221,12 +221,11 @@ opposite steady states.
 ```{python}
 butterfly = dict(
     a=0.5, b_1=3.0, b_2=2.5, hc_set=SequentialMLPSettings(mlp_depth=4),
-    data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=50, test_tvc_T=200, settle_T=50),
+    data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=50, settle_T=50),
     stop_set=StoppingCriteria(
         num_attempts=6,
-        max_epochs=200,
-        max_train_time=30.0,
-        train_loss_threshold=1e-12,
+        max_steps=1000,
+        train_loss_threshold=5e-13,
     ),
 )
 results_lo, frames_lo = growth_sequential(k_0=1.2, g=0.0, record_snapshots=True, verbose=False, **butterfly)

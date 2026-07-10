@@ -15,7 +15,7 @@ BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX = 0.4, 4.2
 
 def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     output_dir = ".results" if use_float64 else ".results_float32"
-    train_loss_threshold = 1e-12 if use_float64 else 1e-7
+    train_loss_threshold = 5e-13 if use_float64 else 5e-8
     mlp = dict(
         mlp_depth=3,
         mlp_width=32,
@@ -36,8 +36,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         measure_compilation=False,
         stop_set=dict(
             train_loss_threshold=train_loss_threshold,
-            max_epochs=200,
-            max_train_time=60.0,
+            max_steps=1000,
         ),
     )
     meta = dict(
@@ -139,13 +138,10 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
     # Butterfly basin outcome (correct / false-positive / failed) over the k_0 grid.
     def butterfly_grid(name, g, output_rescaling, seeds, num_attempts, n_points):
         grid = np.linspace(BUTTERFLY_K0_MIN, BUTTERFLY_K0_MAX, n_points)
-        bf_data = dict(
-            train_t_min=0, train_t_max=29, test_T=50, settle_T=50
-        )
+        bf_data = dict(train_t_min=0, train_t_max=29, test_T=50, settle_T=50)
         bf_stop = dict(
             num_attempts=num_attempts,
-            max_epochs=200,
-            max_train_time=5.0,
+            max_steps=1000,
             train_loss_threshold=train_loss_threshold,
         )
         rows = []

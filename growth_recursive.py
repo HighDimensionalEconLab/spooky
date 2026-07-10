@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
 
 from growth_baseline import shooting_baseline_df
 from utilities import OptimizerSettings
@@ -62,17 +62,17 @@ class DataSettings:
     policy_grid_size: int = 100
 
 
-# Model-specific stopping / acceptance criteria (override via stop_set).
+# Model-specific stopping / acceptance criteria (override via stop_set): solve()
+# checks the train-loss tolerance after every LM step, with max_steps bounding each
+# attempt.
 @dataclass(frozen=True)
 class StoppingCriteria:
-    max_epochs: int = 50
-    max_train_time: float = 15.0
-    train_steps_per_epoch: int = 16
+    max_steps: int = 800
     num_attempts: int = 3
-    train_loss_threshold: float = 1e-9  # accept when the training Euler MSE clears this
-    log_tvc_threshold: float = (
-        1.0  # reject if the log-TVC exceeds this (a capital bubble)
-    )
+    # accept when the training Euler MSE clears this
+    train_loss_threshold: float = 1e-11
+    # reject if the log-TVC exceeds this (a capital bubble)
+    log_tvc_threshold: float = 1.0
     # Off by default: the TVC is recorded as a diagnostic only. Set true to also
     # reject (and retry) solutions whose log-TVC exceeds the threshold. This is a
     # post-training acceptance filter -- the TVC is never part of the training loss.
@@ -88,9 +88,8 @@ class HomotheticPolicyMLPSettings:
     mlp_depth: int = 3
     hidden_activation: str = "silu"
     k_scale: float = 1.0
-    kappa_0: float = (
-        1.0  # initial detrended capital k_0 / z_0; input normalization reference
-    )
+    # initial detrended capital k_0 / z_0; input normalization reference
+    kappa_0: float = 1.0
 
 
 # Homothetic-by-construction policy net: state [z, k] -> next-period capital k'(z, k). The input is
@@ -136,16 +135,6 @@ class HomotheticPolicyMLP(nnx.Module):
             h = self.hidden_activation(lyr(h))
         raw = self.head(h)[0]
         return z * self.k_scale * jax.nn.softplus(raw)
-
-
-def stop_reason(train_loss, diverged, elapsed, stop_set):
-    if train_loss < stop_set.train_loss_threshold:
-        return "early_stopping_met"
-    if diverged:
-        return "loss_divergence"
-    if elapsed > stop_set.max_train_time:
-        return "max_time_reached"
-    return None
 
 
 # Economic model functions (used by the solver below)
@@ -247,7 +236,7 @@ def fhat(kappa, p):
 # static) and the training initial conditions.
 @struct.dataclass
 class ResidualArgs:
-    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    graphdef: nnx.GraphDef
     train_T: int = struct.field(pytree_node=False)
     train_ics: jax.Array
 
@@ -397,66 +386,75 @@ def growth_recursive(
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
 
-    @jax.jit
-    def train_step(theta, lm_state, args, p):
-        return solver.update(theta, lm_state, args, p=p)
+    # solve() stops when the residual norm sqrt(loss) drops below atol, so the
+    # mean-squared train_loss threshold maps exactly onto its square root.
+    atol = math.sqrt(stop_set.train_loss_threshold)
+    status_names = {
+        LMStatus.CONVERGED: "early_stopping_met",
+        LMStatus.MAX_STEPS: "max_steps",
+        LMStatus.NONFINITE: "loss_divergence",
+    }
 
     frames = []
 
-    def record_frame(attempt, epoch, step, theta, ics):
-        df = simulation_df(ics, train_T, nnx.merge(graphdef, theta), p)
+    def record_frame(attempt, step, theta):
+        df = simulation_df(train_ics, train_T, nnx.merge(graphdef, theta), p)
         df.insert(0, "frame", len(frames))
         df.insert(1, "attempt", attempt)
-        df.insert(2, "epoch", epoch)
-        df.insert(3, "step", step)
+        df.insert(2, "step", step)
         frames.append(df)
 
-    accepted = False
     compile_time = np.nan
+    if measure_compilation:
+        # Warmup only triggers/times JIT compilation -- atol=inf stops the solve at
+        # its initial convergence check; Rngs(0) since the random draw is discarded.
+        _, warm_theta = nnx.split(
+            HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
+        )
+        compile_start = time.perf_counter()
+        jax.block_until_ready(
+            solver.solve(
+                warm_theta,
+                args,
+                p=p,
+                max_steps=stop_set.max_steps,
+                atol=jnp.inf,
+                save_steps=record_trajectories,
+            ).x
+        )
+        compile_time = time.perf_counter() - compile_start
+
+    accepted = False
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        lm_state = solver.init(theta, args, p=p)
-
-        if measure_compilation:
-            # Warm up train_step once to isolate its compile time (the only jit in the loop).
-            compile_start = time.perf_counter()
-            warm_theta, warm_lm_state, _ = train_step(theta, lm_state, args, p)
-            jax.block_until_ready((warm_theta, warm_lm_state))
-            compile_time = time.perf_counter() - compile_start
 
         start_time = time.perf_counter()
-        stopping_reason = "max_epochs"
-        train_loss = np.nan
-        for epoch in range(stop_set.max_epochs):
-            for step in range(stop_set.train_steps_per_epoch):
-                if record_trajectories:
-                    record_frame(attempt, epoch, step, theta, train_ics)
-                theta, lm_state, info = train_step(theta, lm_state, args, p)
-            train_loss = float(info.loss)
-            if not np.isfinite(train_loss):
-                train_loss = float(info.loss_old)
-
-            if verbose:
-                print(
-                    f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
-                    f"damping={float(lm_state.damping):.1e}"
-                )
-            diverged = not np.isfinite(float(info.loss_candidate))
-            reason = stop_reason(
-                train_loss,
-                diverged,
-                time.perf_counter() - start_time,
-                stop_set,
-            )
-            if reason:
-                stopping_reason = reason
-                break
+        result = solver.solve(
+            theta,
+            args,
+            p=p,
+            max_steps=stop_set.max_steps,
+            atol=atol,
+            save_steps=record_trajectories,
+        )
+        jax.block_until_ready(result.x)
         train_time = time.perf_counter() - start_time
-        policy = nnx.merge(graphdef, theta)
 
+        policy = nnx.merge(graphdef, result.x)
+        steps = int(result.steps)
+        train_loss = float(result.info.loss)
+        stopping_reason = status_names[int(result.status)]
+        if verbose:
+            print(
+                f"attempt {attempt}: {stopping_reason} after {steps} steps, "
+                f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
+            )
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, theta, train_ics)
+            for s in range(steps + 1):
+                record_frame(
+                    attempt, s, jax.tree.map(lambda buf: buf[s], result.x_history)
+                )
 
         # Accept on training convergence (Euler); the log-TVC is recorded as a diagnostic
         # and only filters acceptance (reject + retry) when stop_set.reject_tvc_violations.
@@ -548,7 +546,7 @@ def growth_recursive(
         "baseline_loss": baseline_loss,
         "max_log_tvc_residual": max_log_tvc_residual,
         "transversality_ok": transversality_ok,
-        "epochs": epoch + 1,
+        "steps": steps,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
         "train_time": train_time,

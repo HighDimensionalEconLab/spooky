@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
 
 from growth_baseline import shooting_baseline_df
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
@@ -57,13 +57,12 @@ class DataSettings:
     settle_T: int = 50
 
 
-# Stopping / training-loop criteria (override via stop_set).
+# Stopping / training-loop criteria (override via stop_set): solve() checks the
+# train-loss tolerance after every LM step, with max_steps bounding each attempt.
 @dataclass(frozen=True)
 class StoppingCriteria:
-    max_epochs: int = 50
-    max_train_time: float = 15.0
-    train_steps_per_epoch: int = 5
-    train_loss_threshold: float = 1e-12
+    max_steps: int = 250
+    train_loss_threshold: float = 5e-13
     num_attempts: int = 3
 
 
@@ -83,16 +82,6 @@ def make_train_t_grid(data_set, dtype):
             vals.extend(int(v) for v in data_set.train_t_extra_points)
     vals = sorted(set(int(v) for v in vals))
     return jnp.asarray(vals, dtype=dtype)
-
-
-def stop_reason(train_loss, diverged, elapsed, stop_set):
-    if train_loss < stop_set.train_loss_threshold:
-        return "early_stopping_met"
-    if diverged:
-        return "loss_divergence"
-    if elapsed > stop_set.max_train_time:
-        return "max_time_reached"
-    return None
 
 
 # Economic model functions (used by the solver below)
@@ -142,7 +131,7 @@ def euler_residual(state, k, p):
 # states, and the initial-condition time as a dtype scalar.
 @struct.dataclass
 class ResidualArgs:
-    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+    graphdef: nnx.GraphDef
     train_states: jax.Array
     t_0: jax.Array
 
@@ -322,61 +311,74 @@ def growth_sequential(
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
 
-    @jax.jit
-    def train_step(theta, lm_state, args, p):
-        return solver.update(theta, lm_state, args, p=p)
+    # solve() stops when the residual norm sqrt(loss) drops below atol, so the
+    # mean-squared train_loss threshold maps exactly onto its square root.
+    atol = math.sqrt(stop_set.train_loss_threshold)
+    status_names = {
+        LMStatus.CONVERGED: "early_stopping_met",
+        LMStatus.MAX_STEPS: "max_steps",
+        LMStatus.NONFINITE: "loss_divergence",
+    }
 
     compile_time = np.nan
     if measure_compilation:
-        # Warmup only triggers/times JIT compilation; Rngs(0) since the random
-        # draw is discarded.
+        # Warmup only triggers/times JIT compilation -- atol=inf stops the solve at
+        # its initial convergence check; Rngs(0) since the random draw is discarded.
         _, warm_theta = nnx.split(
             SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
         )
         compile_start = time.perf_counter()
         jax.block_until_ready(
-            train_step(warm_theta, solver.init(warm_theta, args, p=p), args, p)
+            solver.solve(
+                warm_theta,
+                args,
+                p=p,
+                max_steps=stop_set.max_steps,
+                atol=jnp.inf,
+                save_steps=record_snapshots,
+            ).x
         )
         compile_time = time.perf_counter() - compile_start
 
+    snapshots = []
     for attempt in range(1, stop_set.num_attempts + 1):
         k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(k, nnx.Param)
-        lm_state = solver.init(theta, args, p=p)
-        snapshots = [snapshot(test_states, k, p, 0)] if record_snapshots else []
 
         start_time = time.perf_counter()
-        stopping_reason = "max_epochs"
-        train_loss = np.nan
-        step_idx = 0
-        for epoch in range(stop_set.max_epochs):
-            for _ in range(stop_set.train_steps_per_epoch):
-                theta, lm_state, info = train_step(theta, lm_state, args, p)
-                step_idx += 1
-                if record_snapshots:
-                    snapshots.append(
-                        snapshot(test_states, nnx.merge(graphdef, theta), p, step_idx)
-                    )
-            train_loss = float(info.loss)
-            if not np.isfinite(train_loss):
-                train_loss = float(info.loss_old)
-            if verbose:
-                print(
-                    f"attempt {attempt}, epoch {epoch}: train_loss={train_loss:.3e} "
-                    f"damping={float(lm_state.damping):.1e}"
-                )
-            reason = stop_reason(
-                train_loss,
-                not np.isfinite(float(info.loss_candidate)),
-                time.perf_counter() - start_time,
-                stop_set,
-            )
-            if reason:
-                stopping_reason = reason
-                break
+        result = solver.solve(
+            theta,
+            args,
+            p=p,
+            max_steps=stop_set.max_steps,
+            atol=atol,
+            save_steps=record_snapshots,
+        )
+        jax.block_until_ready(result.x)
         train_time = time.perf_counter() - start_time
-        k = nnx.merge(graphdef, theta)
-        accepted = stopping_reason == "early_stopping_met"
+
+        k = nnx.merge(graphdef, result.x)
+        steps = int(result.steps)
+        train_loss = float(result.info.loss)
+        stopping_reason = status_names[int(result.status)]
+        accepted = int(result.status) == LMStatus.CONVERGED
+        if verbose:
+            print(
+                f"attempt {attempt}: {stopping_reason} after {steps} steps, "
+                f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
+            )
+        if record_snapshots:
+            snapshots = [
+                snapshot(
+                    test_states,
+                    nnx.merge(
+                        graphdef, jax.tree.map(lambda buf: buf[s], result.x_history)
+                    ),
+                    p,
+                    step=s,
+                )
+                for s in range(steps + 1)
+            ]
         if accepted:
             break
 
@@ -412,7 +414,7 @@ def growth_sequential(
         "interpolation_mean_abs_k_rel_error": interpolation_mean_abs_k_rel_error,
         "interpolation_mean_abs_c_rel_error": interpolation_mean_abs_c_rel_error,
         "baseline_loss": baseline_loss,
-        "epochs": epoch + 1,
+        "steps": steps,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
         "train_time": train_time,

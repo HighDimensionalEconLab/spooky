@@ -306,7 +306,7 @@ def growth_sequential(out):
             ),
             **errors(g0, "g0", ts=(29, 50)),
             "train_time_median": sig(med(g0["train_time"])),
-            "epochs_median": sig(med(g0["epochs"])),
+            "steps_median": sig(med(g0["steps"])),
         },
         "g0_grid_1": {
             "train_t_values": load(out, f"{prefix}_g0_grid_1_hyperparameters")[
@@ -374,8 +374,7 @@ def growth_sequential(out):
         },
         "stopping": {
             "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
-            "max_epochs": hp["stop_set"]["max_epochs"],
-            "max_train_time": hp["stop_set"]["max_train_time"],
+            "max_steps": hp["stop_set"]["max_steps"],
         },
         "n_seeds": g0["n_seeds"],
         "experiments": experiments,
@@ -425,7 +424,7 @@ def growth_recursive(out):
             "data": {"train_T": int(g0["train_T"]), "test_T": int(g0["test_T"])},
             **errors(g0),
             "train_time_median": sig(med(g0["train_time"])),
-            "epochs_median": sig(med(g0["epochs"])),
+            "steps_median": sig(med(g0["steps"])),
         },
         "g_positive": {
             "parameters": {"g": gp["g"]},
@@ -451,8 +450,7 @@ def growth_recursive(out):
         },
         "stopping": {
             "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
-            "max_epochs": hp["stop_set"]["max_epochs"],
-            "max_train_time": hp["stop_set"]["max_train_time"],
+            "max_steps": hp["stop_set"]["max_steps"],
         },
         "n_seeds": g0["n_seeds"],
         "experiments": experiments,
