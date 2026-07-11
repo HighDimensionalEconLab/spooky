@@ -387,53 +387,39 @@ def max_log_tvcs(T, final, policy, p):
     return jnp.max(log_b), jnp.max(log_k)
 
 
-# One Euler-simulation pass as named (n_traj, T) leaves -- the visited k/b, shocks z,
-# allocation columns (including the derived q/lambda), and per-state bond/capital
-# Euler residuals -- so DataFrame assembly is generic (leaf name = column name). This
-# is also the residual aux, carried out of every solve step.
-@struct.dataclass
-class SimulationAux:
-    k: jax.Array
-    b: jax.Array
-    z_A: jax.Array
-    z_R: jax.Array
-    z_p: jax.Array
-    q: jax.Array
-    lam: jax.Array
-    c: jax.Array
-    mpk: jax.Array
-    k_next: jax.Array
-    b_next: jax.Array
-    euler_b: jax.Array
-    euler_k: jax.Array
-
-
-def euler_simulation(policy, state_0, exo, p):
-    traj, _ = simulate(state_0, exo[:, 1:], policy, p)
-    n_traj, T = traj.shape[:2]
-    euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
-    alloc = jax.tree.map(lambda x: x.reshape(n_traj, T, *x.shape[1:]), alloc)
-    return SimulationAux(
-        k=traj[..., 0],
-        b=traj[..., 1],
-        z_A=traj[..., 2],
-        z_R=traj[..., 3],
-        z_p=traj[..., 4],
-        q=alloc.q,
-        lam=alloc.lam,
-        c=alloc.c,
-        mpk=p.gamma * alloc.y / traj[..., 0],
-        k_next=alloc.x_next[..., 0],
-        b_next=alloc.x_next[..., 1],
-        euler_b=euler_b.reshape(n_traj, T),
-        euler_k=euler_k.reshape(n_traj, T),
+# Named DataFrame columns (name = column) from a residual aux (traj, alloc, euler_b,
+# euler_k): the visited k/b, shocks z, allocation columns (including the derived
+# q/lambda), and per-state bond/capital Euler residuals. Any leading axes on traj
+# (e.g. the saved per-step history) carry through to every column.
+def aux_columns(aux, p):
+    traj, alloc, euler_b, euler_k = aux
+    *lead, n_traj, T, _ = traj.shape
+    alloc = jax.tree.map(
+        lambda x: x.reshape(*lead, n_traj, T, *x.shape[len(lead) + 1 :]), alloc
     )
+    return {
+        "k": traj[..., 0],
+        "b": traj[..., 1],
+        "z_A": traj[..., 2],
+        "z_R": traj[..., 3],
+        "z_p": traj[..., 4],
+        "q": alloc.q,
+        "lam": alloc.lam,
+        "c": alloc.c,
+        "mpk": p.gamma * alloc.y / traj[..., 0],
+        "k_next": alloc.x_next[..., 0],
+        "b_next": alloc.x_next[..., 1],
+        "euler_b": euler_b.reshape(*lead, n_traj, T),
+        "euler_k": euler_k.reshape(*lead, n_traj, T),
+    }
 
 
 # Simulate `policy` along the exo path; one DataFrame of the visited k/b, shocks z, allocation
 # (including the derived q/lambda), and per-state bond/capital Euler residuals.
 def simulation_df(state0s, exo, policy, p):
-    return long_df(euler_simulation(policy, state0s, exo, p), ("trajectory", "t"))
+    traj, _ = simulate(state0s, exo[:, 1:], policy, p)
+    euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
+    return long_df(aux_columns((traj, alloc, euler_b, euler_k), p), ("trajectory", "t"))
 
 
 # Solver-inert residual inputs: the fixed architecture (static), the repeated initial
@@ -449,21 +435,16 @@ class ResidualArgs:
 
 
 # Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss, pure over
-# (theta, args, p) -- with the full simulation as the aux. Saddle-path selection comes
-# from the (k', b') parameterization's identity-map inductive bias; the exact
-# transversality conditions are checked post hoc by the early-stop/acceptance gates.
+# (theta, args, p) -- with the simulated trajectories, allocations, and per-state
+# Euler residuals riding along as the aux. Saddle-path selection comes from the
+# (k', b') parameterization's identity-map inductive bias; the exact transversality
+# conditions are checked post hoc by the early-stop/acceptance gates.
 def residual_fn(theta, args, p):
     policy = nnx.merge(args.graphdef, theta)
-    aux = euler_simulation(policy, args.state_0, args.exo, p)
-    euler = jnp.concatenate([aux.euler_b.ravel(), aux.euler_k.ravel()])
-    return euler / jnp.sqrt(euler.size), aux
-
-
-# Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
-# before any training on it, this is the out-of-sample early-stopping check.
-def train_loss_eval(theta, args, p):
-    r = residual_fn(theta, args, p)[0]
-    return jnp.sum(r * r)
+    traj, _ = simulate(args.state_0, args.exo[:, 1:], policy, p)
+    euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
+    euler = jnp.concatenate([euler_b, euler_k])
+    return euler / jnp.sqrt(euler.size), (traj, alloc, euler_b, euler_k)
 
 
 # Key-explicit twin of simulate_exo, for resampling inside the jitted solve loop (the
@@ -641,8 +622,9 @@ def mv2020_rbc_continuous(
     def trajectory_metrics_device(
         euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
     ):
-        aux = euler_simulation(policy, euler_state_0, euler_exo, p)
-        r = jnp.concatenate([aux.euler_b.ravel(), aux.euler_k.ravel()])
+        traj, _ = simulate(euler_state_0, euler_exo[:, 1:], policy, p)
+        euler_b, euler_k, _ = euler_residuals(traj.reshape(-1, 5), policy, p)
+        r = jnp.concatenate([euler_b, euler_k])
         T = tvc_exo.shape[1] - 1
         _, final = simulate(tvc_state_0, tvc_exo[:, 1:], policy, p)
         log_b, log_k = max_log_tvcs(T, final, policy, p)
@@ -682,7 +664,8 @@ def mv2020_rbc_continuous(
                 key=key,
                 epoch=ctx.args.epoch + 1,
             )
-            stop = train_loss_eval(ctx.x, fresh, ctx.p) < stop_set.train_loss_threshold
+            r = residual_fn(ctx.x, fresh, ctx.p)[0]
+            stop = jnp.sum(r * r) < stop_set.train_loss_threshold
             status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
             return (
                 stop,
@@ -764,8 +747,9 @@ def mv2020_rbc_continuous(
             # `steps` is the final iterate on the last resampled lifetime.
             rows = steps + 1
             epoch = np.asarray(result.args_history.epoch[:rows])
+            aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
             df = long_df(
-                jax.tree.map(lambda buf: buf[:rows], result.aux_history),
+                aux_columns(aux, p),
                 ("frame", "trajectory", "t"),
                 scalars={
                     "attempt": attempt,
