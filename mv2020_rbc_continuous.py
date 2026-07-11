@@ -529,7 +529,6 @@ def mv2020_rbc_continuous(
     verbose: bool = True,
     # If True, record every LM step's training simulation into extras["trajectories"] -- slow.
     record_trajectories: bool = False,
-    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -715,7 +714,6 @@ def mv2020_rbc_continuous(
         )
 
     accepted = False
-    compile_time = np.nan
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
@@ -727,22 +725,6 @@ def mv2020_rbc_continuous(
             exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs),
             key=rngs(),
         )
-
-        # Warm up the jitted loop so train_time excludes compilation -- atol=inf
-        # stops the solve at its initial convergence check.
-        if measure_compilation:
-            compile_start = time.perf_counter()
-            warmup = solver.solve(
-                theta,
-                args,
-                p=p,
-                max_steps=stop_set.max_epochs * STEPS,
-                atol=jnp.inf,
-                callback=lifetime_callback,
-                save_steps=record_trajectories,
-            ).x
-            jax.block_until_ready(warmup)
-            compile_time = time.perf_counter() - compile_start
 
         start_time = time.perf_counter()
         result = solver.solve(
@@ -841,7 +823,6 @@ def mv2020_rbc_continuous(
         "train_time": train_time,
         # Train time of the successful attempt; NaN if not accepted.
         "train_time_success": train_time if accepted else np.nan,
-        "compile_time": compile_time,
         "total_params": int(ravel_pytree(nnx.state(policy, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
     }

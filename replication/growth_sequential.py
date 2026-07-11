@@ -33,7 +33,6 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         sigma=1.0,
         use_float64=use_float64,
         verbose=verbose,
-        measure_compilation=False,
         stop_set=dict(
             train_loss_threshold=train_loss_threshold,
             max_steps=1000,

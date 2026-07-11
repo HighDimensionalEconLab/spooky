@@ -612,7 +612,6 @@ def mv2020_rbc_discrete_tvc(
     verbose: bool = True,
     # If True, record every LM step's training simulation into extras["trajectories"] -- slow.
     record_trajectories: bool = False,
-    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -770,7 +769,6 @@ def mv2020_rbc_discrete_tvc(
         frames.append(df)
 
     accepted = False
-    compile_time = np.nan
     # With num_val_trajectories == 0 the per-epoch validation and early stopping are skipped:
     # each attempt trains the full max_epochs, then runs the same end-of-attempt acceptance/retry.
     validate = data_set.num_val_trajectories > 0
@@ -790,37 +788,6 @@ def mv2020_rbc_discrete_tvc(
             tvc_penalty=jnp.asarray(data_set.tvc_penalty, dtype=dtype),
             y_0=jnp.asarray(y_0, dtype=dtype),
         )
-
-        # Warm up the jitted loop functions so train_time excludes compilation --
-        # atol=inf stops the solve at its initial convergence check.
-        if measure_compilation:
-            compile_start = time.perf_counter()
-            warmup = solver.solve(
-                theta,
-                args,
-                p=p,
-                max_steps=stop_set.train_steps_per_epoch,
-                atol=jnp.inf,
-                save_steps=record_trajectories,
-            ).x
-            if validate:
-                warmup_val_exo = simulate_markov_chain(
-                    s_0_val, p.P_cumsum, data_set.train_T, rngs
-                )
-                warmup_val_tvc_exo = simulate_markov_chain(
-                    s_0_val_tvc, p.P_cumsum, data_set.train_tvc_T, rngs
-                )
-                # trajectory_metrics blocks internally (returns host floats), compiling its path.
-                trajectory_metrics(
-                    state_0_val,
-                    warmup_val_exo,
-                    state_0_val_tvc,
-                    warmup_val_tvc_exo,
-                    policy,
-                    p,
-                )
-            jax.block_until_ready(warmup)
-            compile_time = time.perf_counter() - compile_start
 
         # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime; optionally validate
         # for early stopping, then (if not stopping) draw a fresh data lifetime for the next epoch.
@@ -960,7 +927,6 @@ def mv2020_rbc_discrete_tvc(
         "train_time": train_time,
         # Train time of the successful attempt; NaN if not accepted.
         "train_time_success": train_time if accepted else np.nan,
-        "compile_time": compile_time,
         "total_params": int(ravel_pytree(nnx.state(policy, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
     }

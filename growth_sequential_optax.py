@@ -248,7 +248,6 @@ def growth_sequential_optax(
     stop_set: StoppingCriteria = StoppingCriteria(),
     verbose: bool = True,
     record_snapshots: bool = False,
-    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -362,16 +361,6 @@ def growth_sequential_optax(
         optimizer.update(k, grads, grad=grads, value=loss, value_fn=loss_theta)
         return loss
 
-    compile_time = np.nan
-    if measure_compilation:
-        # Warmup only triggers/times JIT compilation; Rngs(0) since the random
-        # draw is discarded.
-        warm_k = SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0))
-        warm_opt = nnx.Optimizer(warm_k, tx, wrt=nnx.Param)
-        compile_start = time.perf_counter()
-        jax.block_until_ready(train_step(warm_k, warm_opt))
-        compile_time = time.perf_counter() - compile_start
-
     for attempt in range(1, stop_set.num_attempts + 1):
         k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
         optimizer = nnx.Optimizer(k, tx, wrt=nnx.Param)
@@ -442,7 +431,6 @@ def growth_sequential_optax(
         "stopping_reason": stopping_reason,
         "train_time": train_time,
         "train_time_success": train_time if accepted else np.nan,
-        "compile_time": compile_time,
         "total_params": int(ravel_pytree(nnx.state(k, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
         "train_T": train_T,

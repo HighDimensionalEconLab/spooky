@@ -212,7 +212,6 @@ def growth_sequential(
     stop_set: StoppingCriteria = StoppingCriteria(),
     verbose: bool = True,
     record_snapshots: bool = False,
-    measure_compilation: bool = True,
 ):
     jax.config.update("jax_enable_x64", use_float64)
     if matmul_highest:
@@ -320,26 +319,6 @@ def growth_sequential(
         LMStatus.NONFINITE: "loss_divergence",
     }
 
-    compile_time = np.nan
-    if measure_compilation:
-        # Warmup only triggers/times JIT compilation -- atol=inf stops the solve at
-        # its initial convergence check; Rngs(0) since the random draw is discarded.
-        _, warm_theta = nnx.split(
-            SequentialMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param
-        )
-        compile_start = time.perf_counter()
-        jax.block_until_ready(
-            solver.solve(
-                warm_theta,
-                args,
-                p=p,
-                max_steps=stop_set.max_steps,
-                atol=jnp.inf,
-                save_steps=record_snapshots,
-            ).x
-        )
-        compile_time = time.perf_counter() - compile_start
-
     snapshots = []
     for attempt in range(1, stop_set.num_attempts + 1):
         k = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
@@ -419,7 +398,6 @@ def growth_sequential(
         "stopping_reason": stopping_reason,
         "train_time": train_time,
         "train_time_success": train_time if accepted else np.nan,
-        "compile_time": compile_time,
         "total_params": int(ravel_pytree(nnx.state(k, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
         "train_T": train_T,

@@ -62,7 +62,6 @@ def run(
     common = dict(
         use_float64=use_float64,
         verbose=verbose,
-        measure_compilation=False,
         b_0=-100.0,  # shipping debtor IC; k_0 = 630 is the solver default
         data_set=dict(num_test_trajectories=128),
     )

@@ -519,7 +519,6 @@ def mv2020_rbc_discrete(out):
             "log_b_tvc": sig(stoch["log_b_tvc"], 4),
             "log_k_tvc": sig(stoch["log_k_tvc"], 4),
             "train_time": sig(stoch["train_time"]),
-            "compile_time": sig(stoch["compile_time"]),
             "epochs": sig(stoch["epochs"]),
             "matlab": {
                 "coverage": sig(stoch["matlab_coverage"], 4),
@@ -570,7 +569,6 @@ def mv2020_rbc_continuous(out):
             "log_b_tvc": sig(stoch["log_b_tvc"], 4),
             "log_k_tvc": sig(stoch["log_k_tvc"], 4),
             "train_time": sig(stoch["train_time"]),
-            "compile_time": sig(stoch["compile_time"]),
             "epochs": sig(stoch["epochs"]),
         },
     }

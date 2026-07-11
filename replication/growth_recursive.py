@@ -23,7 +23,6 @@ def run(
         hc_set=dict(mlp_width=32, mlp_depth=3, hidden_activation="silu"),
         use_float64=use_float64,
         verbose=verbose,
-        measure_compilation=False,
     )
     meta = dict(use_float64=use_float64, n_seeds=n_seeds)
 
