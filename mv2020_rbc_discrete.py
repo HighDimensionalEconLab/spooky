@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
 
 from utilities import ACTIVATIONS, OptimizerSettings
 
@@ -125,7 +125,6 @@ class DataSettings:
 @dataclass(frozen=True)
 class StoppingCriteria:
     max_epochs: int = 50
-    max_train_time: float = 180.0
     train_steps_per_epoch: int = 16
     num_attempts: int = 3
     # Training Euler MSE bar for early stopping, checked on each freshly resampled
@@ -554,13 +553,14 @@ def matlab_reference(policy, state_0_test, test_exo, test_df, path, p):
 
 
 # Solver-inert residual inputs: the fixed architecture (static), the repeated initial
-# states, and the sampled exo-state index paths (resampled at each epoch boundary via
-# args.replace(exo=...), which keeps the treedef stable so nothing recompiles).
+# states, the sampled exo-state index paths, and the PRNG key chain the solve callback
+# splits to resample them at each data-lifetime boundary.
 @struct.dataclass
 class ResidualArgs:
     graphdef: nnx.GraphDef
     state_0: jax.Array
     exo: jax.Array
+    key: jax.Array
 
 
 # Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss, pure over
@@ -579,10 +579,25 @@ def residual_fn(theta, args, p):
 
 # Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
 # before any training on it, this is the out-of-sample early-stopping check.
-@jax.jit
 def train_loss_eval(theta, args, p):
     r = residual_fn(theta, args, p)
     return jnp.sum(r * r)
+
+
+# Key-explicit twin of simulate_markov_chain, for resampling inside the jitted solve
+# loop (the host nnx.Rngs stream cannot be mutated from inside the trace).
+def markov_chain_paths(key, s_0, cum_P, T):
+    n_states = cum_P.shape[1]
+    u = jax.random.uniform(key, (T, s_0.shape[0]))
+
+    def step(s, u_t):
+        s_next = jnp.minimum(
+            (cum_P[s] <= u_t[:, None]).sum(axis=1), n_states - 1
+        ).astype(jnp.int32)
+        return s_next, s_next
+
+    _, rest = jax.lax.scan(step, s_0, u)
+    return jnp.concatenate([s_0[None, :], rest], axis=0).T
 
 
 def mv2020_rbc_discrete(
@@ -789,92 +804,135 @@ def mv2020_rbc_discrete(
         df.insert(3, "step", step)
         frames.append(df)
 
+    STEPS = stop_set.train_steps_per_epoch
+
+    # The whole training run is one jitted solve; this callback handles the data-
+    # lifetime boundaries (every STEPS-th step) and is a no-op elsewhere. At a
+    # boundary it splits the key chain in args to draw the next lifetime, resets the
+    # LM damping, and decides the early stop: the freshly drawn lifetime has seen no
+    # training, so its Euler MSE clearing the bar is an out-of-sample check.
+    def lifetime_callback(ctx):
+        def next_lifetime(_):
+            key, draw = jax.random.split(ctx.args.key)
+            fresh = ctx.args.replace(
+                exo=markov_chain_paths(
+                    draw, s_0_train, ctx.p.P_cumsum, data_set.train_T
+                ),
+                key=key,
+            )
+            stop = train_loss_eval(ctx.x, fresh, ctx.p) < stop_set.train_loss_threshold
+            status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
+            return (
+                stop,
+                status.astype(jnp.int32),
+                fresh,
+                jnp.asarray(opt_set.init_damping, dtype),
+            )
+
+        def mid_lifetime(_):
+            # RUNNING is the no-op status: solve only reads it when stop fires.
+            return (
+                jnp.asarray(False),
+                jnp.asarray(LMStatus.RUNNING, dtype=jnp.int32),
+                ctx.args,
+                ctx.lm_state.damping,
+            )
+
+        stop, status, cb_args, damping = jax.lax.cond(
+            ctx.step % STEPS == 0, next_lifetime, mid_lifetime, None
+        )
+        return LMSolveAction(
+            stop=stop,
+            status=status,
+            args=cb_args,
+            lm_state=replace(ctx.lm_state, damping=damping),
+        )
+
     accepted = False
     compile_time = np.nan
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        # One training data lifetime: fresh exogenous trajectories for the Euler simulation,
-        # resampled at each epoch boundary.
+        # The first data lifetime and the in-loop key chain, both drawn from the host
+        # seed stream; the callback resamples at every later boundary.
         args = ResidualArgs(
             graphdef=graphdef,
             state_0=state_0_train,
             exo=simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs),
+            key=rngs(),
         )
 
-        # Warm up the jitted loop functions so train_time excludes compilation --
-        # atol=inf stops the solve at its initial convergence check.
+        # Warm up the jitted loop so train_time excludes compilation -- atol=inf
+        # stops the solve at its initial convergence check.
         if measure_compilation:
             compile_start = time.perf_counter()
             warmup = solver.solve(
                 theta,
                 args,
                 p=p,
-                max_steps=stop_set.train_steps_per_epoch,
+                max_steps=stop_set.max_epochs * STEPS,
                 atol=jnp.inf,
+                callback=lifetime_callback,
                 save_steps=record_trajectories,
             ).x
             jax.block_until_ready(warmup)
             compile_time = time.perf_counter() - compile_start
 
-        # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime, then
-        # (if not stopping) a fresh data lifetime for the next epoch.
         start_time = time.perf_counter()
-        stopping_reason = "max_epochs"
-        train_loss = np.nan
-        epoch = -1
-        for epoch in range(stop_set.max_epochs):
-            # One data lifetime: a fixed block of LM steps in a single jitted solve,
-            # started from a fresh LM state (the between-lifetime damping reset).
-            result = solver.solve(
-                theta,
-                args,
-                p=p,
-                max_steps=stop_set.train_steps_per_epoch,
-                save_steps=record_trajectories,
-            )
-            theta, lm_state, info = result.x, result.lm_state, result.info
-            if record_trajectories:
-                # Rows 0..steps-1 of the history are this lifetime's pre-step
-                # iterates; the final iterate is recorded once after the loop.
-                for step in range(int(result.steps)):
-                    record_frame(
-                        attempt,
-                        epoch,
-                        step,
-                        jax.tree.map(lambda buf, s=step: buf[s], result.x_history),
-                        args.exo,
-                    )
-            train_loss = float(info.loss)
-            if not np.isfinite(train_loss):
-                # Candidate overflowed to nan; report the kept (prior finite) iterate.
-                train_loss = float(info.loss_old)
-            if verbose:
-                print(
-                    f"attempt {attempt}, epoch {epoch}: train_ssq={train_loss:.3e} "
-                    f"damping={float(lm_state.damping):.1e}"
-                )
-            # Divergence keys on the candidate (not info.loss) so a finite kept iterate
-            # is still credited by the post-loop acceptance check.
-            if not np.isfinite(float(info.loss_candidate)):
-                stopping_reason = "loss_divergence"
-                break
-            if time.perf_counter() - start_time > stop_set.max_train_time:
-                stopping_reason = "max_time_reached"
-                break
-            args = args.replace(
-                exo=simulate_markov_chain(s_0_train, p.P_cumsum, data_set.train_T, rngs)
-            )
-            # Out-of-sample early stop: the freshly drawn lifetime has seen no training,
-            # so its Euler MSE clearing the bar is a generalization check.
-            if float(train_loss_eval(theta, args, p)) < stop_set.train_loss_threshold:
-                stopping_reason = "early_stopping_met"
-                break
+        result = solver.solve(
+            theta,
+            args,
+            p=p,
+            max_steps=stop_set.max_epochs * STEPS,
+            callback=lifetime_callback,
+            save_steps=record_trajectories,
+        )
+        jax.block_until_ready(result.x)
         train_time = time.perf_counter() - start_time
+
+        theta, info = result.x, result.info
+        train_loss = float(info.loss)
+        if not np.isfinite(train_loss):
+            # Candidate overflowed to nan; report the kept (prior finite) iterate.
+            train_loss = float(info.loss_old)
+        steps = int(result.steps)
+        epochs_run = -(-steps // STEPS)
+        stopping_reason = (
+            "early_stopping_met"
+            if int(result.status) == LMStatus.CONVERGED
+            else "loss_divergence"
+            if int(result.status) == LMStatus.NONFINITE
+            else "max_epochs"
+        )
+        if verbose:
+            print(
+                f"attempt {attempt}: {stopping_reason} after {epochs_run} epochs "
+                f"({steps} steps), train_loss={train_loss:.3e} ({train_time:.2f}s)"
+            )
         policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            record_frame(attempt, epoch + 1, 0, theta, args.exo)
+            # Replay the callback's key chain to regenerate each lifetime's shocks,
+            # then rebuild the per-step frames from the saved iterate history (row r
+            # of x_history is the iterate after step r, so row e*STEPS + s is the
+            # pre-step iterate of step s in lifetime e).
+            exo_epoch, key = args.exo, args.key
+            for ep in range(epochs_run):
+                for step in range(min(STEPS, steps - ep * STEPS)):
+                    record_frame(
+                        attempt,
+                        ep,
+                        step,
+                        jax.tree.map(
+                            lambda buf, r=ep * STEPS + step: buf[r], result.x_history
+                        ),
+                        exo_epoch,
+                    )
+                key, draw = jax.random.split(key)
+                exo_epoch = markov_chain_paths(
+                    draw, s_0_train, p.P_cumsum, data_set.train_T
+                )
+            record_frame(attempt, epochs_run, 0, theta, exo_epoch)
         test_exo = simulate_markov_chain(s_0_test, p.P_cumsum, data_set.test_T, rngs)
         test_df = simulation_df(state_0_test, test_exo, policy, p)
         # Euler on fresh test data, bond/capital TVC on a fresh long simulation (reusing the val TVC
@@ -911,7 +969,7 @@ def mv2020_rbc_discrete(
         # Attempt-end exact discounted bond/capital TVCs (max-in-log); both gate acceptance.
         "log_b_tvc": test_metrics["log_b_tvc"],
         "log_k_tvc": test_metrics["log_k_tvc"],
-        "epochs": epoch + 1,
+        "epochs": epochs_run,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
         "train_time": train_time,
