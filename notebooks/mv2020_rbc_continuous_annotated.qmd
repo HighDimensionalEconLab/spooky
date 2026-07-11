@@ -32,7 +32,8 @@ from matplotlib.animation import FuncAnimation
 import imageio_ffmpeg
 from IPython.display import HTML
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from dataclasses import replace
+from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -534,15 +535,14 @@ enter only as post-training **diagnostics**.
 
 Training proceeds in **epochs**, exactly as in the production solver. One epoch is one
 *data lifetime*: a freshly drawn shock realization held fixed for `STEPS_PER_EPOCH`
-Gram-form Levenberg–Marquardt steps, run as one jitted `solver.solve` call per
-lifetime (each solve starts from a fresh LM state, which is the between-lifetime
-damping reset). At each epoch boundary we resample the shocks and **early-stop** once
-the training Euler MSE on the *freshly drawn* lifetime — data the policy has not
-trained on — falls below the bar. The solver
-([`nlls-gram`](https://pypi.org/project/nlls-gram/)) is built with the production's
-tuned damping schedule and geodesic acceptance — the known-good single-precision
-settings — and `residual_fn` takes the current epoch's shock draw as its data
-argument.
+Gram-form Levenberg–Marquardt steps. The whole run is a **single jitted
+`solver.solve` call**: a small callback fires at each lifetime boundary, splitting
+the PRNG key chain carried in the data argument to draw the next lifetime, resetting
+the LM damping, and **early-stopping** once the training Euler MSE on the *freshly
+drawn* lifetime — data the policy has not trained on — falls below the bar. The
+solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)) is built with the
+production's tuned damping schedule and geodesic acceptance — the known-good
+single-precision settings.
 
 ```{python}
 TRAIN_T = 40          # horizon the Euler equations are collocated on
@@ -567,8 +567,11 @@ the Euler rows on the policy's own simulation, scaled by $1/\sqrt n$.
 
 ```{python}
 # Euler rows on the policy's own simulation (/sqrt n) -- the whole loss; saddle-path selection
-# comes from the (k', b') parameterization's identity-map initialization.
-def residual_fn(theta, exo):
+# comes from the (k', b') parameterization's identity-map initialization. args pairs the
+# current lifetime's shock draw with the PRNG key chain the solve callback splits to
+# resample it.
+def residual_fn(theta, args):
+    exo, _ = args
     policy = nnx.merge(graphdef, theta)
     traj, _ = simulate(state_0_train, exo[:, 1:], policy)
     euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
@@ -578,10 +581,22 @@ def residual_fn(theta, exo):
 
 # Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
 # before any training on it, this is the out-of-sample early-stopping check.
-@jax.jit
-def train_loss_eval(theta, exo):
-    r = residual_fn(theta, exo)
+def train_loss_eval(theta, args):
+    r = residual_fn(theta, args)
     return jnp.sum(r * r)
+
+
+# Key-explicit twin of simulate_exo, for resampling inside the jitted solve loop (the
+# host nnx.Rngs stream cannot be mutated from inside the trace).
+def exo_paths(key, exo_0, T):
+    eps = jax.random.normal(key, (T,) + exo_0.shape) @ chol.T
+
+    def step(z, eps_t):
+        z_next = rho * z + eps_t
+        return z_next, z_next
+
+    _, rest = jax.lax.scan(step, exo_0, eps)
+    return jnp.concatenate([exo_0[None], rest], axis=0).swapaxes(0, 1)
 ```
 
 Here we use the Levenberg–Marquardt where we solve for the overparameterized version with more parameters than rows.
@@ -633,42 +648,61 @@ def log_k_tvc(T, final, policy):
     )
 ```
 
-The training loop draws the first data lifetime, takes `STEPS_PER_EPOCH` LM steps,
-then resamples the shocks and either early-stops — when the fresh, untrained-on
-lifetime's Euler MSE already clears the bar — or continues into the next lifetime.
-Training-fan snapshots are recorded every `RECORD_EVERY` steps when `SAVE_VIDEO` is on.
+The callback fires at every `STEPS_PER_EPOCH`-th step and is a no-op elsewhere
+(`RUNNING` is the no-op status — solve only reads it when `stop` fires). At a
+boundary it splits the key chain to draw the next lifetime, resets the LM damping,
+and stops once the fresh, untrained-on lifetime's Euler MSE clears the bar. One
+`solver.solve` call then runs the entire training; when `SAVE_VIDEO` is on, the
+training-fan snapshots are rebuilt afterwards from the saved iterate history,
+replaying the key chain for each lifetime's shocks.
 
 ```{python}
 rngs = nnx.Rngs(SEED)
-batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
+args = (simulate_exo(exo_0_train, TRAIN_T, rngs), rngs())
+
+def lifetime_callback(ctx):
+    def next_lifetime(_):
+        key, draw = jax.random.split(ctx.args[1])
+        fresh = (exo_paths(draw, exo_0_train, TRAIN_T), key)
+        stop = train_loss_eval(ctx.x, fresh) < TRAIN_LOSS_THRESHOLD
+        status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
+        return stop, status.astype(jnp.int32), fresh, jnp.asarray(solver.init_damping, jnp.float32)
+
+    def mid_lifetime(_):
+        # RUNNING is the no-op status: solve only reads it when stop fires.
+        return (jnp.asarray(False), jnp.asarray(LMStatus.RUNNING, dtype=jnp.int32),
+                ctx.args, ctx.lm_state.damping)
+
+    stop, status, cb_args, damping = jax.lax.cond(
+        ctx.step % STEPS_PER_EPOCH == 0, next_lifetime, mid_lifetime, None)
+    return LMSolveAction(stop=stop, status=status, args=cb_args,
+                         lm_state=replace(ctx.lm_state, damping=damping))
+
+result = solver.solve(theta, args, max_steps=MAX_EPOCHS * STEPS_PER_EPOCH,
+                      callback=lifetime_callback, save_steps=SAVE_VIDEO)
+theta, steps = result.x, int(result.steps)
+epochs_run = -(-steps // STEPS_PER_EPOCH)
+stopped_early = int(result.status) == LMStatus.CONVERGED
+print(f"{'early stop' if stopped_early else 'max epochs'} after {epochs_run} epochs "
+      f"({steps} steps), train_ssq={float(result.info.loss):.3e}")
+policy = nnx.merge(graphdef, theta)
+
 frames = []
 if SAVE_VIDEO:
-    print(f"SAVE_VIDEO = True: recording a training-fan snapshot every {RECORD_EVERY} steps "
-          "from the solve's saved iterate history (set SAVE_VIDEO = False to skip).")
-for epoch in range(MAX_EPOCHS):
-    # One data lifetime in a single jitted solve, started from a fresh LM state
-    # (the between-lifetime damping reset).
-    result = solver.solve(theta, batch, max_steps=STEPS_PER_EPOCH, save_steps=SAVE_VIDEO)
-    theta, info = result.x, result.info
-    if SAVE_VIDEO:
-        # Rows 0..steps-1 of the history are this lifetime's pre-step iterates.
-        for step in range(int(result.steps)):
-            if (epoch * STEPS_PER_EPOCH + step) % RECORD_EVERY == 0:
-                theta_s = jax.tree.map(lambda buf, s=step: buf[s], result.x_history)
-                snap = simulation_df(state_0_train, batch, nnx.merge(graphdef, theta_s))
+    # Replay the key chain to regenerate each lifetime's shocks, then rebuild the
+    # training-fan snapshots from the saved iterate history.
+    exo_epoch, key = args
+    for ep in range(epochs_run):
+        for step in range(min(STEPS_PER_EPOCH, steps - ep * STEPS_PER_EPOCH)):
+            g = ep * STEPS_PER_EPOCH + step
+            if g % RECORD_EVERY == 0:
+                theta_s = jax.tree.map(lambda buf, r=g: buf[r], result.x_history)
+                snap = simulation_df(state_0_train, exo_epoch, nnx.merge(graphdef, theta_s))
                 snap.insert(0, "frame", len(frames))
                 frames.append(snap)
-    train_ssq = float(info.loss) if np.isfinite(float(info.loss)) else float(info.loss_old)
-    print(f"epoch {epoch}: train_ssq={train_ssq:.3e}")
-    batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
-    # Out-of-sample early stop: the freshly drawn lifetime has seen no training, so
-    # its Euler MSE clearing the bar is a generalization check.
-    if float(train_loss_eval(theta, batch)) < TRAIN_LOSS_THRESHOLD:
-        print(f"early stop at epoch {epoch}")
-        break
-policy = nnx.merge(graphdef, theta)
-if SAVE_VIDEO:
-    snap = simulation_df(state_0_train, batch, policy)
+        key, draw = jax.random.split(key)
+        exo_epoch = exo_paths(draw, exo_0_train, TRAIN_T)
+    snap = simulation_df(state_0_train, exo_epoch, policy)
     snap.insert(0, "frame", len(frames))
     frames.append(snap)
 ```
