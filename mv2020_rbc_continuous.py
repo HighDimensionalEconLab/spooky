@@ -15,20 +15,10 @@ from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
 
 from utilities import ACTIVATIONS, OptimizerSettings, long_df
 
-# Continuous-shock simulation-based NLLS solver for the unconstrained (RBC) Mendoza-Villalvazo
-# RED 2020 small open economy. Unlike the paper's 2**3 = 8 discrete exogenous states (TFP A,
-# world gross rate R, import price p), this variant uses their native continuous AR(1) processes
-# (log-deviations z = (z_A, z_R, z_p)) with Gaussian quadrature for the Euler expectations, so the
-# state is (k, b, z_A, z_R, z_p). A policy net maps state -> next period's stocks (k', b'); the
-# allocation is closed form -- Tobin-q from k'/k, consumption from the budget at the chosen b',
-# lambda from the GHH FOC -- and the log-form bond/capital Euler residuals (quadrature expectation
-# over z') on the policy's own simulation are the whole training loss. No transversality residual
-# is needed: the near-flat head init is the identity map (k' = k, b' = b), which under
-# beta R_bar = 1 is simultaneously the zero-drift (annuity) bond plan and the saddle slope
-# db'/db = 1, so the parameterization selects the saddle path by construction; the exact
-# discounted transversality conditions are computed post hoc and gate early stopping and
-# acceptance. Each training step is a gram-form Levenberg-Marquardt update; one epoch is one data
-# lifetime (fixed exogenous trajectories, resampled per epoch).
+# Simulation-based NLLS solver for the Mendoza-Villalvazo RED 2020 small open economy
+# with continuous AR(1) shocks; state (k, b, z_A, z_R, z_p). A policy net maps the state
+# to next period's stocks (k', b'); the allocation is closed form, and the log-form
+# bond/capital Euler residuals on the policy's own simulation are the whole training loss.
 
 
 def repeat_initial(x, n: int, *, dtype=None):
@@ -36,13 +26,8 @@ def repeat_initial(x, n: int, *, dtype=None):
     return jnp.broadcast_to(x, (n, *x.shape))
 
 
-def tree_to_scalars(tree):
-    return jax.tree.map(lambda x: x.item(), tree)
-
-
 def shock_cholesky(sigma_A, sigma_R, sigma_p, corr_AR, corr_Ap, corr_Rp):
-    # Cholesky of the innovation covariance Sigma = D R D, shared by the quadrature nodes
-    # and the simulator's correlated shock draws.
+    # Cholesky of the innovation covariance Sigma = D R D
     D = np.diag(np.array([sigma_A, sigma_R, sigma_p]))
     corr = np.array(
         [
@@ -54,8 +39,7 @@ def shock_cholesky(sigma_A, sigma_R, sigma_p, corr_AR, corr_Ap, corr_Rp):
     return np.linalg.cholesky(D @ corr @ D)
 
 
-# Tensor-product Gauss-Hermite cubature over u ~ N(0, I_3): a 1-D rule rescaled to N(0,1)
-# (nodes * sqrt(2), weights / sqrt(pi)) as a Cartesian product to num_quad_nodes**3 nodes.
+# Tensor-product Gauss-Hermite cubature for u ~ N(0, I_3): num_quad_nodes**3 nodes.
 def gausshermite_standard_normal(num_quad_nodes):
     n1, w1 = np.polynomial.hermite.hermgauss(num_quad_nodes)
     n1 = n1 * np.sqrt(2.0)
@@ -66,8 +50,7 @@ def gausshermite_standard_normal(num_quad_nodes):
     return u, (wA * wR * wP).ravel()
 
 
-# Degree-5 fully-symmetric Stroud E_3^{r^2} cubature over u ~ N(0, I_3): 2*d**2 + 1 = 19 nodes
-# for d = 3 (center + axis +-r e_j + edge +-r e_j +-r e_k, r = sqrt(3)); all weights positive.
+# Degree-5 Stroud E_3^{r^2} cubature for u ~ N(0, I_3): 19 nodes, all weights positive.
 def stroud5_standard_normal():
     r = np.sqrt(3.0)
     u = [np.zeros(3)]
@@ -89,8 +72,7 @@ def stroud5_standard_normal():
     return np.array(u), np.array(w)
 
 
-# Cubature over the AR(1) innovations eps ~ N(0, Sigma): build a standard-normal rule on u
-# (Gauss-Hermite or Stroud), then correlate by eps = L @ u. Returns the nodes (Nq, 3) and weights.
+# Cubature over the innovations eps = L u ~ N(0, Sigma); returns nodes (Nq, 3) and weights.
 def build_quadrature(num_quad_nodes, rule, chol):
     if rule == "stroud":
         u_nodes, weights = stroud5_standard_normal()
@@ -104,9 +86,7 @@ def build_quadrature(num_quad_nodes, rule, chol):
 
 @struct.dataclass
 class StructuralParameters:
-    # Structural scalars plus the continuous AR(1) shock process; rho is the persistence
-    # vector, exo_0 the initial exo state (zero = ergodic mean), quad_nodes/quad_weights the
-    # cubature over the innovations eps ~ N(0, Sigma) for the Euler expectation.
+    # Structural scalars plus the AR(1) process and the cubature for the Euler expectation.
     sigma: jax.Array
     omega: jax.Array
     beta: jax.Array
@@ -134,10 +114,9 @@ class StructuralParameters:
 @dataclass
 class DataSettings:
     train_T: int = 40
-    # auxiliary TVC simulation horizon (post-hoc diagnostics only)
-    train_tvc_T: int = 200
+    # horizon for the post-hoc TVC diagnostics
+    tvc_T: int = 200
     num_train_trajectories: int = 8
-    num_val_tvc_trajectories: int = 8
     test_T: int = 50
     num_test_trajectories: int = 50
 
@@ -148,25 +127,18 @@ class StoppingCriteria:
     max_epochs: int = 50
     steps_per_epoch: int = 16
     num_attempts: int = 3
-    # Training Euler MSE bar for early stopping, checked on each freshly resampled
-    # data lifetime before any training on it (an out-of-sample check costing one
-    # residual evaluation per epoch).
+    # Early-stopping bar: train Euler MSE on each freshly resampled data lifetime.
     train_loss_threshold: float = 2e-8
     # End-of-attempt acceptance bar on the test Euler mean-abs (else retry with a fresh net init).
     test_euler_mean_abs_threshold: float = 2e-4
-    # Raw log-domain bars on the exact discounted TVCs (max-in-log). Off by default:
-    # the TVCs are computed and reported as confirmation only. Set
-    # reject_tvc_violations = true to also require both log_b_tvc and log_k_tvc below
-    # their bar at early stopping and acceptance (reject + retry on violation) -- a
-    # post-training filter, never part of the training loss.
+    # TVC bars (max-in-log), reported as confirmation; gate acceptance only when
+    # reject_tvc_violations.
     log_b_tvc_threshold: float = -10.0
     log_k_tvc_threshold: float = -10.0
     reject_tvc_violations: bool = False
 
 
-# Architecture / scale settings for PolicyMLP (override via hc_set). The runtime-derived
-# k_scale / b_center / b_scale / exo_scale (from the initial condition only) are folded in
-# with replace().
+# Architecture / scale settings for PolicyMLP; runtime-derived scales folded in with replace().
 @dataclass(frozen=True)
 class PolicyMLPSettings:
     mlp_width: int = 16
@@ -179,11 +151,9 @@ class PolicyMLPSettings:
     exo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)  # inverse AR(1) ergodic sd
 
 
-# Policy network state (k, b, z_A, z_R, z_p) -> [k', b']. Inputs are rescaled by
-# initial-condition scales (k_scale, b_center, b_scale) and the exo sub-state by exo_scale.
-# k' is parameterized multiplicatively around k and b' additively around b, so the near-zero
-# head init is the identity map k' = k, b' = b at EVERY state -- the zero-drift bond plan at
-# the saddle slope db'/db = 1.
+# Policy network state (k, b, z) -> [k', b']. k' is parameterized multiplicatively around
+# k and b' additively around b, so the near-zero head init is the identity map k' = k,
+# b' = b -- the inductive bias that selects the saddle path.
 class PolicyMLP(nnx.Module):
     def __init__(self, settings: PolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
         self.a = settings.a
@@ -220,8 +190,8 @@ class PolicyMLP(nnx.Module):
         )
 
     def __call__(self, state):
-        # Rescale inputs to ~unit magnitude; the bond input is tanh-squashed to ~2x its scale
-        # so an off-manifold simulation can't blow up the net (the budget dynamics use the raw b).
+        # Inputs rescaled to ~unit size; the bond input is tanh-squashed so an off-manifold
+        # simulation can't blow up the net.
         k, b = state[0], state[1]
         exo_state = state[2:5]
         k_in = (k - self.k_scale) / self.k_scale
@@ -242,9 +212,7 @@ class PolicyMLP(nnx.Module):
         return jnp.array([k_next, b_next])
 
 
-# Quantities consumed downstream of one allocation: x_next = [k', b'], consumption c,
-# output y, the gross world rate R at the state, and the (q, lambda) implied by the
-# policy's (k', b') through the inverted Tobin-q / budget / GHH-FOC block.
+# The allocation implied by the policy's (k', b') at one state.
 @struct.dataclass
 class Allocation:
     x_next: jax.Array
@@ -255,9 +223,8 @@ class Allocation:
     lam: jax.Array
 
 
-# Allocation implied by the policy at one state (k, b, z = state[2:5]). The intratemporal block
-# (imported input v, labor L, output y) is policy-free; the policy's (k', b') then pins q (Tobin
-# inverted), investment, c (budget inverted), and lambda (GHH FOC inverted) -- never a residual.
+# Closed-form allocation at one state: the intratemporal block is policy-free; the
+# policy's (k', b') then pins q, investment, c, and lambda by inversion.
 def calculate_allocations(state, policy_out, p):
     k, b = state[0], state[1]
     k_next = jnp.maximum(policy_out[0], 1e-10)
@@ -299,18 +266,15 @@ def calculate_allocations(state, policy_out, p):
         + b
         - b_next / R
     ) / (1.0 + p.tau)
-    # GHH FOC inverted: lambda = c_tilde^(-sigma) / (1+tau), c_tilde = c - L^omega/omega. The
-    # clamp turns infeasible over-consumption/over-saving into a huge-but-finite lambda, so the
-    # log-form Euler residuals blow up smoothly (a barrier, not a NaN).
+    # GHH FOC inverted; the clamp turns infeasibility into a huge-but-finite lambda
+    # (a barrier, not a NaN).
     c_tilde = jnp.maximum(c - L**p.omega / p.omega, 1e-12)
     lam = c_tilde ** (-p.sigma) / (1.0 + p.tau)
     return Allocation(x_next=jnp.array([k_next, b_next]), c=c, y=y, R=R, q=q, lam=lam)
 
 
-# Log-form bond and capital Euler residuals at one state, plus the (already computed)
-# allocation there; the expectation over z' is the weighted sum Sum_i w_i f(z'_i) over the
-# quadrature nodes z'_i = rho⊙z + node_eps. vmapped over a batch of states (axis 0);
-# policy and p are broadcast (in_axes=None).
+# Log-form bond/capital Euler residuals (expectations by cubature over z') and the
+# allocation at one state; vmapped over a batch of states.
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residuals(state, policy, p):
     cur = calculate_allocations(state, policy(state), p)
@@ -318,7 +282,7 @@ def euler_residuals(state, policy, p):
     kp = cur.x_next[0]
     exo_state = state[2:5]
 
-    # next-period lambda', q', F_k', and adjustment term at one quadrature innovation
+    # next-period lambda', q', F_k', adjustment term at one quadrature innovation
     def lom(node_eps):
         state_n = jnp.concatenate([cur.x_next, p.rho * exo_state + node_eps])
         nxt = calculate_allocations(state_n, policy(state_n), p)
@@ -340,23 +304,20 @@ def euler_residuals(state, policy, p):
     return euler_b, euler_k, cur
 
 
-# Realized exogenous AR(1) trajectory: scan z' = rho⊙z + eps forward from exo_0 with
-# pre-drawn correlated innovations (fixed as data for the epoch). Returns (n_traj, T+1, n_exo).
-def simulate_exo(exo_0, rho, chol, T, rngs):
-    eps = rngs.normal((T,) + exo_0.shape) @ chol.T
+# Sampled exogenous AR(1) trajectories z' = rho*z + eps; returns (n_traj, T+1, n_exo).
+def simulate_exo(key, exo_0, rho, chol, T):
+    eps = jax.random.normal(key, (T,) + exo_0.shape) @ chol.T
 
     def step(z, eps_t):
-        z_next = rho * z + eps_t  # z' = rho⊙z + eps
+        z_next = rho * z + eps_t
         return z_next, z_next
 
     _, rest = jax.lax.scan(step, exo_0, eps)
     return jnp.concatenate([exo_0[None], rest], axis=0).swapaxes(0, 1)
 
 
-# Differentiable simulation: scan over time, vmapped over trajectories. Each step pairs the
-# endogenous transition [k', b'] with the precomputed next-period exo state. Both state0 and
-# exo_next are batched on axis 0; policy and p are broadcast (in_axes=None). Returns the
-# visited trajectories (n_traj, T, 5) and the terminal state (n_traj, 5).
+# Differentiable simulation of the policy along pre-drawn exo paths; returns the visited
+# states (n_traj, T, 5) and the terminal states (n_traj, 5).
 @functools.partial(jax.vmap, in_axes=(0, 0, None, None))
 def simulate(state0, exo_next, policy, p):
     def step(state, exo_n):
@@ -368,11 +329,8 @@ def simulate(state0, exo_next, policy, p):
     return traj, state_T
 
 
-# Exact discounted transversality residuals in logs at a batch of final states, as
-# max-in-log over the batch: bond log(beta^T lambda_T |b_T|), evaluated at the
-# predetermined bond b_T (R-free: the bond Euler already absorbed the gross rate), and
-# capital log(beta^T lambda_T q_T |k_{T+1}|), k_{T+1} priced at its Tobin-q shadow
-# price q_T. Both -> -inf on the saddle path.
+# Exact discounted bond/capital transversality residuals in logs at the final states,
+# max over the batch; both -> -inf on the saddle path.
 def max_log_tvcs(T, final, policy, p):
     alloc = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
         final, jax.vmap(policy)(final), p
@@ -387,10 +345,8 @@ def max_log_tvcs(T, final, policy, p):
     return jnp.max(log_b), jnp.max(log_k)
 
 
-# Named DataFrame columns (name = column) from a residual aux (traj, alloc, euler_b,
-# euler_k): the visited k/b, shocks z, allocation columns (including the derived
-# q/lambda), and per-state bond/capital Euler residuals. Any leading axes on traj
-# (e.g. the saved per-step history) carry through to every column.
+# Named DataFrame columns from an aux (traj, alloc, euler_b, euler_k); leading axes
+# on traj carry through.
 def aux_columns(aux, p):
     traj, alloc, euler_b, euler_k = aux
     *lead, n_traj, T, _ = traj.shape
@@ -414,17 +370,14 @@ def aux_columns(aux, p):
     }
 
 
-# Simulate `policy` along the exo path; one DataFrame of the visited k/b, shocks z, allocation
-# (including the derived q/lambda), and per-state bond/capital Euler residuals.
+# Simulate `policy` along the exo path into one long DataFrame.
 def simulation_df(state0s, exo, policy, p):
     traj, _ = simulate(state0s, exo[:, 1:], policy, p)
     euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
     return long_df(aux_columns((traj, alloc, euler_b, euler_k), p), ("trajectory", "t"))
 
 
-# Solver-inert residual inputs: the fixed architecture (static), the repeated initial
-# states, the sampled AR(1) exo paths, the PRNG key chain the solve callback splits to
-# resample them at each epoch boundary, and the epoch counter it increments there.
+# jit-friendly arguments for the residual calculations.
 @struct.dataclass
 class ResidualArgs:
     graphdef: nnx.GraphDef
@@ -434,30 +387,13 @@ class ResidualArgs:
     epoch: jax.Array
 
 
-# Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss, pure over
-# (theta, args, p) -- with the simulated trajectories, allocations, and per-state
-# Euler residuals riding along as the aux. Saddle-path selection comes from the
-# (k', b') parameterization's identity-map inductive bias; the exact transversality
-# conditions are checked post hoc by the early-stop/acceptance gates.
+# Euler rows for a simulation fixing sampled args.exo. Differentiable wrt theta.
 def residual_fn(theta, args, p):
     policy = nnx.merge(args.graphdef, theta)
     traj, _ = simulate(args.state_0, args.exo[:, 1:], policy, p)
     euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
     euler = jnp.concatenate([euler_b, euler_k])
     return euler / jnp.sqrt(euler.size), (traj, alloc, euler_b, euler_k)
-
-
-# Key-explicit twin of simulate_exo, for resampling inside the jitted solve loop (the
-# host nnx.Rngs stream cannot be mutated from inside the trace).
-def exo_paths(key, exo_0, rho, chol, T):
-    eps = jax.random.normal(key, (T,) + exo_0.shape) @ chol.T
-
-    def step(z, eps_t):
-        z_next = rho * z + eps_t
-        return z_next, z_next
-
-    _, rest = jax.lax.scan(step, exo_0, eps)
-    return jnp.concatenate([exo_0[None], rest], axis=0).swapaxes(0, 1)
 
 
 def mv2020_rbc_continuous(
@@ -478,8 +414,7 @@ def mv2020_rbc_continuous(
     A_bar: float = 6.982,
     p_bar: float = 1.028,
     R_bar: float = 1.0 / 0.92,
-    # Continuous AR(1) shock process for (A, R, p) in log-deviations: z' = rho⊙z + eps,
-    # eps ~ N(0, Sigma = D R D). Defaults from model.py SOEParams (Mendoza AER 2010).
+    # AR(1) shock process for (A, R, p) in log-deviations; defaults from Mendoza AER 2010.
     rho_A: float = 0.572,
     rho_R: float = 0.537,
     rho_p: float = 0.737,
@@ -489,20 +424,18 @@ def mv2020_rbc_continuous(
     corr_AR: float = -0.67,
     corr_Ap: float = 0.0,
     corr_Rp: float = 0.0,
-    # Initial continuous exo state (log-deviations); the ergodic mean / anchor is the zero vector.
+    # Initial exo state in log-deviations (zero = ergodic mean).
     exo_A_0: float = 0.0,
     exo_R_0: float = 0.0,
     exo_p_0: float = 0.0,
-    # Cubature for the Euler expectation. "stroud" (default): the degree-5 19-node rule
-    # (num_quad_nodes ignored). "gausshermite": tensor-product, num_quad_nodes**3 nodes.
+    # Cubature for the Euler expectation; "stroud" ignores num_quad_nodes.
     quadrature_rule: str = "stroud",
     num_quad_nodes: int = 5,
-    use_float64: bool = False,  # jax x64 flag (one setting per process)
+    use_float64: bool = False,
     matmul_highest: bool = True,  # force real float32 matmuls (no-op on CPU)
     hc_set: PolicyMLPSettings = PolicyMLPSettings(),
     data_set: DataSettings = DataSettings(),
     stop_set: StoppingCriteria = StoppingCriteria(),
-    # Shared OptimizerSettings; only the gram-LM subset is read.
     opt_set: OptimizerSettings = OptimizerSettings(
         init_damping=2.2e-6,
         damping_decrease=0.352,
@@ -518,9 +451,9 @@ def mv2020_rbc_continuous(
         jax.config.update("jax_default_matmul_precision", "highest")
     # nnx.Linear hardcodes float32 unless given a dtype, so dtype is set on both params and compute.
     dtype = jnp.float64 if use_float64 else jnp.float32
-    # Innovation cholesky, shared by the exo simulator and the quadrature nodes.
     L_shock = jnp.asarray(
-        shock_cholesky(sigma_A, sigma_R, sigma_p, corr_AR, corr_Ap, corr_Rp)
+        shock_cholesky(sigma_A, sigma_R, sigma_p, corr_AR, corr_Ap, corr_Rp),
+        dtype=dtype,
     )
     quad_nodes, quad_weights = build_quadrature(
         num_quad_nodes, quadrature_rule, L_shock
@@ -545,12 +478,11 @@ def mv2020_rbc_continuous(
         quad_nodes=quad_nodes,
         quad_weights=quad_weights,
     )
-    # Fold the runtime input scales into hc_set: k_scale/b_center default to the IC (k_0, b_0),
-    # b_scale to output y_0 at the IC, exo_scale to the inverse AR(1) ergodic sd. IC-only, no SS.
+    # Fold the IC-derived input/output scales into hc_set.
     rho_vec = np.array([rho_A, rho_R, rho_p])
     sigma_vec = np.array([sigma_A, sigma_R, sigma_p])
     exo_scale = np.sqrt(1.0 - rho_vec**2) / sigma_vec
-    # Dummy policy output k' = k, b' = 0: output y depends only on k and the shocks.
+    # Output y at the IC (independent of the dummy policy output).
     y_0 = float(
         calculate_allocations(
             jnp.array([k_0, 0.0, 0.0, 0.0, 0.0]), jnp.array([k_0, 0.0]), p
@@ -583,27 +515,24 @@ def mv2020_rbc_continuous(
         ((1.0 / beta - 1.0 + delta) / (gamma * (y1 / 600.0**k_elasticity)))
         ** (1.0 / (k_elasticity - 1.0))
     )
-    # SS marginal product of capital: the capital Euler at q=1 gives MPK = 1/beta - 1 + delta.
+    # SS MPK from the capital Euler at q = 1.
     mpk_ss = float(1.0 / beta - 1.0 + delta)
+    # nnx Rngs for the flax module inits only; one explicit key chain for all data draws.
     rngs = nnx.Rngs(seed)
+    sampler_key = rngs()
 
-    # Initial conditions as fixed arrays (the visited initial state depends only on the IC and the
-    # fixed exo_0), built once and repeated per group; the exo samplers need the per-group start.
+    # Initial conditions as fixed arrays, repeated for the number of trajectories.
     x_0 = jnp.array([k_0, b_0])
     state_0_one = jnp.concatenate([x_0, p.exo_0])
     state_0_train = repeat_initial(state_0_one, data_set.num_train_trajectories)
-    state_0_val_tvc = repeat_initial(state_0_one, data_set.num_val_tvc_trajectories)
     state_0_test = repeat_initial(state_0_one, data_set.num_test_trajectories)
     exo_0_train = repeat_initial(p.exo_0, data_set.num_train_trajectories)
-    exo_0_val_tvc = repeat_initial(p.exo_0, data_set.num_val_tvc_trajectories)
     exo_0_test = repeat_initial(p.exo_0, data_set.num_test_trajectories)
 
-    # Fixed policy architecture as a graphdef; the trained weights theta live in the Param pytree.
+    # Fixed policy architecture as a graphdef later for merge with theta.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Gram-form Levenberg-Marquardt: more parameters than rows, so the damped step factors the
-    # small n x n dual system; a step is accepted iff the SSQ decreases. One architecture across
-    # attempts, so train_step compiles once.
+    # Levenberg-Marquardt solving linear sub-steps with the gram-form cholesky.
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
         has_aux=True,
@@ -615,13 +544,9 @@ def mv2020_rbc_continuous(
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
 
-    # Validation/test diagnostics: Euler MSE / mean-abs on the (short) Euler simulation, plus the
-    # bond/capital transversality (max-in-log) on the (long) TVC simulation. trajectory_metrics
-    # returns plain host floats, so callers read scalars directly.
+    # Euler and TVC diagnostics on fresh simulations; returns device scalars.
     @jax.jit
-    def trajectory_metrics_device(
-        euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
-    ):
+    def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
         traj, _ = simulate(euler_state_0, euler_exo[:, 1:], policy, p)
         euler_b, euler_k, _ = euler_residuals(traj.reshape(-1, 5), policy, p)
         r = jnp.concatenate([euler_b, euler_k])
@@ -635,31 +560,18 @@ def mv2020_rbc_continuous(
             "log_k_tvc": log_k,
         }
 
-    def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
-        return tree_to_scalars(
-            trajectory_metrics_device(
-                euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
-            )
-        )
-
-    # Optional per-step training frames for the video, assembled from the solve's
-    # saved aux/args histories; frame numbers here run globally across attempts.
+    # Optional per-step training frames for the video.
     frames = []
     frame_offset = 0
-    L_shock_d = jnp.asarray(L_shock, dtype=dtype)
 
-    # The whole training run is one jitted solve; this callback handles the epoch
-    # boundaries (every steps_per_epoch-th step) and is a no-op elsewhere. At a
-    # boundary it splits the key chain in args to draw the next epoch's data
-    # lifetime, bumps the epoch counter, resets the LM damping, and decides the
-    # early stop: the freshly drawn lifetime has seen no training, so its Euler MSE
-    # clearing the bar is an out-of-sample check.
+    # At each epoch boundary: resample the data lifetime, reset the damping, and
+    # early-stop on the fresh lifetime's loss (an out-of-sample check).
     def epoch_callback(ctx):
         def next_epoch(_):
             key, draw = jax.random.split(ctx.args.key)
             fresh = ctx.args.replace(
-                exo=exo_paths(
-                    draw, exo_0_train, ctx.p.rho, L_shock_d, data_set.train_T
+                exo=simulate_exo(
+                    draw, exo_0_train, ctx.p.rho, L_shock, data_set.train_T
                 ),
                 key=key,
                 epoch=ctx.args.epoch + 1,
@@ -697,13 +609,12 @@ def mv2020_rbc_continuous(
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
-        # The first data lifetime and the in-loop key chain, both drawn from the host
-        # seed stream; the callback resamples at every later boundary.
+        sampler_key, exo_key, loop_key = jax.random.split(sampler_key, 3)
         args = ResidualArgs(
             graphdef=graphdef,
             state_0=state_0_train,
-            exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs),
-            key=rngs(),
+            exo=simulate_exo(exo_key, exo_0_train, p.rho, L_shock, data_set.train_T),
+            key=loop_key,
             epoch=jnp.asarray(0, dtype=jnp.int32),
         )
 
@@ -721,9 +632,6 @@ def mv2020_rbc_continuous(
 
         theta, info = result.x, result.info
         train_loss = float(info.loss)
-        if not np.isfinite(train_loss):
-            # Candidate overflowed to nan; report the kept (prior finite) iterate.
-            train_loss = float(info.loss_old)
         steps = int(result.steps)
         epochs_run = -(-steps // stop_set.steps_per_epoch)
         stopping_reason = (
@@ -741,10 +649,7 @@ def mv2020_rbc_continuous(
         policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            # One frame per kept iterate, straight off the saved histories:
-            # aux_history row r is the training simulation at iterate r on the data
-            # lifetime it was about to train on (args_history row r), and row
-            # `steps` is the final iterate on the last resampled lifetime.
+            # One frame per step from the saved histories.
             rows = steps + 1
             epoch = np.asarray(result.args_history.epoch[:rows])
             aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
@@ -760,18 +665,18 @@ def mv2020_rbc_continuous(
             df["frame"] += frame_offset
             frame_offset += rows
             frames.append(df)
-        test_exo = simulate_exo(exo_0_test, p.rho, L_shock, data_set.test_T, rngs)
+        # Accept on fresh test data: the Euler mean-abs bar, and the TVC bars only
+        # when reject_tvc_violations.
+        sampler_key, test_key, tvc_key = jax.random.split(sampler_key, 3)
+        test_exo = simulate_exo(test_key, exo_0_test, p.rho, L_shock, data_set.test_T)
         test_df = simulation_df(state_0_test, test_exo, policy, p)
-        # Euler on fresh test data, bond/capital TVC on a fresh long simulation (reusing the val TVC
-        # group size). Accept on the Euler mean-abs and both exact transversality residuals.
-        attempt_tvc_exo = simulate_exo(
-            exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
-        )
-        test_metrics = trajectory_metrics(
-            state_0_test, test_exo, state_0_val_tvc, attempt_tvc_exo, policy, p
-        )
-        # Accept on the Euler bar; the TVCs are recorded as confirmation and only
-        # filter acceptance (reject + retry) when stop_set.reject_tvc_violations.
+        tvc_exo = simulate_exo(tvc_key, exo_0_test, p.rho, L_shock, data_set.tvc_T)
+        test_metrics = {
+            k: v.item()
+            for k, v in trajectory_metrics(
+                state_0_test, test_exo, state_0_test, tvc_exo, policy, p
+            ).items()
+        }
         tvc_ok = (
             test_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
             and test_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
@@ -793,14 +698,12 @@ def mv2020_rbc_continuous(
         "train_loss": train_loss,
         "test_euler_mse": test_metrics["euler_mse"],
         "test_euler_mean_abs": test_metrics["euler_mean_abs"],
-        # Attempt-end exact discounted bond/capital TVCs (max-in-log); both gate acceptance.
         "log_b_tvc": test_metrics["log_b_tvc"],
         "log_k_tvc": test_metrics["log_k_tvc"],
         "epochs": epochs_run,
         "attempt": attempt,
         "stopping_reason": stopping_reason,
         "train_time": train_time,
-        # Train time of the successful attempt; NaN if not accepted.
         "train_time_success": train_time if accepted else np.nan,
         "total_params": int(ravel_pytree(nnx.state(policy, nnx.Param))[0].size),
         "solution_accepted": bool(accepted),
