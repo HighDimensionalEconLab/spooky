@@ -9,9 +9,10 @@ parameters listed per set change.
 
 Run as a module: `uv run python -m replication.mv2020_rbc_continuous_deep_parameters_robustness`
 Outputs per set: the standard parquet/JSON bundle under
-`.results/mv2020_rbc_continuous_robust_<name>_*`, a sanity-check stochastic
-figure `mv2020_rbc_continuous_robust_<name>.pdf`, and a final summary table
-(printed and saved as mv2020_rbc_continuous_robustness_summary.json).
+`.results/mv2020_rbc_continuous_robust_<name>_*`, plus a final summary
+(printed and saved as mv2020_rbc_continuous_robustness_summary.json). The
+sanity figures and the results table (markdown + LaTeX) are built separately by
+`replication.mv2020_rbc_continuous_deep_parameters_robustness_figures`.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ import jsonargparse
 import pandas as pd
 
 import mv2020_rbc_continuous
-from replication.mv2020_rbc_continuous_figures import fig_stochastic
 from replication.utilities import enable_compilation_cache, ensemble, save_experiment
 
 enable_compilation_cache()
@@ -88,10 +88,6 @@ def run(
             dict(use_float64=use_float64, n_seeds=n_seeds, overrides=overrides),
             prefix="mv2020_rbc_continuous",
             hyperparameters=hyperparameters,
-        )
-        fig_stochastic(
-            frames["test_df"],
-            str(pathlib.Path(output_dir) / f"mv2020_rbc_continuous_robust_{name}.pdf"),
         )
         for _, r in results_df.iterrows():
             summary.append(
