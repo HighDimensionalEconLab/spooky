@@ -14,7 +14,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
 
-from growth_baseline import shooting_baseline_df
+from growth_baseline import fhat, shooting_baseline_df
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
 
@@ -51,9 +51,8 @@ class DataSettings:
     train_t_values: list[int] | None = None
     test_T: int = 50
     baseline_T: int = 220
-    # Late-time horizon for reading the settled kappa to classify the butterfly
-    # basin. Short on purpose: the policy is k(t), not an iterated map, so a far
-    # extrapolation would amplify any learned-growth-rate error exponentially.
+    # Late-time horizon for the settled-kappa basin readout; short because k(t) is a trajectory,
+    # not an iterated map, so far extrapolation amplifies any learned-growth-rate error.
     settle_T: int = 50
 
 
@@ -112,9 +111,8 @@ def consumption(z, k, k_next, p):
     return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
 
 
-# Euler: sigma log(c'/c) - log(beta (1 - delta + f'(k'))). `k` is the learned capital-path function
-# k(t); vmapped over a batch of simulated states (axis 0), with k and p broadcast (in_axes=None).
-# Each state row is [t, z_t, z_tp1, k_baseline, c_baseline]; only t/z_t/z_tp1 are read here.
+# Euler: sigma log(c'/c) - log(beta (1 - delta + f'(k'))), vmapped over states (rows
+# [t, z_t, z_tp1, k_baseline, c_baseline]; only t/z_t/z_tp1 read here). `k` is the learned path k(t).
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residual(state, k, p):
     t, z_t, z_tp1 = state[0], state[1], state[2]
@@ -145,16 +143,8 @@ def residual_fn(theta, args, p):
     return resid / jnp.sqrt(resid.size)
 
 
-# Detrended production, used for the steady-state consumption targets. (growth_baseline keeps its
-# own copy for the shooting solve and the baseline diagnostics.)
-def fhat(kappa, p):
-    base = kappa**p.alpha
-    return p.a * jnp.maximum(base, p.b1 * base - p.b2)
-
-
 # Snapshot of the learned path on a simulated states array (cols [t, z_t, z_tp1, k_baseline,
-# c_baseline]): the NN capital/consumption, their relative errors vs the baseline, and the Euler
-# residual, as a DataFrame.
+# c_baseline]): NN capital/consumption, their relative errors vs the baseline, and the Euler residual.
 def snapshot(states, k, p, step=None):
     t = states[:, 0]
     z_t = states[:, 1]
@@ -280,11 +270,8 @@ def growth_sequential(
     test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
-    # The head inits near zero, so the untrained output is a flat line at
-    # softplus(0) = ln 2; dividing k_0 by ln 2 lifts that flat start up to k_0.
-    # The max keeps the standard runs (k_0 <= 0.4) at output_scale = 1.0 (unchanged
-    # from a plain softplus head); for the butterfly it starts a high initial
-    # condition at k_0, above the kink, so it falls into the correct basin.
+    # Head inits near zero -> flat softplus(0) = ln 2 start; k_0 / ln 2 lifts it to k_0. The max
+    # keeps standard runs (k_0 <= 0.4) at 1.0 and starts the butterfly above the kink in its basin.
     output_scale = max(1.0, k_0 / math.log(2.0))
     hc_set = replace(hc_set, output_scale=output_scale)
 
@@ -313,11 +300,6 @@ def growth_sequential(
     # solve() stops when the residual norm sqrt(loss) drops below atol, so the
     # mean-squared train_loss threshold maps exactly onto its square root.
     atol = math.sqrt(stop_set.train_loss_threshold)
-    status_names = {
-        LMStatus.CONVERGED: "early_stopping_met",
-        LMStatus.MAX_STEPS: "max_steps",
-        LMStatus.NONFINITE: "loss_divergence",
-    }
 
     snapshots = []
     for attempt in range(1, stop_set.num_attempts + 1):
@@ -339,7 +321,10 @@ def growth_sequential(
         k = nnx.merge(graphdef, result.x)
         steps = int(result.steps)
         train_loss = float(result.info.loss)
-        stopping_reason = status_names[int(result.status)]
+        stopping_reason = {
+            LMStatus.CONVERGED: "early_stopping_met",
+            LMStatus.NONFINITE: "loss_divergence",
+        }.get(int(result.status), "max_steps")
         accepted = int(result.status) == LMStatus.CONVERGED
         if verbose:
             print(
@@ -407,10 +392,8 @@ def growth_sequential(
         "butterfly": butterfly,
     }
     if butterfly:
-        # Read the settled kappa off the trained path k(t): average over a short
-        # late-time window (the policy is a trajectory, not an iterated map, so a
-        # far extrapolation is unreliable), then classify which basin it reached;
-        # tolerance is 5% of the kink.
+        # Settled kappa from k(t) averaged over a short late-time window, then classified into a
+        # basin (tolerance 5% of the kink); a short window since k(t) is a trajectory, not a map.
         settle_ts = jnp.arange(
             data_set.settle_T - 4, data_set.settle_T + 1, dtype=dtype
         )

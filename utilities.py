@@ -65,12 +65,9 @@ class SequentialMLP(nnx.Module):
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         self.last_activation = ACTIVATIONS[settings.last_activation]
         self.output_rescaling = settings.output_rescaling
-        # Scales the raw output so the near-zero-init path sits at the problem's
-        # natural level rather than at last_activation(0). Defaults to 1.0, which
-        # leaves the output untouched (e.g., asset pricing).
+        # Scales the raw output so the near-zero-init path sits at the problem's natural level.
         self.output_scale = settings.output_scale
 
-        # Setup the linear layers of the approximation, starting with the scalar input.
         self.layers = nnx.List(
             [
                 nnx.Linear(
@@ -94,8 +91,7 @@ class SequentialMLP(nnx.Module):
                     rngs=rngs,
                 )
             )
-        # Small head kernel so the untrained output starts near last_activation(0) * output_scale
-        # (a near-flat init at the problem's natural level). The bias uses nnx's default zero init.
+        # Small head kernel so the untrained output starts near last_activation(0) * output_scale.
         self.head = nnx.Linear(
             settings.mlp_width,
             1,
@@ -111,19 +107,13 @@ class SequentialMLP(nnx.Module):
         elif settings.output_rescaling == "linear":
             self.rescale_bias = nnx.Param(jnp.ones((), dtype=dtype))
 
-    # Application of the approximation steps
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         for lyr in self.layers:
-            # apply linear transformation then nonlinear "activation"
             h = self.hidden_activation(lyr(h))
-
-        # Apply a final nonlinear transformation (e.g., softplus or identity)
         raw = self.last_activation(self.head(h)[0])
 
-        # For learning models with growth, use a "learned" exponential or linear
-        # rescaling; output_scale sets the initial level for the modes that need
-        # one, while the linear mode anchors its level through rescale_bias.
+        # Learned exponential/linear rescaling for growth; output_scale sets the initial level.
         if self.output_rescaling == "exponential":
             out = jnp.exp(self.rescale_weight.value * t) * self.output_scale * raw
         elif self.output_rescaling == "linear":

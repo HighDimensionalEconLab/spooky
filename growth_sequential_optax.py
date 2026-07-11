@@ -1,21 +1,12 @@
-# Standalone optax variant of the sequential growth solver: same model, hypothesis
-# class, and data as growth_sequential.py, but trained with a scalar first-order
-# optimizer on the sum-of-squared-residuals loss instead of the gram-form
-# Levenberg-Marquardt used throughout the paper.
-#
-#   uv run python growth_sequential_optax.py    # L-BFGS (default), converges as-is
-#
-# Adam is also supported but needs its learning rate/decay schedule tuned per
-# problem, far more steps, and a looser tolerance, e.g.
+# Standalone optax variant of the sequential growth solver: same model, hypothesis class, and data as
+# growth_sequential.py, but trained with a first-order optimizer on the SSQ-residual loss instead of
+# the gram-form Levenberg-Marquardt used throughout the paper. L-BFGS (default) converges with little
+# tuning; adam needs its schedule tuned, far more steps, and a looser tolerance, e.g.
 #
 #   uv run python growth_sequential_optax.py \
 #     --opt_set='{"optimizer": "adam", "lr": 0.01, "decay_rate": 0.9, "decay_steps": 2000}' \
-#     --stop_set='{"max_epochs": 4000, "train_steps_per_epoch": 50, "max_train_time": 600,
+#     --stop_set='{"max_epochs": 4000, "steps_per_epoch": 50, "max_train_time": 600,
 #                  "train_loss_threshold": 1e-11}'
-#
-# L-BFGS usually converges with little tuning (the zoom line search does the work)
-# but, unlike LM, it does not exploit the NLLS structure and can stall above the
-# interpolation threshold on harder problems.
 from __future__ import annotations
 
 import functools
@@ -32,7 +23,7 @@ import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 
-from growth_baseline import shooting_baseline_df
+from growth_baseline import fhat, shooting_baseline_df
 from utilities import SequentialMLP, SequentialMLPSettings
 
 
@@ -69,9 +60,8 @@ class DataSettings:
     train_t_values: list[int] | None = None
     test_T: int = 50
     baseline_T: int = 220
-    # Late-time horizon for reading the settled kappa to classify the butterfly
-    # basin. Short on purpose: the policy is k(t), not an iterated map, so a far
-    # extrapolation would amplify any learned-growth-rate error exponentially.
+    # Late-time horizon for the settled-kappa basin readout; short because k(t) is a trajectory,
+    # not an iterated map, so far extrapolation amplifies any learned-growth-rate error.
     settle_T: int = 50
 
 
@@ -96,7 +86,7 @@ class OptaxOptimizerSettings:
 class StoppingCriteria:
     max_epochs: int = 500
     max_train_time: float = 60.0
-    train_steps_per_epoch: int = 10
+    steps_per_epoch: int = 10
     train_loss_threshold: float = 1e-12
     num_attempts: int = 3
 
@@ -157,9 +147,8 @@ def consumption(z, k, k_next, p):
     return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
 
 
-# Euler: sigma log(c'/c) - log(beta (1 - delta + f'(k'))). `k` is the learned capital-path function
-# k(t); vmapped over a batch of simulated states (axis 0), with k and p broadcast (in_axes=None).
-# Each state row is [t, z_t, z_tp1, k_baseline, c_baseline]; only t/z_t/z_tp1 are read here.
+# Euler: sigma log(c'/c) - log(beta (1 - delta + f'(k'))), vmapped over states (rows
+# [t, z_t, z_tp1, k_baseline, c_baseline]; only t/z_t/z_tp1 read here). `k` is the learned path k(t).
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residual(state, k, p):
     t, z_t, z_tp1 = state[0], state[1], state[2]
@@ -181,16 +170,8 @@ def residual_fn(k, states, p):
     return resid / jnp.sqrt(resid.size)
 
 
-# Detrended production, used for the steady-state consumption targets. (growth_baseline keeps its
-# own copy for the shooting solve and the baseline diagnostics.)
-def fhat(kappa, p):
-    base = kappa**p.alpha
-    return p.a * jnp.maximum(base, p.b1 * base - p.b2)
-
-
 # Snapshot of the learned path on a simulated states array (cols [t, z_t, z_tp1, k_baseline,
-# c_baseline]): the NN capital/consumption, their relative errors vs the baseline, and the Euler
-# residual, as a DataFrame.
+# c_baseline]): NN capital/consumption, their relative errors vs the baseline, and the Euler residual.
 def snapshot(states, k, p, step=None):
     t = states[:, 0]
     z_t = states[:, 1]
@@ -316,11 +297,8 @@ def growth_sequential_optax(
     test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
-    # The head inits near zero, so the untrained output is a flat line at
-    # softplus(0) = ln 2; dividing k_0 by ln 2 lifts that flat start up to k_0.
-    # The max keeps the standard runs (k_0 <= 0.4) at output_scale = 1.0 (unchanged
-    # from a plain softplus head); for the butterfly it starts a high initial
-    # condition at k_0, above the kink, so it falls into the correct basin.
+    # Head inits near zero -> flat softplus(0) = ln 2 start; k_0 / ln 2 lifts it to k_0. The max
+    # keeps standard runs (k_0 <= 0.4) at 1.0 and starts the butterfly above the kink in its basin.
     output_scale = max(1.0, k_0 / math.log(2.0))
     hc_set = replace(hc_set, output_scale=output_scale)
 
@@ -371,7 +349,7 @@ def growth_sequential_optax(
         train_loss = np.nan
         step_idx = 0
         for epoch in range(stop_set.max_epochs):
-            for _ in range(stop_set.train_steps_per_epoch):
+            for _ in range(stop_set.steps_per_epoch):
                 loss = train_step(k, optimizer)
                 step_idx += 1
                 if record_snapshots:
@@ -440,10 +418,8 @@ def growth_sequential_optax(
         "butterfly": butterfly,
     }
     if butterfly:
-        # Read the settled kappa off the trained path k(t): average over a short
-        # late-time window (the policy is a trajectory, not an iterated map, so a
-        # far extrapolation is unreliable), then classify which basin it reached;
-        # tolerance is 5% of the kink.
+        # Settled kappa from k(t) averaged over a short late-time window, then classified into a
+        # basin (tolerance 5% of the kink); a short window since k(t) is a trajectory, not a map.
         settle_ts = jnp.arange(
             data_set.settle_T - 4, data_set.settle_T + 1, dtype=dtype
         )

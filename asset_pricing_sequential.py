@@ -50,7 +50,7 @@ class StoppingCriteria:
     num_attempts: int = 3
 
 
-# Helpers: training grid construction and the stopping criterion
+# Training-time grid from the explicit values, or the min/max/step range plus extra points.
 def make_train_t_grid(data_set, dtype):
     if data_set.train_t_values is not None:
         vals = list(data_set.train_t_values)
@@ -68,8 +68,7 @@ def make_train_t_grid(data_set, dtype):
     return jnp.asarray(vals, dtype=dtype)
 
 
-# Economic model functions (used by the solver below)
-# deterministic payoffs
+# Deterministic payoff path y(t).
 def y(t, sp):
     t = jnp.asarray(t)
     y_bar = -sp.c / sp.g
@@ -81,9 +80,7 @@ def y(t, sp):
     )
 
 
-# Euler: y(t) + beta * p(t+1) - p(t). `p` is the learned price-path function p(t);
-# vmapped over a batch of simulated states (axis 0), with p and sp broadcast (in_axes=None).
-# Each state row is [t, y, p_f]; only t/y are read here (p_f is a snapshot diagnostic, col 2).
+# Euler: y(t) + beta * p(t+1) - p(t), vmapped over states (rows [t, y, p_f]; only t/y read here).
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residual(state, p, sp):
     t, y_t = state[0], state[1]
@@ -98,19 +95,16 @@ class ResidualArgs:
     train_states: jax.Array
 
 
-# residual = Euler / sqrt(size), pure over (theta, args, sp). Unlike growth there is no
-# initial-condition term: the price has no pinned p(0) (it is forward-looking); no-bubble
-# selection comes from the inductive bias alone and is assessed via the bubble error
-# against p_f on the test range.
+# residual = Euler / sqrt(size), pure over (theta, args, sp). No initial-condition row: the price is
+# forward-looking, so no-bubble selection comes from the inductive bias alone.
 def residual_fn(theta, args, sp):
     p = nnx.merge(args.graphdef, theta)
     r = euler_residual(args.train_states, p, sp)
     return r / jnp.sqrt(r.size)
 
 
-# Snapshot of the learned path on a simulated states array (cols [t, y, p_f]): the NN
-# price, its bubble/relative error vs the fundamental p_f, and the Euler residual, as a
-# DataFrame.
+# Snapshot of the learned price on a simulated states array (cols [t, y, p_f]): the NN price, its
+# bubble/relative error vs the fundamental p_f, and the Euler residual, as a DataFrame.
 def snapshot(states, p, sp, step=None):
     t = states[:, 0]
     y_t = states[:, 1]
@@ -204,11 +198,6 @@ def asset_pricing_sequential(
     # solve() stops when the residual norm sqrt(loss) drops below atol, so the
     # mean-squared train_loss threshold maps exactly onto its square root.
     atol = math.sqrt(stop_set.train_loss_threshold)
-    status_names = {
-        LMStatus.CONVERGED: "early_stopping_met",
-        LMStatus.MAX_STEPS: "max_steps",
-        LMStatus.NONFINITE: "loss_divergence",
-    }
 
     accepted = False
     snapshots = []
@@ -232,7 +221,10 @@ def asset_pricing_sequential(
         p = nnx.merge(graphdef, result.x)
         steps = int(result.steps)
         train_loss = float(result.info.loss)
-        stopping_reason = status_names[int(result.status)]
+        stopping_reason = {
+            LMStatus.CONVERGED: "early_stopping_met",
+            LMStatus.NONFINITE: "loss_divergence",
+        }.get(int(result.status), "max_steps")
         accepted = int(result.status) == LMStatus.CONVERGED
         if verbose:
             print(
