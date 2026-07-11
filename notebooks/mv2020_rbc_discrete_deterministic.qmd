@@ -32,8 +32,8 @@ SIG = inspect.signature(mv2020_rbc_discrete).parameters
 BETA, SIGMA, TAU = (SIG[name].default for name in ("beta", "sigma", "tau"))
 
 # The deterministic solves early-stop in well under a second, so (as in the
-# replication) we use a tight validation bar to polish the Euler residuals.
-STOP = StoppingCriteria(val_euler_mse_threshold=1e-14)
+# replication) we use a tight train-loss bar to polish the Euler residuals.
+STOP = StoppingCriteria(train_loss_threshold=1e-14)
 ```
 
 One plot helper: `plot_grid` lays a list of panels out in a near-square grid,

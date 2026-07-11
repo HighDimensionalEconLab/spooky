@@ -530,15 +530,15 @@ $$
 and that is the *whole* loss: the $(k', b')$ parameterization's identity-map
 initialization already sits on the transversality-satisfying branch of the unit-root
 bond dynamics, so no terminal-condition row is needed. The transversality conditions
-enter only as held-out **diagnostics** that gate early stopping.
+enter only as post-training **diagnostics**.
 
 Training proceeds in **epochs**, exactly as in the production solver. One epoch is one
 *data lifetime*: a freshly drawn shock realization held fixed for `STEPS_PER_EPOCH`
 Gram-form Levenberg–Marquardt steps, run as one jitted `solver.solve` call per
 lifetime (each solve starts from a fresh LM state, which is the between-lifetime
-damping reset). At each epoch boundary we evaluate a held-out **validation** set and
-**early-stop** once its Euler MSE and both transversality residuals fall below their
-bars; otherwise we resample the shocks for the next lifetime. The solver
+damping reset). At each epoch boundary we resample the shocks and **early-stop** once
+the training Euler MSE on the *freshly drawn* lifetime — data the policy has not
+trained on — falls below the bar. The solver
 ([`nlls-gram`](https://pypi.org/project/nlls-gram/)) is built with the production's
 tuned damping schedule and geodesic acceptance — the known-good single-precision
 settings — and `residual_fn` takes the current epoch's shock draw as its data
@@ -548,21 +548,17 @@ argument.
 TRAIN_T = 40          # horizon the Euler equations are collocated on
 TVC_T = 200           # long horizon for the transversality diagnostics
 N_TRAIN = 8           # training trajectories (Euler rows)
-N_VAL = 4             # validation trajectories (Euler early-stop check)
-N_VAL_TVC = 8         # validation trajectories for the TVC early-stop check
+N_VAL_TVC = 8         # trajectories for the post-training TVC diagnostics
 MAX_EPOCHS = 50       # cap on data lifetimes
 STEPS_PER_EPOCH = 16  # LM steps per data lifetime
 RECORD_EVERY = 2      # snapshot the training fan every k LM steps for the video
-VAL_EULER_MSE = 2e-8       # early-stop bar on the validation Euler MSE
-LOG_TVC_THRESHOLD = -10.0  # early-stop bar on both log-transversality residuals
+TRAIN_LOSS_THRESHOLD = 2e-8  # early-stop bar on the fresh-lifetime Euler MSE
 
 # Every simulation starts at the IC with shocks at the anchor; one fixed start per group.
 state_0_one = jnp.concatenate([jnp.array([k_0, b_0]), exo_0])
 state_0_train = jnp.broadcast_to(state_0_one, (N_TRAIN, 5))
-state_0_val = jnp.broadcast_to(state_0_one, (N_VAL, 5))
 state_0_val_tvc = jnp.broadcast_to(state_0_one, (N_VAL_TVC, 5))
 exo_0_train = jnp.broadcast_to(exo_0, (N_TRAIN, 3))
-exo_0_val = jnp.broadcast_to(exo_0, (N_VAL, 3))
 exo_0_val_tvc = jnp.broadcast_to(exo_0, (N_VAL_TVC, 3))
 ```
 
@@ -578,6 +574,14 @@ def residual_fn(theta, exo):
     euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
     euler = jnp.concatenate([euler_b, euler_k])
     return euler / jnp.sqrt(euler.size)
+
+
+# Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
+# before any training on it, this is the out-of-sample early-stopping check.
+@jax.jit
+def train_loss_eval(theta, exo):
+    r = residual_fn(theta, exo)
+    return jnp.sum(r * r)
 ```
 
 Here we use the Levenberg–Marquardt where we solve for the overparameterized version with more parameters than rows.
@@ -597,13 +601,11 @@ solver = UnderdeterminedLevenbergMarquardt(
 
 
 
-Two no-bubble diagnostics, used both for early stopping and the final report: the
-discounted bond and capital transversality residuals in logs. Transversality drives
+Two no-bubble diagnostics for the final report: the discounted bond and capital
+transversality residuals in logs. Transversality drives
 $\beta^T \lambda_T |b_T| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$, i.e. these
 terms to $-\infty$, so a converged solution sits well below zero. The terminal
 $\lambda_T$ and $q_T$ are read from the allocation at the final states.
-`validation_metrics` evaluates the Euler MSE and both transversality residuals on the
-held-out set.
 
 ```{python}
 def final_allocations(final, policy):
@@ -629,28 +631,12 @@ def log_k_tvc(T, final, policy):
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
         + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 0]), 1e-30))
     )
-
-
-# Held-out validation, jitted over theta (graphdef is static) so it compiles once and reruns each
-# epoch: Euler MSE on the short simulation, both transversality residuals (max-in-log) on the long.
-@jax.jit
-def validation_metrics(theta, exo, exo_tvc):
-    policy = nnx.merge(graphdef, theta)
-    traj, _ = simulate(state_0_val, exo[:, 1:], policy)
-    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy)
-    r = jnp.concatenate([euler_b, euler_k])
-    _, final = simulate(state_0_val_tvc, exo_tvc[:, 1:], policy)
-    return {
-        "euler_mse": jnp.mean(r**2),
-        "log_b_tvc": jnp.max(log_b_tvc(TVC_T, final, policy)),
-        "log_k_tvc": jnp.max(log_k_tvc(TVC_T, final, policy)),
-    }
 ```
 
 The training loop draws the first data lifetime, takes `STEPS_PER_EPOCH` LM steps,
-validates, and either early-stops or resamples the shocks and resets the LM damping for
-the next lifetime. Training-fan snapshots are recorded every `RECORD_EVERY` steps when
-`SAVE_VIDEO` is on.
+then resamples the shocks and either early-stops — when the fresh, untrained-on
+lifetime's Euler MSE already clears the bar — or continues into the next lifetime.
+Training-fan snapshots are recorded every `RECORD_EVERY` steps when `SAVE_VIDEO` is on.
 
 ```{python}
 rngs = nnx.Rngs(SEED)
@@ -672,21 +658,14 @@ for epoch in range(MAX_EPOCHS):
                 snap = simulation_df(state_0_train, batch, nnx.merge(graphdef, theta_s))
                 snap.insert(0, "frame", len(frames))
                 frames.append(snap)
-    m = validation_metrics(
-        theta,
-        simulate_exo(exo_0_val, TRAIN_T, rngs),
-        simulate_exo(exo_0_val_tvc, TVC_T, rngs),
-    )
-    m = {name: float(v) for name, v in m.items()}
     train_ssq = float(info.loss) if np.isfinite(float(info.loss)) else float(info.loss_old)
-    print(f"epoch {epoch}: train_ssq={train_ssq:.3e} val_euler_mse={m['euler_mse']:.3e} "
-          f"log_b_tvc={m['log_b_tvc']:.1f} log_k_tvc={m['log_k_tvc']:.1f}")
-    if (m["euler_mse"] < VAL_EULER_MSE
-            and m["log_b_tvc"] < LOG_TVC_THRESHOLD
-            and m["log_k_tvc"] < LOG_TVC_THRESHOLD):
+    print(f"epoch {epoch}: train_ssq={train_ssq:.3e}")
+    batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
+    # Out-of-sample early stop: the freshly drawn lifetime has seen no training, so
+    # its Euler MSE clearing the bar is a generalization check.
+    if float(train_loss_eval(theta, batch)) < TRAIN_LOSS_THRESHOLD:
         print(f"early stop at epoch {epoch}")
         break
-    batch = simulate_exo(exo_0_train, TRAIN_T, rngs)
 policy = nnx.merge(graphdef, theta)
 if SAVE_VIDEO:
     snap = simulation_df(state_0_train, batch, policy)
