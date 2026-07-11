@@ -16,14 +16,14 @@ HERE = Path(__file__).resolve().parent
 IDS_FILE = HERE / "sweep_ids.json"
 LOG_FILE = HERE / "logs" / "monitor.log"
 CFG_KEYS = [
-    "mlp_width",
-    "mlp_depth",
+    "hc_set.mlp_width",
+    "hc_set.mlp_depth",
     "opt_set.init_damping",
     "opt_set.damping_decrease",
     "opt_set.damping_increase",
     "opt_set.geodesic_acceptance_ratio",
-    "opt_set.tvc_penalty",
-    "opt_set.train_steps_per_epoch",
+    "data_set.tvc_penalty",
+    "stop_set.steps_per_epoch",
 ]
 
 
