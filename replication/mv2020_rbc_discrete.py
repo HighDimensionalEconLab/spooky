@@ -13,7 +13,7 @@ def run(use_float64: bool = True, verbose: bool = False):
     common = dict(
         use_float64=use_float64,
         verbose=verbose,
-        measure_compilation=False,
+        measure_compilation=True,
         data_set=dict(num_test_trajectories=1),  # deterministic: one path per IC
     )
     meta = dict(use_float64=use_float64)
