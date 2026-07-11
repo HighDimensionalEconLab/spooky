@@ -66,7 +66,7 @@ def run(
         b_0=-100.0,  # shipping debtor IC; k_0 = 630 is the solver default
         data_set=dict(num_test_trajectories=128),
     )
-    stoch_stop = dict(val_euler_mse_threshold=2e-9) if use_float64 else {}
+    stoch_stop = dict(train_loss_threshold=2e-9) if use_float64 else {}
 
     calibrations = dict(CALIBRATIONS)
     if include_beta_r_probe:

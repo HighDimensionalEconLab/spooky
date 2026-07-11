@@ -137,8 +137,6 @@ class DataSettings:
     # auxiliary TVC simulation horizon (post-hoc diagnostics only)
     train_tvc_T: int = 200
     num_train_trajectories: int = 8
-    # Euler validation simulations (0 = no val/early stop)
-    num_val_trajectories: int = 4
     num_val_tvc_trajectories: int = 8
     test_T: int = 50
     num_test_trajectories: int = 50
@@ -151,7 +149,10 @@ class StoppingCriteria:
     max_train_time: float = 300.0
     train_steps_per_epoch: int = 16
     num_attempts: int = 3
-    val_euler_mse_threshold: float = 2e-8  # validation Euler MSE bar for early stopping
+    # Training Euler MSE bar for early stopping, checked on each freshly resampled
+    # data lifetime before any training on it (an out-of-sample check costing one
+    # residual evaluation per epoch).
+    train_loss_threshold: float = 2e-8
     # End-of-attempt acceptance bar on the test Euler mean-abs (else retry with a fresh net init).
     test_euler_mean_abs_threshold: float = 2e-4
     # Raw log-domain bars on the exact discounted TVCs (max-in-log). Off by default:
@@ -434,26 +435,6 @@ def simulation_df(state0s, exo, policy, p):
     )
 
 
-# Per-epoch stop reason: the validation Euler early-stop, else divergence or the max-time cap.
-# The TVC residuals only join the early-stop bar when stop_set.reject_tvc_violations.
-def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
-    tvc_ok = (
-        val_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
-        and val_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
-    )
-    if (
-        validate
-        and val_metrics["euler_mse"] < stop_set.val_euler_mse_threshold
-        and (tvc_ok or not stop_set.reject_tvc_violations)
-    ):
-        return "early_stopping_met"
-    if diverged:
-        return "loss_divergence"
-    if elapsed > stop_set.max_train_time:
-        return "max_time_reached"
-    return None
-
-
 # Solver-inert residual inputs: the fixed architecture (static), the repeated initial
 # states, and the sampled AR(1) exo paths (resampled at each epoch boundary via
 # args.replace(exo=...), which keeps the treedef stable so nothing recompiles).
@@ -474,6 +455,14 @@ def residual_fn(theta, args, p):
     euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
     euler = jnp.concatenate([euler_b, euler_k])
     return euler / jnp.sqrt(euler.size)
+
+
+# Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
+# before any training on it, this is the out-of-sample early-stopping check.
+@jax.jit
+def train_loss_eval(theta, args, p):
+    r = residual_fn(theta, args, p)
+    return jnp.sum(r * r)
 
 
 def mv2020_rbc_continuous(
@@ -609,11 +598,9 @@ def mv2020_rbc_continuous(
     x_0 = jnp.array([k_0, b_0])
     state_0_one = jnp.concatenate([x_0, p.exo_0])
     state_0_train = repeat_initial(state_0_one, data_set.num_train_trajectories)
-    state_0_val = repeat_initial(state_0_one, data_set.num_val_trajectories)
     state_0_val_tvc = repeat_initial(state_0_one, data_set.num_val_tvc_trajectories)
     state_0_test = repeat_initial(state_0_one, data_set.num_test_trajectories)
     exo_0_train = repeat_initial(p.exo_0, data_set.num_train_trajectories)
-    exo_0_val = repeat_initial(p.exo_0, data_set.num_val_trajectories)
     exo_0_val_tvc = repeat_initial(p.exo_0, data_set.num_val_tvc_trajectories)
     exo_0_test = repeat_initial(p.exo_0, data_set.num_test_trajectories)
 
@@ -672,9 +659,6 @@ def mv2020_rbc_continuous(
 
     accepted = False
     compile_time = np.nan
-    # With num_val_trajectories == 0 the per-epoch validation and early stopping are skipped:
-    # each attempt trains the full max_epochs, then runs the same end-of-attempt acceptance/retry.
-    validate = data_set.num_val_trajectories > 0
     for attempt in range(1, stop_set.num_attempts + 1):
         policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
         _, theta = nnx.split(policy, nnx.Param)
@@ -698,32 +682,13 @@ def mv2020_rbc_continuous(
                 atol=jnp.inf,
                 save_steps=record_trajectories,
             ).x
-            if validate:
-                warmup_val_exo = simulate_exo(
-                    exo_0_val, p.rho, L_shock, data_set.train_T, rngs
-                )
-                warmup_val_tvc_exo = simulate_exo(
-                    exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
-                )
-                # trajectory_metrics blocks internally (returns host floats), compiling its path.
-                trajectory_metrics(
-                    state_0_val,
-                    warmup_val_exo,
-                    state_0_val_tvc,
-                    warmup_val_tvc_exo,
-                    policy,
-                    p,
-                )
             jax.block_until_ready(warmup)
             compile_time = time.perf_counter() - compile_start
 
-        # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime; optionally validate
-        # for early stopping, then (if not stopping) draw a fresh data lifetime for the next epoch.
+        # One epoch = train_steps_per_epoch LM steps on a fixed data lifetime, then
+        # (if not stopping) a fresh data lifetime for the next epoch.
         start_time = time.perf_counter()
         stopping_reason = "max_epochs"
-        val_metrics = dict.fromkeys(
-            ["euler_mse", "euler_mean_abs", "log_b_tvc", "log_k_tvc"], np.nan
-        )
         train_loss = np.nan
         epoch = -1
         for epoch in range(stop_set.max_epochs):
@@ -752,51 +717,27 @@ def mv2020_rbc_continuous(
             if not np.isfinite(train_loss):
                 # Candidate overflowed to nan; report the kept (prior finite) iterate.
                 train_loss = float(info.loss_old)
-
-            if validate:
-                policy = nnx.merge(graphdef, theta)
-                val_exo = simulate_exo(
-                    exo_0_val, p.rho, L_shock, data_set.train_T, rngs
-                )
-                val_tvc_exo = simulate_exo(
-                    exo_0_val_tvc, p.rho, L_shock, data_set.train_tvc_T, rngs
-                )
-                val_metrics = trajectory_metrics(
-                    state_0_val, val_exo, state_0_val_tvc, val_tvc_exo, policy, p
-                )
             if verbose:
-                val_str = (
-                    f"val={val_metrics['euler_mse']:.3e} "
-                    f"log_b_tvc={val_metrics['log_b_tvc']:.1f} "
-                    f"log_k_tvc={val_metrics['log_k_tvc']:.1f} "
-                    if validate
-                    else ""
-                )
                 print(
                     f"attempt {attempt}, epoch {epoch}: train_ssq={train_loss:.3e} "
-                    f"{val_str}damping={float(lm_state.damping):.1e}"
+                    f"damping={float(lm_state.damping):.1e}"
                 )
-            # Divergence keys on the candidate (not info.loss) so a finite kept iterate is still
-            # credited by the post-loop acceptance check; with validation, non-finite val bails too.
-            diverged = not np.isfinite(float(info.loss_candidate))
-            if validate:
-                diverged = diverged or not (
-                    np.isfinite(val_metrics["euler_mse"])
-                    and np.isfinite(val_metrics["log_b_tvc"])
-                )
-            reason = stop_reason(
-                val_metrics,
-                diverged,
-                time.perf_counter() - start_time,
-                validate,
-                stop_set,
-            )
-            if reason is not None:
-                stopping_reason = reason
+            # Divergence keys on the candidate (not info.loss) so a finite kept iterate
+            # is still credited by the post-loop acceptance check.
+            if not np.isfinite(float(info.loss_candidate)):
+                stopping_reason = "loss_divergence"
+                break
+            if time.perf_counter() - start_time > stop_set.max_train_time:
+                stopping_reason = "max_time_reached"
                 break
             args = args.replace(
                 exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs)
             )
+            # Out-of-sample early stop: the freshly drawn lifetime has seen no training,
+            # so its Euler MSE clearing the bar is a generalization check.
+            if float(train_loss_eval(theta, args, p)) < stop_set.train_loss_threshold:
+                stopping_reason = "early_stopping_met"
+                break
         train_time = time.perf_counter() - start_time
         policy = nnx.merge(graphdef, theta)
 
@@ -833,10 +774,6 @@ def mv2020_rbc_continuous(
         "mpk_ss": mpk_ss,
         "seed": seed,
         "train_loss": train_loss,
-        "val_euler_mse": val_metrics["euler_mse"],
-        # Last-epoch validation exact TVCs (max-in-log); both gate the early-stop.
-        "val_log_b_tvc": val_metrics["log_b_tvc"],
-        "val_log_k_tvc": val_metrics["log_k_tvc"],
         "test_euler_mse": test_metrics["euler_mse"],
         "test_euler_mean_abs": test_metrics["euler_mean_abs"],
         # Attempt-end exact discounted bond/capital TVCs (max-in-log); both gate acceptance.

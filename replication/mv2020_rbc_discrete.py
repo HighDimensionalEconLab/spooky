@@ -18,10 +18,10 @@ def run(use_float64: bool = True, verbose: bool = False):
     )
     meta = dict(use_float64=use_float64)
     # Float64 affords tighter early-stop polish bars than the solver default 1e-9 (the
-    # Euler-only solves converge in a few cheap epochs); float32 validation MSE cannot
+    # Euler-only solves converge in a few cheap epochs); float32 training MSE cannot
     # reach these floors, so the float32 path keeps the defaults.
-    det_stop = dict(val_euler_mse_threshold=1e-14) if use_float64 else {}
-    stoch_stop = dict(val_euler_mse_threshold=1e-10) if use_float64 else {}
+    det_stop = dict(train_loss_threshold=1e-14) if use_float64 else {}
+    stoch_stop = dict(train_loss_threshold=2e-11) if use_float64 else {}
 
     def go(name, **experiment):
         print(f"{name}: -> {output_dir}/")

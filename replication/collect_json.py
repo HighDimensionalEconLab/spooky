@@ -505,7 +505,7 @@ def mv2020_rbc_discrete(out):
             "test_T": hp["data_set"]["test_T"],
         },
         "stopping": {
-            "val_euler_mse_threshold": hp["stop_set"]["val_euler_mse_threshold"],
+            "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],
@@ -532,9 +532,9 @@ def mv2020_rbc_discrete(out):
             },
         },
         "deterministic": {
-            "val_euler_mse_threshold": load(
-                out, f"{prefix}_det_neutral_hyperparameters"
-            )["stop_set"]["val_euler_mse_threshold"],
+            "train_loss_threshold": load(out, f"{prefix}_det_neutral_hyperparameters")[
+                "stop_set"
+            ]["train_loss_threshold"],
             "creditor": det("det_creditor"),
             "neutral": det("det_neutral"),
             "debtor": det("det_debtor"),
@@ -556,7 +556,7 @@ def mv2020_rbc_continuous(out):
             "total_params": int(stoch["total_params"]),
         },
         "stopping": {
-            "val_euler_mse_threshold": hp["stop_set"]["val_euler_mse_threshold"],
+            "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],

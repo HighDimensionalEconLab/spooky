@@ -18,8 +18,8 @@ def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
     )
     meta = dict(use_float64=use_float64, n_seeds=n_seeds)
     # Float64 affords a tighter early-stop polish bar than the solver default 2e-8;
-    # float32 validation MSE cannot reach this floor, so that path keeps the default.
-    stoch_stop = dict(val_euler_mse_threshold=2e-9) if use_float64 else {}
+    # float32 training MSE cannot reach this floor, so that path keeps the default.
+    stoch_stop = dict(train_loss_threshold=2e-9) if use_float64 else {}
 
     def go(name, **experiment):
         print(f"{name}: {n_seeds} seeds -> {output_dir}/")
