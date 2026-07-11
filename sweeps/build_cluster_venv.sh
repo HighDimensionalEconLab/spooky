@@ -43,6 +43,6 @@ python -m venv "$VENV"
 source "$VENV/bin/activate"
 pip install --no-index --upgrade pip >/dev/null
 pip install --no-index $WHEELS
-pip install --no-deps 'nlls-gram>=1.7'
+pip install --no-deps 'nlls-gram>=1.9.1'
 python -c "import jax, flax, jsonargparse, optax, matplotlib, pandas, pyarrow, scipy, nlls_gram; print('venv ok | jax', jax.__version__, '| devices', jax.devices())"
 echo "BUILD_DONE (${VENV})"
