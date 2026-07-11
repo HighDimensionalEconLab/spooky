@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
@@ -18,18 +18,12 @@ ACTIVATIONS = {
 }
 
 
-# Long-format DataFrame from a pytree (dataclass or dict) of same-shaped arrays:
-# one row per array element, index columns from np.indices over the shared shape
-# (one per index name), one data column per leaf (leaf name = column name).
+# Long-format DataFrame from a dict of same-shaped arrays: one row per element,
+# index columns from np.indices (one per index name), one data column per key.
 # `scalars` maps column name -> python scalar, or array indexed by the FIRST
 # index (e.g. one value per frame), broadcast across that index's rows.
 def long_df(tree, index_names, scalars=None):
-    named = (
-        {f.name: getattr(tree, f.name) for f in fields(tree)}
-        if is_dataclass(tree)
-        else dict(tree)
-    )
-    named = jax.device_get(named)
+    named = jax.device_get(dict(tree))
     shape = next(iter(named.values())).shape
     idx = np.indices(shape).reshape(len(index_names), -1)
     data = dict(zip(index_names, idx))

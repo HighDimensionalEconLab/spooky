@@ -546,12 +546,12 @@ def mv2020_rbc_continuous(
 
     # Euler and TVC diagnostics on fresh simulations; returns device scalars.
     @jax.jit
-    def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
-        traj, _ = simulate(euler_state_0, euler_exo[:, 1:], policy, p)
+    def trajectory_metrics(state_0, euler_exo, tvc_exo, policy, p):
+        traj, _ = simulate(state_0, euler_exo[:, 1:], policy, p)
         euler_b, euler_k, _ = euler_residuals(traj.reshape(-1, 5), policy, p)
         r = jnp.concatenate([euler_b, euler_k])
         T = tvc_exo.shape[1] - 1
-        _, final = simulate(tvc_state_0, tvc_exo[:, 1:], policy, p)
+        _, final = simulate(state_0, tvc_exo[:, 1:], policy, p)
         log_b, log_k = max_log_tvcs(T, final, policy, p)
         return {
             "euler_mse": jnp.mean(r**2),
@@ -634,13 +634,10 @@ def mv2020_rbc_continuous(
         train_loss = float(info.loss)
         steps = int(result.steps)
         epochs_run = -(-steps // stop_set.steps_per_epoch)
-        stopping_reason = (
-            "early_stopping_met"
-            if int(result.status) == LMStatus.CONVERGED
-            else "loss_divergence"
-            if int(result.status) == LMStatus.NONFINITE
-            else "max_epochs"
-        )
+        stopping_reason = {
+            LMStatus.CONVERGED: "early_stopping_met",
+            LMStatus.NONFINITE: "loss_divergence",
+        }.get(int(result.status), "max_epochs")
         if verbose:
             print(
                 f"attempt {attempt}: {stopping_reason} after {epochs_run} epochs "
@@ -674,7 +671,7 @@ def mv2020_rbc_continuous(
         test_metrics = {
             k: v.item()
             for k, v in trajectory_metrics(
-                state_0_test, test_exo, state_0_test, tvc_exo, policy, p
+                state_0_test, test_exo, tvc_exo, policy, p
             ).items()
         }
         tvc_ok = (
