@@ -5,7 +5,7 @@ title: "Asset Pricing Sequential — Levenberg–Marquardt From Scratch (Annotat
 ## Setup
 [JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) compilation via the `jax.jit` command
+1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
 2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
 3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
 
@@ -35,7 +35,7 @@ g = -0.1          # dividend growth rate
 c = 0.01          # dividend drift
 ```
 
-Parameters used for the algorithm.  We use the classic Levenberg–Marquardt optimizer: by using the NLLS structure, it tends to be far faster and require far less tuning than first-order alternatives such as Adam or LBFGS.
+Parameters used for the algorithm. We use the classic Levenberg–Marquardt optimizer, which exploits the nonlinear-least-squares structure to converge far faster and with far less tuning than first-order methods like Adam or L-BFGS.
 
 ```{python}
 WIDTH = 32        # hidden width of the price network
@@ -87,13 +87,11 @@ We approximate the price function $p_\theta(t)$, where $\theta \in \Theta$ are t
 ```{python}
 class PriceMLP(nnx.Module):
     def __init__(self, *, rngs: nnx.Rngs):
-        # Randomly initialize approximation with affine "weights" and "bias"
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
 
-    # Nested calls to the affine l1, l2, l3, head with pointwise nonlinearity.
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))
@@ -146,13 +144,12 @@ From these residuals we build `residual_fn`, a pure function of the differentiab
 ```{python}
 def residual_fn(theta, data):
     t, y = data
-    # rebuild the network from the differentiable theta
     p = nnx.merge(graphdef, theta)
     r = euler_residual(t, y, p)
     return r / jnp.sqrt(r.size)
 ```
 
-The key flax/nnx idiom here is `nnx.merge`, which recombines the static `graphdef` with the differentiable `theta` to reconstruct the function `p`. This keeps `residual_fn` a pure `theta → residuals` map that JAX can differentiate.
+Here `nnx.merge` recombines the static `graphdef` with the differentiable `theta`, keeping `residual_fn` a pure `theta → residuals` map that JAX can differentiate.
 
 [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) minimizes $\sum_i r_i(\theta)^2$ by repeatedly linearizing the residual. At the current $\theta$ the Jacobian $J$ has rows $\nabla_\theta r_i(\theta)$ — one per residual — and the damped Gauss–Newton step solves
 
@@ -210,14 +207,12 @@ damping = jnp.asarray(1e-3)  # initial Marquardt damping lambda
 for step in range(N_STEPS):
     theta, damping, loss = train_step(theta, damping)
 print(f"final loss: {float(loss):.3e}")
-
-# map from theta back to p_{\theta}
 p = nnx.merge(graphdef, theta)
 ```
 
 ## Results
 
-We can check if the learned price should satisfy the Euler equation (tiny residual) and can see if how they compare to the fundamental $p_f$ inside the training horizon. Its long-horizon present value $\beta^T p(T)$ should be negligible, consistent with the bounded, no-bubble fundamental.
+The learned price should satisfy the Euler equation (tiny residual) and track the fundamental $p_f$ inside the training horizon. Its long-horizon present value $\beta^T p(T)$ should be negligible, consistent with the bounded, no-bubble fundamental.
 
 ```{python}
 p_test = jax.vmap(p)(t_test)

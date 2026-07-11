@@ -5,7 +5,7 @@ title: "Growth Sequential — Annotated"
 ## Setup
 [JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
 
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) compilation via the `jax.jit` command
+1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
 2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
 3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
 
@@ -36,7 +36,7 @@ sigma = 1.0         # CRRA curvature (sigma = 1 -> log utility)
 k_0 = 0.4           # initial capital
 ```
 
-Parameters used for the algorithm.  We use the classic Levenberg–Marquardt optimizer: by using the NLLS structure, it tends to be far faster and require far less tuning than first-order alternatives such as Adam or LBFGS.
+Parameters used for the algorithm. We use the classic Levenberg–Marquardt optimizer, which exploits the nonlinear-least-squares structure to converge far faster and with far less tuning than first-order methods like Adam or L-BFGS.
 
 ```{python}
 WIDTH = 32          # hidden width of the capital network
@@ -110,13 +110,11 @@ weights, $\theta$, as attributes — much like an ordinary Python class — and
 ```{python}
 class CapitalMLP(nnx.Module):
     def __init__(self, *, rngs: nnx.Rngs):
-        # Randomly initialize approximation with affine "weights" and "bias"
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
 
-    # Nested calls to the affine l1, l2, l3, head with pointwise nonlinearity.
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))
@@ -213,13 +211,9 @@ def residual_fn(theta, t):
     return r / jnp.sqrt(r.size)
 ```
 
-The key flax/nnx idiom here is `nnx.merge`, which recombines the static `graphdef`
-with the differentiable `theta` to reconstruct the callable `k`. This keeps
-`residual_fn` a pure `theta → residuals` map that JAX can differentiate.
+The solver differentiates `residual_fn` internally, building the Jacobian whose rows are the residual gradients $\nabla_\theta r_i(\theta)$ from JAX's autodiff; it never forms the full matrix.
 
-The solver needs the Jacobian of `residual_fn`, whose rows are the gradients $\nabla_\theta r_i(\theta)$. JAX builds this with [`jax.jvp`](https://jax.readthedocs.io/en/latest/_autosummary/jax.jvp.html), which requires calling the gradient of `residual_fn` for each row (one per residual).
-
-We minimize with Levenberg–Marquardt solver ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), well suited to this overparameterized least-squares problem.  That package provides a faithful implementation of the classic [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) as a machine-learning style training loop, and solves the internal LLS steps using the dual formulation - as appropriate for overparameterized problems we solve in this paper.   One key advantage is that this optimizer usually converges with default settings and requires little to no tuning.
+We minimize with the Levenberg–Marquardt solver from [`nlls-gram`](https://pypi.org/project/nlls-gram/) — a faithful implementation of the classic [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) method as a machine-learning training loop. It solves each internal linear step in the dual (Gram) form, which suits the overparameterized problems in this paper, and usually converges on its default settings with little to no tuning.
 
 ```{python}
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
@@ -235,8 +229,6 @@ an optional `atol` stops early when the residual norm falls below it.
 graphdef, theta = nnx.split(k_net, nnx.Param)
 result = solver.solve(theta, t_train, max_steps=N_STEPS)
 print(f"final loss: {float(result.info.loss):.3e} after {int(result.steps)} steps")
-
-# map from theta back to k_{\theta}
 k = nnx.merge(graphdef, result.x)
 ```
 

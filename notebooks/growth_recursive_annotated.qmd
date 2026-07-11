@@ -160,8 +160,8 @@ to zero.
 @functools.partial(jax.vmap, in_axes=(0, None, None, None))
 def simulate(state0, T, policy, p):
     def step(state, _):
-        z, k = state[0], state[1]
-        return jnp.array([(1.0 + p.g) * z, policy(state)]), state
+        z_next = (1.0 + p.g) * state[0]
+        return jnp.array([z_next, policy(state)]), state
     state_T, traj = jax.lax.scan(step, state0, None, length=T)
     return traj, state_T
 ```
@@ -248,7 +248,7 @@ $\beta^T u'(c_T)\,k_{T+1} \to 0$, i.e. this term to $-\infty$, so a converged so
 sits well below zero; a positive value (or `nan` from a runaway) flags a capital bubble.
 
 ```{python}
-def log_tvc(state0, T, policy, p):
+def log_tvc_residual(state0, T, policy, p):
     _, final = simulate(state0[None, :], T, policy, p)
     z_T, k_T = final[0, 0], final[0, 1]
     k_Tp1 = policy(final[0])
@@ -258,22 +258,19 @@ def log_tvc(state0, T, policy, p):
 
 `train_policy` builds a fresh homothetic net from the initial conditions (the scale
 $s$ and centering $\kappa_0$ come only from the initial capital, never a steady state),
-splits out $\theta$, and runs the LM loop. It then follows a good general pattern for
-these ML solvers: **let the method solve (or fail) fast, then check the economics ex
-post.** The smooth network's inductive bias almost always selects the stable saddle
-path, so the run clears the transversality (no-bubble) gate on the first attempt — but
-the same tiny Euler residual can occasionally be reached by a *bubble*, a path that
-satisfies the Euler equation while letting capital run away. When the `log_tvc` gate
-flags one, we simply retry from a fresh initialization, accepting the first attempt
-whose Euler loss converges **and** whose transversality clears the threshold. Most
-solves pass on the first try; the retry just makes the rare bad seed self-correct.
+splits out $\theta$, and runs the LM loop. It follows a good general pattern for these
+ML solvers: **let the method solve fast, then check the economics ex post.** The smooth
+net's inductive bias almost always selects the stable saddle path, but the same tiny
+Euler residual can occasionally be met by a *bubble* — a path that satisfies the Euler
+equation while capital runs away. When the transversality gate flags one, we retry from
+a fresh initialization, accepting the first attempt whose Euler loss converges **and**
+whose transversality clears the threshold.
 
 ```{python}
 def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
     z0 = float(train_ics[0, 0])
     k_0_ref = float(jnp.mean(train_ics[:, 1]))
-    # Solve, then verify transversality ex post; a low Euler loss can still hide a
-    # capital bubble, so a flagged run is retried from a fresh initialization.
+    # A low Euler loss can hide a bubble; verify transversality ex post and retry if flagged.
     for attempt in range(n_attempts):
         net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
         graphdef, theta = nnx.split(net, nnx.Param)
@@ -289,7 +286,7 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         loss = float(result.info.loss)
         policy = nnx.merge(graphdef, result.x)
 
-        max_tvc = max(log_tvc(ic, TVC_T, policy, p) for ic in train_ics)
+        max_tvc = max(log_tvc_residual(ic, TVC_T, policy, p) for ic in train_ics)
         if loss < 1e-9 and math.isfinite(max_tvc) and max_tvc < 1.0:
             return policy, loss
     return policy, loss
@@ -321,7 +318,7 @@ traj, _ = simulate(ic[None, :], TEST_T, policy, p_base)
 euler = euler_residual(traj.reshape(-1, 2), policy, p_base)
 print(f"policy final loss: {loss:.3e}")
 print(f"mean |Euler residual|: {float(jnp.abs(euler).mean()):.3e}")
-print(f"log-TVC at t={TVC_T}: {log_tvc(ic, TVC_T, policy, p_base):.3f}   (should be << 0)")
+print(f"log-TVC at t={TVC_T}: {log_tvc_residual(ic, TVC_T, policy, p_base):.3f}   (should be << 0)")
 ```
 
 Because the policy is a function of the *state*, not of time, it extrapolates sensibly
@@ -370,7 +367,7 @@ traj_g, _ = simulate(ic_g[None, :], TEST_T, policy_g, p_g)
 euler_g = euler_residual(traj_g.reshape(-1, 2), policy_g, p_g)
 print(f"policy final loss: {loss_g:.3e}")
 print(f"mean |Euler residual|: {float(jnp.abs(euler_g).mean()):.3e}")
-print(f"log-TVC at t={TVC_T}: {log_tvc(ic_g, TVC_T, policy_g, p_g):.3f}   (should be << 0)")
+print(f"log-TVC at t={TVC_T}: {log_tvc_residual(ic_g, TVC_T, policy_g, p_g):.3f}   (should be << 0)")
 ```
 
 ```{python}
@@ -417,8 +414,8 @@ settle_hi = float(jnp.mean(kappa_hi[-5:]))
 tol = 0.05 * kappa_thr
 print(f"k_0=1.2 settles at kappa={settle_lo:.3f}  -> low basin: {abs(settle_lo - kappa_ss_low) < tol}")
 print(f"k_0=2.8 settles at kappa={settle_hi:.3f}  -> high basin: {abs(settle_hi - kappa_ss_high) < tol}")
-print(f"log-TVC: low={log_tvc(ic_lo, TVC_T, pol_lo, p_bf):.2f}"
-      f"   high={log_tvc(ic_hi, TVC_T, pol_hi, p_bf):.2f}")
+print(f"log-TVC: low={log_tvc_residual(ic_lo, TVC_T, pol_lo, p_bf):.2f}"
+      f"   high={log_tvc_residual(ic_hi, TVC_T, pol_hi, p_bf):.2f}")
 ```
 
 Same architecture and training, started below vs. above the kink, converge to
