@@ -145,7 +145,12 @@ def fig_fan(
         )
     if band_inset is not None:
         band_zoom(
-            ax, q, p_f, band_inset[0], band_inset[1], rect=band_inset_rect,
+            ax,
+            q,
+            p_f,
+            band_inset[0],
+            band_inset[1],
+            rect=band_inset_rect,
             train_T=train_T,
         )
     plt.savefig(path)

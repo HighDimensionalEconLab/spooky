@@ -166,7 +166,11 @@ def fig_generalization(test_df, path):
 
     ax_k = plt.subplot(121)
     ax_k.axhspan(
-        train_ics[0], train_ics[-1], color="0.92", zorder=0, label="interpolation region"
+        train_ics[0],
+        train_ics[-1],
+        color="0.92",
+        zorder=0,
+        label="interpolation region",
     )
     for k0, grp in test_df.groupby("k_0"):
         if grp["category"].iloc[0] != "outside":

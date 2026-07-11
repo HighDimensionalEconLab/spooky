@@ -78,9 +78,7 @@ def fig_kc_overview(test_df, train_T, path):
 
     def series(ax, col, color, fan_kw):
         (line,) = ax.plot(t, q[col][0.5], color=color)
-        band = ax.fill_between(
-            t, q[col][0.1], q[col][0.9], **fan_kw
-        )
+        band = ax.fill_between(t, q[col][0.1], q[col][0.9], **fan_kw)
         return (band, line)
 
     ax = plt.subplot(121)
@@ -99,8 +97,15 @@ def fig_kc_overview(test_df, train_T, path):
         framealpha=1.0,
     )
     end_zoom(
-        ax, t, q["k"], bar["k_baseline"].values, 47, 49,
-        line_color="black", fan_kw=FAN, rect=[0.66, 0.52, 0.28, 0.24],
+        ax,
+        t,
+        q["k"],
+        bar["k_baseline"].values,
+        47,
+        49,
+        line_color="black",
+        fan_kw=FAN,
+        rect=[0.66, 0.52, 0.28, 0.24],
     )
 
     ax2 = plt.subplot(122, sharex=ax)
@@ -197,13 +202,24 @@ def fig_fan_kc(
     if end_zoom_window is not None:
         if "k" in end_zoom_cols:
             end_zoom(
-                ax, t, q["k"], bar["k_baseline"].values, *end_zoom_window,
-                line_color="black", fan_kw=FAN, rect=end_zoom_rect,
+                ax,
+                t,
+                q["k"],
+                bar["k_baseline"].values,
+                *end_zoom_window,
+                line_color="black",
+                fan_kw=FAN,
+                rect=end_zoom_rect,
             )
         if "c" in end_zoom_cols:
             end_zoom(
-                ax3, t, q["c"], bar["c_baseline"].values, *end_zoom_window,
-                line_color="b", fan_kw=BLUE_FAN,
+                ax3,
+                t,
+                q["c"],
+                bar["c_baseline"].values,
+                *end_zoom_window,
+                line_color="b",
+                fan_kw=BLUE_FAN,
             )
     if inset_k is not None:
         kbar = bar["k_baseline"]
