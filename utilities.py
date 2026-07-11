@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pandas as pd
 from flax import nnx
 
 ACTIVATIONS = {
@@ -14,6 +16,30 @@ ACTIVATIONS = {
     "softplus": jax.nn.softplus,
     "identity": nnx.identity,
 }
+
+
+# Long-format DataFrame from a pytree (dataclass or dict) of same-shaped arrays:
+# one row per array element, index columns from np.indices over the shared shape
+# (one per index name), one data column per leaf (leaf name = column name).
+# `scalars` maps column name -> python scalar, or array indexed by the FIRST
+# index (e.g. one value per frame), broadcast across that index's rows.
+def long_df(tree, index_names, scalars=None):
+    named = (
+        {f.name: getattr(tree, f.name) for f in fields(tree)}
+        if is_dataclass(tree)
+        else dict(tree)
+    )
+    named = jax.device_get(named)
+    shape = next(iter(named.values())).shape
+    idx = np.indices(shape).reshape(len(index_names), -1)
+    data = dict(zip(index_names, idx))
+    for name, value in (scalars or {}).items():
+        value = np.asarray(value)
+        data[name] = (
+            value[idx[0]] if value.ndim else np.broadcast_to(value, idx[0].shape)
+        )
+    data.update({name: arr.reshape(-1) for name, arr in named.items()})
+    return pd.DataFrame(data)
 
 
 # Gram-form Levenberg-Marquardt settings shared across solvers (override via opt_set).

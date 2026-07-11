@@ -13,7 +13,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
 
-from utilities import ACTIVATIONS, OptimizerSettings
+from utilities import ACTIVATIONS, OptimizerSettings, long_df
 
 # Continuous-shock simulation-based NLLS solver for the unconstrained (RBC) Mendoza-Villalvazo
 # RED 2020 small open economy. Unlike the paper's 2**3 = 8 discrete exogenous states (TFP A,
@@ -146,7 +146,7 @@ class DataSettings:
 @dataclass(frozen=True)
 class StoppingCriteria:
     max_epochs: int = 50
-    train_steps_per_epoch: int = 16
+    steps_per_epoch: int = 16
     num_attempts: int = 3
     # Training Euler MSE bar for early stopping, checked on each freshly resampled
     # data lifetime before any training on it (an out-of-sample check costing one
@@ -307,9 +307,10 @@ def calculate_allocations(state, policy_out, p):
     return Allocation(x_next=jnp.array([k_next, b_next]), c=c, y=y, R=R, q=q, lam=lam)
 
 
-# Log-form bond and capital Euler residuals at one state; the expectation over z' is the
-# weighted sum Sum_i w_i f(z'_i) over the quadrature nodes z'_i = rho⊙z + node_eps. vmapped
-# over a batch of states (axis 0); policy and p are broadcast (in_axes=None).
+# Log-form bond and capital Euler residuals at one state, plus the (already computed)
+# allocation there; the expectation over z' is the weighted sum Sum_i w_i f(z'_i) over the
+# quadrature nodes z'_i = rho⊙z + node_eps. vmapped over a batch of states (axis 0);
+# policy and p are broadcast (in_axes=None).
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residuals(state, policy, p):
     cur = calculate_allocations(state, policy(state), p)
@@ -336,7 +337,7 @@ def euler_residuals(state, policy, p):
     euler_k = jnp.log(
         jnp.maximum(p.beta * E_k / (lam_safe * jnp.maximum(q, 1e-6)), 1e-12)
     )
-    return euler_b, euler_k
+    return euler_b, euler_k, cur
 
 
 # Realized exogenous AR(1) trajectory: scan z' = rho⊙z + eps forward from exo_0 with
@@ -367,100 +368,101 @@ def simulate(state0, exo_next, policy, p):
     return traj, state_T
 
 
-# Terminal allocations at a batch of final states (for the TVC diagnostics: lambda_T, q_T,
-# k_{T+1} all live in the allocation now).
-def final_allocations(final, policy, p):
-    return jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
+# Exact discounted transversality residuals in logs at a batch of final states, as
+# max-in-log over the batch: bond log(beta^T lambda_T |b_T|), evaluated at the
+# predetermined bond b_T (R-free: the bond Euler already absorbed the gross rate), and
+# capital log(beta^T lambda_T q_T |k_{T+1}|), k_{T+1} priced at its Tobin-q shadow
+# price q_T. Both -> -inf on the saddle path.
+def max_log_tvcs(T, final, policy, p):
+    alloc = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
         final, jax.vmap(policy)(final), p
     )
-
-
-# Bond transversality residual in logs: log(beta^T lambda_T |b_T|) -> -inf on the saddle path.
-# Evaluated at the predetermined bond b_T (R-free: the bond Euler already absorbed the gross rate).
-def log_b_tvc(T, final, policy, p):
-    lam_T = final_allocations(final, policy, p).lam
-    return (
-        T * jnp.log(p.beta)
-        + jnp.log(jnp.maximum(lam_T, 1e-30))
-        + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
-    )
-
-
-# Capital transversality residual in logs: log(beta^T lambda_T q_T |k_{T+1}|) -> -inf on the saddle
-# path; k_{T+1} priced at its Tobin-q shadow price q_T. Gated alongside the bond TVC.
-def log_k_tvc(T, final, policy, p):
-    alloc = final_allocations(final, policy, p)
-    return (
-        T * jnp.log(p.beta)
-        + jnp.log(jnp.maximum(alloc.lam, 1e-30))
+    discounted_lam = T * jnp.log(p.beta) + jnp.log(jnp.maximum(alloc.lam, 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_k = (
+        discounted_lam
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
         + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 0]), 1e-30))
+    )
+    return jnp.max(log_b), jnp.max(log_k)
+
+
+# One Euler-simulation pass as named (n_traj, T) leaves -- the visited k/b, shocks z,
+# allocation columns (including the derived q/lambda), and per-state bond/capital
+# Euler residuals -- so DataFrame assembly is generic (leaf name = column name). This
+# is also the residual aux, carried out of every solve step.
+@struct.dataclass
+class SimulationAux:
+    k: jax.Array
+    b: jax.Array
+    z_A: jax.Array
+    z_R: jax.Array
+    z_p: jax.Array
+    q: jax.Array
+    lam: jax.Array
+    c: jax.Array
+    mpk: jax.Array
+    k_next: jax.Array
+    b_next: jax.Array
+    euler_b: jax.Array
+    euler_k: jax.Array
+
+
+def euler_simulation(policy, state_0, exo, p):
+    traj, _ = simulate(state_0, exo[:, 1:], policy, p)
+    n_traj, T = traj.shape[:2]
+    euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
+    alloc = jax.tree.map(lambda x: x.reshape(n_traj, T, *x.shape[1:]), alloc)
+    return SimulationAux(
+        k=traj[..., 0],
+        b=traj[..., 1],
+        z_A=traj[..., 2],
+        z_R=traj[..., 3],
+        z_p=traj[..., 4],
+        q=alloc.q,
+        lam=alloc.lam,
+        c=alloc.c,
+        mpk=p.gamma * alloc.y / traj[..., 0],
+        k_next=alloc.x_next[..., 0],
+        b_next=alloc.x_next[..., 1],
+        euler_b=euler_b.reshape(n_traj, T),
+        euler_k=euler_k.reshape(n_traj, T),
     )
 
 
 # Simulate `policy` along the exo path; one DataFrame of the visited k/b, shocks z, allocation
 # (including the derived q/lambda), and per-state bond/capital Euler residuals.
 def simulation_df(state0s, exo, policy, p):
-    traj, _ = simulate(state0s, exo[:, 1:], policy, p)
-    alloc = jax.vmap(
-        jax.vmap(calculate_allocations, in_axes=(0, 0, None)),
-        in_axes=(0, 0, None),
-    )(traj, jax.vmap(jax.vmap(policy))(traj), p)
-    n_traj, T = traj.shape[:2]
-    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
-    arrays = jax.device_get(
-        {
-            "k": traj[..., 0],
-            "b": traj[..., 1],
-            "z_A": traj[..., 2],
-            "z_R": traj[..., 3],
-            "z_p": traj[..., 4],
-            "q": alloc.q,
-            "lam": alloc.lam,
-            "c": alloc.c,
-            "mpk": p.gamma * alloc.y / traj[..., 0],
-            "k_next": alloc.x_next[..., 0],
-            "b_next": alloc.x_next[..., 1],
-            "euler_b": euler_b.reshape(n_traj, T),
-            "euler_k": euler_k.reshape(n_traj, T),
-        }
-    )
-    return pd.DataFrame(
-        {
-            "trajectory": np.repeat(np.arange(n_traj), T),
-            "t": np.tile(np.arange(T), n_traj),
-            **{name: arr.reshape(-1) for name, arr in arrays.items()},
-        }
-    )
+    return long_df(euler_simulation(policy, state0s, exo, p), ("trajectory", "t"))
 
 
 # Solver-inert residual inputs: the fixed architecture (static), the repeated initial
-# states, the sampled AR(1) exo paths, and the PRNG key chain the solve callback
-# splits to resample them at each data-lifetime boundary.
+# states, the sampled AR(1) exo paths, the PRNG key chain the solve callback splits to
+# resample them at each epoch boundary, and the epoch counter it increments there.
 @struct.dataclass
 class ResidualArgs:
     graphdef: nnx.GraphDef
     state_0: jax.Array
     exo: jax.Array
     key: jax.Array
+    epoch: jax.Array
 
 
 # Euler rows on the policy's own simulation (/sqrt(n)) -- the whole loss, pure over
-# (theta, args, p). Saddle-path selection comes from the (k', b') parameterization's
-# identity-map inductive bias; the exact transversality conditions are checked post hoc
-# by the early-stop/acceptance gates.
+# (theta, args, p) -- with the full simulation as the aux. Saddle-path selection comes
+# from the (k', b') parameterization's identity-map inductive bias; the exact
+# transversality conditions are checked post hoc by the early-stop/acceptance gates.
 def residual_fn(theta, args, p):
     policy = nnx.merge(args.graphdef, theta)
-    traj, _ = simulate(args.state_0, args.exo[:, 1:], policy, p)
-    euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
-    euler = jnp.concatenate([euler_b, euler_k])
-    return euler / jnp.sqrt(euler.size)
+    aux = euler_simulation(policy, args.state_0, args.exo, p)
+    euler = jnp.concatenate([aux.euler_b.ravel(), aux.euler_k.ravel()])
+    return euler / jnp.sqrt(euler.size), aux
 
 
 # Training Euler MSE on a data lifetime; evaluated on each freshly resampled lifetime
 # before any training on it, this is the out-of-sample early-stopping check.
 def train_loss_eval(theta, args, p):
-    r = residual_fn(theta, args, p)
+    r = residual_fn(theta, args, p)[0]
     return jnp.sum(r * r)
 
 
@@ -623,6 +625,7 @@ def mv2020_rbc_continuous(
     # attempts, so train_step compiles once.
     solver = UnderdeterminedLevenbergMarquardt(
         residual_fn,
+        has_aux=True,
         linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
@@ -638,16 +641,16 @@ def mv2020_rbc_continuous(
     def trajectory_metrics_device(
         euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p
     ):
-        traj, _ = simulate(euler_state_0, euler_exo[:, 1:], policy, p)
-        euler_b, euler_k = euler_residuals(traj.reshape(-1, 5), policy, p)
-        r = jnp.concatenate([euler_b, euler_k])
+        aux = euler_simulation(policy, euler_state_0, euler_exo, p)
+        r = jnp.concatenate([aux.euler_b.ravel(), aux.euler_k.ravel()])
         T = tvc_exo.shape[1] - 1
         _, final = simulate(tvc_state_0, tvc_exo[:, 1:], policy, p)
+        log_b, log_k = max_log_tvcs(T, final, policy, p)
         return {
             "euler_mse": jnp.mean(r**2),
             "euler_mean_abs": jnp.mean(jnp.abs(r)),
-            "log_b_tvc": jnp.max(log_b_tvc(T, final, policy, p)),
-            "log_k_tvc": jnp.max(log_k_tvc(T, final, policy, p)),
+            "log_b_tvc": log_b,
+            "log_k_tvc": log_k,
         }
 
     def trajectory_metrics(euler_state_0, euler_exo, tvc_state_0, tvc_exo, policy, p):
@@ -657,33 +660,27 @@ def mv2020_rbc_continuous(
             )
         )
 
-    # Optional per-step recorder for the training video: one DataFrame frame per LM step.
+    # Optional per-step training frames for the video, assembled from the solve's
+    # saved aux/args histories; frame numbers here run globally across attempts.
     frames = []
-
-    def record_frame(attempt, epoch, step, theta, exo):
-        df = simulation_df(state_0_train, exo, nnx.merge(graphdef, theta), p)
-        df.insert(0, "frame", len(frames))
-        df.insert(1, "attempt", attempt)
-        df.insert(2, "epoch", epoch)
-        df.insert(3, "step", step)
-        frames.append(df)
-
-    STEPS = stop_set.train_steps_per_epoch
+    frame_offset = 0
     L_shock_d = jnp.asarray(L_shock, dtype=dtype)
 
-    # The whole training run is one jitted solve; this callback handles the data-
-    # lifetime boundaries (every STEPS-th step) and is a no-op elsewhere. At a
-    # boundary it splits the key chain in args to draw the next lifetime, resets the
-    # LM damping, and decides the early stop: the freshly drawn lifetime has seen no
-    # training, so its Euler MSE clearing the bar is an out-of-sample check.
-    def lifetime_callback(ctx):
-        def next_lifetime(_):
+    # The whole training run is one jitted solve; this callback handles the epoch
+    # boundaries (every steps_per_epoch-th step) and is a no-op elsewhere. At a
+    # boundary it splits the key chain in args to draw the next epoch's data
+    # lifetime, bumps the epoch counter, resets the LM damping, and decides the
+    # early stop: the freshly drawn lifetime has seen no training, so its Euler MSE
+    # clearing the bar is an out-of-sample check.
+    def epoch_callback(ctx):
+        def next_epoch(_):
             key, draw = jax.random.split(ctx.args.key)
             fresh = ctx.args.replace(
                 exo=exo_paths(
                     draw, exo_0_train, ctx.p.rho, L_shock_d, data_set.train_T
                 ),
                 key=key,
+                epoch=ctx.args.epoch + 1,
             )
             stop = train_loss_eval(ctx.x, fresh, ctx.p) < stop_set.train_loss_threshold
             status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
@@ -694,7 +691,7 @@ def mv2020_rbc_continuous(
                 jnp.asarray(opt_set.init_damping, dtype),
             )
 
-        def mid_lifetime(_):
+        def mid_epoch(_):
             # RUNNING is the no-op status: solve only reads it when stop fires.
             return (
                 jnp.asarray(False),
@@ -704,7 +701,7 @@ def mv2020_rbc_continuous(
             )
 
         stop, status, cb_args, damping = jax.lax.cond(
-            ctx.step % STEPS == 0, next_lifetime, mid_lifetime, None
+            ctx.step % stop_set.steps_per_epoch == 0, next_epoch, mid_epoch, None
         )
         return LMSolveAction(
             stop=stop,
@@ -724,6 +721,7 @@ def mv2020_rbc_continuous(
             state_0=state_0_train,
             exo=simulate_exo(exo_0_train, p.rho, L_shock, data_set.train_T, rngs),
             key=rngs(),
+            epoch=jnp.asarray(0, dtype=jnp.int32),
         )
 
         start_time = time.perf_counter()
@@ -731,8 +729,8 @@ def mv2020_rbc_continuous(
             theta,
             args,
             p=p,
-            max_steps=stop_set.max_epochs * STEPS,
-            callback=lifetime_callback,
+            max_steps=stop_set.max_epochs * stop_set.steps_per_epoch,
+            callback=epoch_callback,
             save_steps=record_trajectories,
         )
         jax.block_until_ready(result.x)
@@ -744,7 +742,7 @@ def mv2020_rbc_continuous(
             # Candidate overflowed to nan; report the kept (prior finite) iterate.
             train_loss = float(info.loss_old)
         steps = int(result.steps)
-        epochs_run = -(-steps // STEPS)
+        epochs_run = -(-steps // stop_set.steps_per_epoch)
         stopping_reason = (
             "early_stopping_met"
             if int(result.status) == LMStatus.CONVERGED
@@ -760,27 +758,24 @@ def mv2020_rbc_continuous(
         policy = nnx.merge(graphdef, theta)
 
         if record_trajectories:
-            # Replay the callback's key chain to regenerate each lifetime's shocks,
-            # then rebuild the per-step frames from the saved iterate history (row r
-            # of x_history is the iterate after step r, so row e*STEPS + s is the
-            # pre-step iterate of step s in lifetime e).
-            exo_epoch, key = args.exo, args.key
-            for ep in range(epochs_run):
-                for step in range(min(STEPS, steps - ep * STEPS)):
-                    record_frame(
-                        attempt,
-                        ep,
-                        step,
-                        jax.tree.map(
-                            lambda buf, r=ep * STEPS + step: buf[r], result.x_history
-                        ),
-                        exo_epoch,
-                    )
-                key, draw = jax.random.split(key)
-                exo_epoch = exo_paths(
-                    draw, exo_0_train, p.rho, L_shock_d, data_set.train_T
-                )
-            record_frame(attempt, epochs_run, 0, theta, exo_epoch)
+            # One frame per kept iterate, straight off the saved histories:
+            # aux_history row r is the training simulation at iterate r on the data
+            # lifetime it was about to train on (args_history row r), and row
+            # `steps` is the final iterate on the last resampled lifetime.
+            rows = steps + 1
+            epoch = np.asarray(result.args_history.epoch[:rows])
+            df = long_df(
+                jax.tree.map(lambda buf: buf[:rows], result.aux_history),
+                ("frame", "trajectory", "t"),
+                scalars={
+                    "attempt": attempt,
+                    "epoch": epoch,
+                    "step": np.arange(rows) - epoch * stop_set.steps_per_epoch,
+                },
+            )
+            df["frame"] += frame_offset
+            frame_offset += rows
+            frames.append(df)
         test_exo = simulate_exo(exo_0_test, p.rho, L_shock, data_set.test_T, rngs)
         test_df = simulation_df(state_0_test, test_exo, policy, p)
         # Euler on fresh test data, bond/capital TVC on a fresh long simulation (reusing the val TVC
