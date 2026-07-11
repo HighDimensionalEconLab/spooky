@@ -500,7 +500,7 @@ def mv2020_rbc_discrete(out):
         },
         "data": {
             "train_T": hp["data_set"]["train_T"],
-            "train_tvc_T": hp["data_set"]["train_tvc_T"],
+            "tvc_T": hp["data_set"]["tvc_T"],
             "num_train_trajectories": hp["data_set"]["num_train_trajectories"],
             "test_T": hp["data_set"]["test_T"],
         },
