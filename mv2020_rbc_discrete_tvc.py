@@ -127,7 +127,7 @@ class StoppingCriteria:
 @dataclass(frozen=True)
 class PolicyMLPSettings:
     mlp_width: int = 16
-    mlp_depth: int = 3
+    mlp_depth: int = 4
     hidden_activation: str = "silu"
     lambda_scale: float = 1.21e-5
     k_scale: float | None = None  # None -> k_0

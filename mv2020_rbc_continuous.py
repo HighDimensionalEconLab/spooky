@@ -142,7 +142,7 @@ class StoppingCriteria:
 @dataclass(frozen=True)
 class PolicyMLPSettings:
     mlp_width: int = 16
-    mlp_depth: int = 3
+    mlp_depth: int = 4
     hidden_activation: str = "silu"
     a: float = 2.75  # capital adjustment cost (folded from the structural a at runtime)
     k_scale: float | None = None  # None -> k_0

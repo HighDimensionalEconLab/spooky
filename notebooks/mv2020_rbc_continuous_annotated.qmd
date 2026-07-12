@@ -490,6 +490,7 @@ class PolicyMLP(nnx.Module):
         self.l1 = nnx.Linear(5, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
+        self.l4 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.head = nnx.Linear(
             WIDTH, 2, kernel_init=nnx.initializers.normal(1e-3),
             param_dtype=jnp.float32, rngs=rngs,
@@ -507,6 +508,7 @@ class PolicyMLP(nnx.Module):
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
+        h = jax.nn.silu(self.l4(h))
         k_raw, b_raw = self.head(h)
         # k'/k in 1 +- 0.5 tanh/a, i.e. the implied Tobin-q in 1 +- 0.5 tanh, with a floor
         k_next = k * jnp.maximum(1.0 + 0.5 * jnp.tanh(k_raw) / a, 1e-6)
