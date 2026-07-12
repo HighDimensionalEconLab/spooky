@@ -51,7 +51,11 @@ k_net = CapitalMLP(rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(k_net, nnx.Param)
 
 
-# Log-form Euler residual at one time t (second order: links k_t, k_{t+1}, k_{t+2}).
+# Euler residual at one time t (second order: links k_t, k_{t+1}, k_{t+2}). The consumption
+# Euler u'(c_t) = beta (1 - delta + f'(k_{t+1})) u'(c_{t+1}), i.e. in levels
+#   c_t^{-sigma} = beta (1 - delta + f'(k_{t+1})) c_{t+1}^{-sigma},
+# is imposed in log form so the residual is a well-scaled log-ratio that vanishes at the solution:
+#   sigma log(c_{t+1}/c_t) - log(beta (1 - delta + f'(k_{t+1}))).
 @functools.partial(jax.vmap, in_axes=(0, None))
 def euler_residual(t, k):
     k_t = k(t)
