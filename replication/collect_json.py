@@ -574,8 +574,16 @@ def mv2020_rbc_continuous(out):
     }
 
 
-def collect(output_dir: str = ".results"):
+# `machine` describes the hardware that GENERATED the data when it differs from the
+# machine running this collection (e.g. a cluster GPU node); collection provenance is
+# kept alongside it.
+def collect(output_dir: str = ".results", machine: str | None = None):
     out = pathlib.Path(output_dir)
+    machine_meta = (
+        {"description": machine, "collected_on": machine_info()}
+        if machine
+        else machine_info()
+    )
     payload = clean(
         {
             "_meta": {
@@ -591,7 +599,7 @@ def collect(output_dir: str = ".results"):
                 "generated": datetime.datetime.now()
                 .astimezone()
                 .isoformat(timespec="seconds"),
-                "machine": machine_info(),
+                "machine": machine_meta,
                 "output_dir": output_dir,
                 "use_float64": load(out, "asset_pricing_sequential_g0")["use_float64"],
                 # The shaded fan bands in the figures (the paper's low/high quantiles).
