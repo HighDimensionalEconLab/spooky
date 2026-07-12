@@ -3,7 +3,6 @@ import functools
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsl
-from flax import nnx
 from jax.flatten_util import ravel_pytree
 
 jax.config.update("jax_enable_x64", True)
@@ -31,34 +30,40 @@ y_train = y_bar + (1.0 + g) ** t_train * (y_0 - y_bar)
 y_test = y_bar + (1.0 + g) ** t_test * (y_0 - y_bar)
 
 
-class PriceMLP(nnx.Module):
-    def __init__(self, *, rngs: nnx.Rngs):
-        self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
-
-    def __call__(self, t):
-        h = jnp.atleast_1d(t)
-        h = jnp.tanh(self.l1(h))
-        h = jnp.tanh(self.l2(h))
-        h = jnp.tanh(self.l3(h))
-        return jax.nn.softplus(self.head(h)[0])
-
-
-p = PriceMLP(rngs=nnx.Rngs(SEED))
-graphdef, theta = nnx.split(p, nnx.Param)
+# The price network is a plain pytree of weights (no flax): theta["l1"] etc. hold (W, b),
+# Lecun-normal kernels and zero biases.
+def init_theta(key):
+    sizes = [(1, WIDTH), (WIDTH, WIDTH), (WIDTH, WIDTH), (WIDTH, 1)]
+    theta = {}
+    for name, k, (n_in, n_out) in zip(
+        ["l1", "l2", "l3", "head"], jax.random.split(key, 4), sizes
+    ):
+        theta[name] = {
+            "W": jax.random.normal(k, (n_in, n_out)) / jnp.sqrt(n_in),
+            "b": jnp.zeros(n_out),
+        }
+    return theta
 
 
-@functools.partial(jax.vmap, in_axes=(0, 0, None))
-def euler_residual(t, y, p):
-    return y + beta * p(t + 1.0) - p(t)
+# 3-hidden-layer tanh MLP p_theta(t); a pure function of the weight pytree theta.
+def price(theta, t):
+    h = jnp.atleast_1d(t)
+    for name in ["l1", "l2", "l3"]:
+        h = jnp.tanh(h @ theta[name]["W"] + theta[name]["b"])
+    return jax.nn.softplus(h @ theta["head"]["W"] + theta["head"]["b"])[0]
+
+
+theta = init_theta(jax.random.key(SEED))
+
+
+@functools.partial(jax.vmap, in_axes=(None, 0, 0))
+def euler_residual(theta, t, y):
+    return y + beta * price(theta, t + 1.0) - price(theta, t)
 
 
 def residual_fn(theta, data):
     t, y = data
-    p = nnx.merge(graphdef, theta)
-    r = euler_residual(t, y, p)
+    r = euler_residual(theta, t, y)
     return r / jnp.sqrt(r.size)
 
 
@@ -88,11 +93,10 @@ def train_step(theta, damping):
 damping = jnp.asarray(1e-3)
 for step in range(N_STEPS):
     theta, damping, loss = train_step(theta, damping)
-p = nnx.merge(graphdef, theta)
 
-p_test = jax.vmap(p)(t_test)
+p_test = jax.vmap(price, in_axes=(None, 0))(theta, t_test)
 p_f_test = H[0] + H[1] * y_test
-euler_test = euler_residual(t_test, y_test, p)
+euler_test = euler_residual(theta, t_test, y_test)
 rel_error = jnp.abs(p_test - p_f_test) / jnp.maximum(jnp.abs(p_f_test), 1e-12)
 
 print(f"final loss: {float(loss):.3e}")
@@ -101,5 +105,5 @@ print(
     f"max rel error vs fundamental (train): {float(rel_error[: TRAIN_T_MAX + 1].max()):.3e}"
 )
 print(
-    f"transversality |beta^T p(T)| at T=200: {float(jnp.abs(beta**200.0 * p(jnp.asarray(200.0)))):.3e}"
+    f"transversality |beta^T p(T)| at T=200: {float(jnp.abs(beta**200.0 * price(theta, jnp.asarray(200.0)))):.3e}"
 )
