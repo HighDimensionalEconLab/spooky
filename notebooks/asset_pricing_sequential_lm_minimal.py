@@ -78,13 +78,14 @@ def train_step(theta, damping):
 
     r, pullback = jax.vjp(residual_flat, theta_flat)
     eye_m = jnp.eye(r.size)
-    J = jax.vmap(lambda e: pullback(e)[0])(eye_m)
-    gram = J @ J.T + damping * eye_m
-    delta = -J.T @ jsl.solve(gram, r, assume_a="pos")
+    J = jax.vmap(lambda e: pullback(e)[0])(eye_m)  # Jacobian rows from the VJP
+    gram = J @ J.T + damping * eye_m  # damped Gram matrix (m x m)
+    delta = -J.T @ jsl.solve(gram, r, assume_a="pos")  # Gauss-Newton step in the dual
     loss_old = jnp.sum(r**2)
     loss_new = jnp.sum(residual_flat(theta_flat + delta) ** 2)
-    improved = loss_new < loss_old
+    improved = loss_new < loss_old  # accept only if the step lowers the SSQ
     theta_flat = jnp.where(improved, theta_flat + delta, theta_flat)
+    # loosen the damping on accept, tighten on reject
     damping = damping * jnp.where(improved, 0.5, 4.0)
     return unravel(theta_flat), damping, jnp.minimum(loss_old, loss_new)
 
