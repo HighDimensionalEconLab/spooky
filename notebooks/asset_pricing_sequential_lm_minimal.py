@@ -30,27 +30,30 @@ y_train = y_bar + (1.0 + g) ** t_train * (y_0 - y_bar)
 y_test = y_bar + (1.0 + g) ** t_test * (y_0 - y_bar)
 
 
-# The price network is a plain pytree of weights (no flax): theta["l1"] etc. hold (W, b),
-# Lecun-normal kernels and zero biases.
+# The price network is a plain dict of weights (no flax): three tanh hidden layers of
+# width WIDTH plus a softplus head, Lecun-normal kernels (stddev 1/sqrt(fan_in)) and
+# zero biases.
 def init_theta(key):
-    sizes = [(1, WIDTH), (WIDTH, WIDTH), (WIDTH, WIDTH), (WIDTH, 1)]
-    theta = {}
-    for name, k, (n_in, n_out) in zip(
-        ["l1", "l2", "l3", "head"], jax.random.split(key, 4), sizes
-    ):
-        theta[name] = {
-            "W": jax.random.normal(k, (n_in, n_out)) / jnp.sqrt(n_in),
-            "b": jnp.zeros(n_out),
-        }
-    return theta
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    return {
+        "W_1": jax.random.normal(k1, (WIDTH, 1)),  # fan_in = 1
+        "b_1": jnp.zeros(WIDTH),
+        "W_2": jax.random.normal(k2, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
+        "b_2": jnp.zeros(WIDTH),
+        "W_3": jax.random.normal(k3, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
+        "b_3": jnp.zeros(WIDTH),
+        "W_head": jax.random.normal(k4, (1, WIDTH)) / jnp.sqrt(WIDTH),
+        "b_head": jnp.zeros(1),
+    }
 
 
-# 3-hidden-layer tanh MLP p_theta(t); a pure function of the weight pytree theta.
+# The price p_theta(t): a pure function of the weight dict theta.
 def price(theta, t):
     h = jnp.atleast_1d(t)
-    for name in ["l1", "l2", "l3"]:
-        h = jnp.tanh(h @ theta[name]["W"] + theta[name]["b"])
-    return jax.nn.softplus(h @ theta["head"]["W"] + theta["head"]["b"])[0]
+    h = jnp.tanh(theta["W_1"] @ h + theta["b_1"])
+    h = jnp.tanh(theta["W_2"] @ h + theta["b_2"])
+    h = jnp.tanh(theta["W_3"] @ h + theta["b_3"])
+    return jax.nn.softplus(theta["W_head"] @ h + theta["b_head"])[0]
 
 
 theta = init_theta(jax.random.key(SEED))
