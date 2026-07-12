@@ -102,7 +102,7 @@ graphdef, theta = nnx.split(
 )
 
 
-def residual_fn(theta, _data):
+def residual_fn(theta):
     policy = nnx.merge(graphdef, theta)
     traj, _ = simulate(train_ics, TRAIN_T, policy)
     r = euler_residual(traj.reshape(-1, 2), policy)

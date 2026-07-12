@@ -203,9 +203,9 @@ residual, and normalizes by $\sqrt{n}$:
 t_train = jnp.arange(0, TRAIN_T_MAX + 1, dtype=jnp.float64)
 t_test = jnp.arange(0, TEST_T + 1, dtype=jnp.float64)
 
-def residual_fn(theta, t):
+def residual_fn(theta):
     k = nnx.merge(graphdef, theta)
-    euler = euler_residual(t, k)
+    euler = euler_residual(t_train, k)
     ic = k(jnp.asarray(0.0)) - k_0
     r = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return r / jnp.sqrt(r.size)
@@ -227,7 +227,7 @@ an optional `atol` stops early when the residual norm falls below it.
 
 ```{python}
 graphdef, theta = nnx.split(k_net, nnx.Param)
-result = solver.solve(theta, t_train, max_steps=N_STEPS)
+result = solver.solve(theta, max_steps=N_STEPS)
 print(f"final loss: {float(result.info.loss):.3e} after {int(result.steps)} steps")
 k = nnx.merge(graphdef, result.x)
 ```

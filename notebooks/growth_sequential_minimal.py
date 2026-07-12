@@ -68,16 +68,16 @@ def euler_residual(t, k):
 
 
 # Stack the Euler rows with the initial-condition residual k(0) - k_0.
-def residual_fn(theta, t):
+def residual_fn(theta):
     k = nnx.merge(graphdef, theta)
-    euler = euler_residual(t, k)
+    euler = euler_residual(t_train, k)
     ic = k(jnp.asarray(0.0)) - k_0
     r = jnp.concatenate([euler, jnp.atleast_1d(ic)])
     return r / jnp.sqrt(r.size)
 
 
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-result = solver.solve(theta, t_train, max_steps=N_STEPS)
+result = solver.solve(theta, max_steps=N_STEPS)
 k = nnx.merge(graphdef, result.x)
 
 k_test = jax.vmap(k)(t_test)

@@ -55,15 +55,14 @@ def euler_residual(t, y, p):
     return y + beta * p(t + 1.0) - p(t)
 
 
-def residual_fn(theta, data):
-    t, y = data
+def residual_fn(theta):
     p = nnx.merge(graphdef, theta)
-    r = euler_residual(t, y, p)
+    r = euler_residual(t_train, y_train, p)
     return r / jnp.sqrt(r.size)
 
 
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-result = solver.solve(theta, (t_train, y_train), max_steps=N_STEPS)
+result = solver.solve(theta, max_steps=N_STEPS)
 p = nnx.merge(graphdef, result.x)
 
 p_test = jax.vmap(p)(t_test)
