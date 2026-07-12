@@ -101,6 +101,10 @@ branch) — split by the kink. A few elementwise functions carry the economics;
 `euler_residual` is the single-period residual above, `jax.vmap`-ed over a batch of
 states (`in_axes=(0, None, None)`, holding `policy` and `p` fixed).
 
+`Params` also carries the initial condition $(z_0, k_0)$: nothing before the
+"production patterns" section reads it from there, but making the IC part of `p`
+is what lets us differentiate solutions with respect to it later.
+
 ```{python}
 class Params(NamedTuple):
     alpha: float
@@ -112,10 +116,12 @@ class Params(NamedTuple):
     b1: float
     b2: float
     kappa_thr: float
+    z_0: float
+    k_0: float
 
-def make_params(g, a=1.0, b1=1.0, b2=0.0):
+def make_params(g, a=1.0, b1=1.0, b2=0.0, k_0=0.4):
     kappa_thr = float("inf") if b1 <= 1.0 else (b2 / (b1 - 1.0)) ** (1.0 / alpha)
-    return Params(alpha, beta, delta, g, sigma, a, b1, b2, kappa_thr)
+    return Params(alpha, beta, delta, g, sigma, a, b1, b2, kappa_thr, z_0, k_0)
 
 def production(z, k, p):
     base = (k / z) ** p.alpha
@@ -125,8 +131,10 @@ def mpk(z, k, p):  # f'(k), kinked at kappa = kappa_thr
     base = p.a * p.alpha * (k / z) ** (p.alpha - 1.0)
     return jnp.where(k / z > p.kappa_thr, p.b1 * base, base)
 
+# No feasibility clamp: an infeasible trial step gives a NaN residual, which the LM
+# rejects; clamping instead can mask universal infeasibility as log(c'/c) = log(1) = 0.
 def consumption(z, k, k_next, p):
-    return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
+    return production(z, k, p) + (1.0 - p.delta) * k - k_next
 
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residual(state, policy, p):
@@ -185,7 +193,7 @@ it to $\approx k_0$ — for the butterfly, that starts each simulation on the co
 side of the kink. Activations are `silu` (smooth, like `tanh` but unsaturating on one side).
 
 ```{python}
-class PolicyMLP(nnx.Module):
+class HomotheticPolicyMLP(nnx.Module):
     def __init__(self, k_scale, kappa_0, *, rngs: nnx.Rngs):
         self.k_scale = k_scale    # output level s; sets the flat-init capital
         self.kappa_0 = kappa_0    # input centering (initial detrended capital)
@@ -218,7 +226,7 @@ optimizes;
 rebuilds an identical, callable policy. The round-trip is exact:
 
 ```{python}
-demo = PolicyMLP(0.4 / math.log(2.0), 0.4, rngs=nnx.Rngs(SEED))
+demo = HomotheticPolicyMLP(0.4 / math.log(2.0), 0.4, rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(demo, nnx.Param)
 demo2 = nnx.merge(graphdef, theta)
 bool(demo(jnp.array([z_0, 0.4])) == demo2(jnp.array([z_0, 0.4])))
@@ -272,7 +280,7 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
     k_0_ref = float(jnp.mean(train_ics[:, 1]))
     # A low Euler loss can hide a bubble; verify transversality ex post and retry if flagged.
     for attempt in range(n_attempts):
-        net = PolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
+        net = HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
         graphdef, theta = nnx.split(net, nnx.Param)
 
         def residual_fn(theta):
@@ -433,4 +441,176 @@ ax.set(xlabel="t", ylabel=r"capital $k$", title="Two basins of attraction")
 ax.legend(fontsize=9)
 fig.tight_layout()
 plt.show()
+```
+
+## Production patterns: pure residuals over $(\theta, \text{args}, p)$
+
+Everything above wrapped each solve in a closure: `train_policy` bakes the
+architecture, the initial conditions, and `p` into a one-argument `residual_fn`.
+That is fine for solving one calibration at a time. The production drivers (and
+`growth_recursive_advanced.py`) instead organize every residual evaluation as a
+**pure function** of three arguments,
+
+- `theta` — the trainable policy weights,
+- `args` — solver-inert pytrees held fixed during a solve (here just the policy
+  `graphdef`, so the *architecture itself* is an input),
+- `p` — everything we might want to differentiate: the structural parameters **and**
+  the initial condition, which is why `Params` carries $(z_0, k_0)$.
+
+Nothing in the function closes over problem data (the one exception is the scan
+horizon `TRAIN_T`, which must stay a static Python constant — it is a compile-time
+shape, and jax would trace it if it rode along inside `args`). The payoff is three
+capabilities the closure version cannot express, each demonstrated below: swapping
+the hypothesis class without touching the solver, solving many calibrations in one
+batched call, and differentiating the *solution* with respect to `p`.
+
+```{python}
+def residual_fn(theta, args, p):
+    policy = nnx.merge(args["graphdef"], theta)
+    state_0 = jnp.array([p.z_0, p.k_0])
+    traj, _ = simulate(state_0[None, :], TRAIN_T, policy, p)
+    r = euler_residual(traj.reshape(-1, 2), policy, p)
+    return r / jnp.sqrt(r.size)
+
+graphdef, theta0 = nnx.split(
+    HomotheticPolicyMLP(0.4 / math.log(2.0), 0.4, rngs=nnx.Rngs(SEED)), nnx.Param
+)
+args = {"graphdef": graphdef}
+solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+result = solver.solve(theta0, args, p=p_base, max_steps=N_STEPS)
+print(f"final loss: {float(result.info.loss):.3e}")
+```
+
+### Many initial conditions in one vmapped solve
+
+Because `p` is ordinary pytree data, `solver.solve` composes with
+[`jax.vmap`](https://docs.jax.dev/en/latest/automatic-vectorization.html): one batched
+call trains a separate policy for each initial condition, every lane starting from the
+same `theta0`. Simulating each lane's solution shows the **turnpike** property — paths
+started anywhere in the basin converge to the same steady state, so the spread across
+initial conditions dies out:
+
+```{python}
+K_0S = jnp.linspace(0.2, 0.8, 5)
+
+def solve_k0(k_0):
+    return solver.solve(theta0, args, p=p_base._replace(k_0=k_0), max_steps=N_STEPS).x
+
+def k_path(theta_k, k_0):
+    policy_k = nnx.merge(graphdef, theta_k)
+    traj_k, _ = simulate(jnp.array([[z_0, k_0]]), TEST_T, policy_k, p_base)
+    return traj_k[0, :, 1]
+
+theta_stars = jax.vmap(solve_k0)(K_0S)
+k_paths = jax.vmap(k_path)(theta_stars, K_0S)
+spread = k_paths.max(axis=0) - k_paths.min(axis=0)
+print(f"max - min of k_t across k_0 in [{K_0S[0]}, {K_0S[-1]}]:")
+for t in (0, 5, 10, 20, TEST_T - 1):
+    print(f"  t={t:2d}: {float(spread[t]):.2e}")
+```
+
+### Comparative statics through the solver
+
+`solve(...).x` carries implicit-differentiation rules with respect to `p`, so
+`jax.jacobian` can differentiate *through the whole solve*: how does the long-run
+solution respond to each structural parameter? `nn_long_run` re-solves at a given `p`,
+simulates long enough to settle, and reads off the **detrended ratios**
+$(\kappa,\ \tilde c = c/z,\ R)$ — ratios, because with growth only they are stationary.
+The closed form is a pure steady-state calculation with no horizon anywhere, so
+matching derivatives is a genuine test of the implicit rule. (One subtlety the solver
+handles internally: a settled simulation repeats its steady state, so the residual
+Jacobian has near-duplicate rows and the implicit system is singular; `nlls-gram`'s
+dense implicit rule regularizes this with a tiny default ridge — the
+`implicit_penalty` argument, ≥ 1.9.3.)
+
+```{python}
+LONG_T = 200
+
+def nn_long_run(p):
+    theta_star = solver.solve(theta0, args, p=p, max_steps=N_STEPS).x
+    policy_star = nnx.merge(args["graphdef"], theta_star)
+    _, final = simulate(jnp.array([[p.z_0, p.k_0]]), LONG_T, policy_star, p)
+    z_T, k_T = final[0, 0], final[0, 1]
+    c_tilde = consumption(z_T, k_T, policy_star(final[0]), p) / z_T
+    return {"kappa": k_T / z_T, "c_tilde": c_tilde, "R": 1.0 - p.delta + mpk(z_T, k_T, p)}
+
+def closed_form_steady_state(p):
+    kappa = kappa_star(p.a, p)  # smooth case: the a branch
+    c_tilde = production(1.0, kappa, p) + (1.0 - p.delta) * kappa - (1.0 + p.g) * kappa
+    mpk_ss = (1.0 + p.g) ** p.sigma / p.beta - (1.0 - p.delta)
+    return {"kappa": kappa, "c_tilde": c_tilde, "R": 1.0 - p.delta + mpk_ss}
+
+nn_values, cf_values = nn_long_run(p_base), closed_form_steady_state(p_base)
+print("steady-state ratios (nn long simulation vs closed form):")
+for out in ("kappa", "c_tilde", "R"):
+    print(f"  {out:8s} nn={float(nn_values[out]):8.4f}   closed-form={float(cf_values[out]):8.4f}")
+```
+
+The derivatives line up with the analytic comparative statics — including the zeros:
+$\sigma$ drops out at $g=0$, the ratios are independent of $z_0$ by homotheticity, and
+$\partial\kappa/\partial k_0 \approx 0$ is the turnpike again, seen through a derivative.
+
+```{python}
+d_nn = jax.jacobian(nn_long_run)(p_base)
+d_cf = jax.jacobian(closed_form_steady_state)(p_base)
+for out in ("kappa", "c_tilde", "R"):
+    print(f"d {out} / dp (nn vs closed form):")
+    for name in ("alpha", "beta", "delta", "sigma", "g", "z_0", "k_0"):
+        print(f"  {name:6s} nn={float(getattr(d_nn[out], name)):9.4f}"
+              f"   closed-form={float(getattr(d_cf[out], name)):9.4f}")
+```
+
+### A general policy, without built-in homotheticity
+
+Finally, the `args` payoff: swap the hypothesis class without touching the solver or
+the residual. `GeneralPolicyMLP` also sees the raw $(z, k)$ inputs, so nothing forces
+$k'(z,k)$ to be homogeneous of degree one — it is a generic positive policy that merely
+*starts* near the homothetic parameterization. The weaker inductive bias means an
+occasional seed converges to a worse solve, so we wrap the same accept/retry pattern as
+`train_policy` around it — fresh initializations until the Euler loss clears the bar.
+
+```{python}
+class GeneralPolicyMLP(nnx.Module):
+    def __init__(self, kappa_scale, kappa_0, z_scale, k_scale, *, rngs: nnx.Rngs):
+        self.kappa_scale = kappa_scale
+        self.kappa_0 = kappa_0
+        self.z_scale = z_scale
+        self.k_scale = k_scale
+        self.l1 = nnx.Linear(3, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH, 1, kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64, rngs=rngs,
+        )
+
+    def __call__(self, state):
+        z, k = state[0], state[1]
+        h = jnp.array([
+            (k / z - self.kappa_0) / self.kappa_0,
+            (z - self.z_scale) / self.z_scale,
+            (k - self.k_scale) / self.k_scale,
+        ])
+        h = jax.nn.silu(self.l1(h))
+        h = jax.nn.silu(self.l2(h))
+        h = jax.nn.silu(self.l3(h))
+        return z * self.kappa_scale * jax.nn.softplus(self.head(h)[0])
+```
+
+```{python}
+for attempt in range(1, 6):
+    general = GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4,
+                               rngs=nnx.Rngs(SEED + attempt))
+    graphdef_general, theta_general = nnx.split(general, nnx.Param)
+    result_general = solver.solve(
+        theta_general, {"graphdef": graphdef_general}, p=p_base, max_steps=N_STEPS
+    )
+    if float(result_general.info.loss) < 1e-9:
+        break
+policy_general = nnx.merge(graphdef_general, result_general.x)
+
+traj_general, _ = simulate(jnp.array([[z_0, 0.4]]), TEST_T, policy_general, p_base)
+kappa_general = float(traj_general[0, -1, 1] / traj_general[0, -1, 0])
+print(f"accepted on attempt {attempt}: loss={float(result_general.info.loss):.3e}")
+print(f"settled kappa={kappa_general:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")
 ```
