@@ -33,18 +33,17 @@ y_test = y_bar + (1.0 + g) ** t_test * (y_0 - y_bar)
 # The price network is a plain dict of weights (no flax): three tanh hidden layers of
 # width WIDTH plus a softplus head, Lecun-normal kernels (stddev 1/sqrt(fan_in)) and
 # zero biases.
-def init_theta(key):
-    k1, k2, k3, k4 = jax.random.split(key, 4)
-    return {
-        "W_1": jax.random.normal(k1, (WIDTH, 1)),  # fan_in = 1
-        "b_1": jnp.zeros(WIDTH),
-        "W_2": jax.random.normal(k2, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
-        "b_2": jnp.zeros(WIDTH),
-        "W_3": jax.random.normal(k3, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
-        "b_3": jnp.zeros(WIDTH),
-        "W_head": jax.random.normal(k4, (1, WIDTH)) / jnp.sqrt(WIDTH),
-        "b_head": jnp.zeros(1),
-    }
+k1, k2, k3, k4 = jax.random.split(jax.random.key(SEED), 4)
+theta = {
+    "W_1": jax.random.normal(k1, (WIDTH, 1)),  # fan_in = 1
+    "b_1": jnp.zeros(WIDTH),
+    "W_2": jax.random.normal(k2, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
+    "b_2": jnp.zeros(WIDTH),
+    "W_3": jax.random.normal(k3, (WIDTH, WIDTH)) / jnp.sqrt(WIDTH),
+    "b_3": jnp.zeros(WIDTH),
+    "W_head": jax.random.normal(k4, (1, WIDTH)) / jnp.sqrt(WIDTH),
+    "b_head": jnp.zeros(1),
+}
 
 
 # The price p_theta(t): a pure function of the weight dict theta.
@@ -54,9 +53,6 @@ def price(theta, t):
     h = jnp.tanh(theta["W_2"] @ h + theta["b_2"])
     h = jnp.tanh(theta["W_3"] @ h + theta["b_3"])
     return jax.nn.softplus(theta["W_head"] @ h + theta["b_head"])[0]
-
-
-theta = init_theta(jax.random.key(SEED))
 
 
 @functools.partial(jax.vmap, in_axes=(None, 0, 0))
