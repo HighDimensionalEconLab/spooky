@@ -25,7 +25,7 @@ t_test = jnp.arange(0, TEST_T + 1, dtype=jnp.float64)
 
 
 def consumption(k_t, k_next):
-    return jnp.maximum(k_t**alpha + (1.0 - delta) * k_t - k_next, 1e-12)
+    return k_t**alpha + (1.0 - delta) * k_t - k_next
 
 
 # Closed-form steady-state capital: beta (1 - delta + alpha k_ss^(alpha-1)) = 1.

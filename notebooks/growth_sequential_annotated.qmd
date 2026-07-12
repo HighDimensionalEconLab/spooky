@@ -83,13 +83,12 @@ k_{ss} = \left(\frac{\alpha}{1/\beta - (1 - \delta)}\right)^{1/(1 - \alpha)}.
 $$
 
 The resource constraint is the only economic primitive we need as code:
-`consumption` floors $c_t$ to stay positive so the logs above are always defined.
 The closed-form steady state $k_{ss}$ is the long-run level the optimal path settles
 toward, and the reference we compare against in the results.
 
 ```{python}
 def consumption(k_t, k_next):
-    return jnp.maximum(k_t**alpha + (1.0 - delta) * k_t - k_next, 1e-12)
+    return k_t**alpha + (1.0 - delta) * k_t - k_next
 
 k_ss = (alpha / (1.0 / beta - (1.0 - delta))) ** (1.0 / (1.0 - alpha))
 float(k_ss)

@@ -34,7 +34,7 @@ def mpk(z, k):  # f'(k)
 
 
 def consumption(z, k, k_next):
-    return jnp.maximum(production(z, k) + (1.0 - delta) * k - k_next, 1e-12)
+    return production(z, k) + (1.0 - delta) * k - k_next
 
 
 # Detrended steady state: beta (1 - delta + f'(kappa_ss)) = (1+g)^sigma.
