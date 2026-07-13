@@ -3,7 +3,7 @@
 # (z_0, g, beta, delta, sigma) with blackjax NUTS. The policy is re-solved at every
 # parameter draw; the solve -> simulate -> likelihood chain is differentiable end to
 # end because the LM solver ships implicit jvp/vjp rules.
-# Run with: uv run --with blackjax python notebooks/growth_recursive_estimation.py
+# Run with: uv run --with blackjax python notebooks/growth_recursive_estimation_blackjax.py
 import functools
 import math
 import time
@@ -14,7 +14,7 @@ import jax.numpy as jnp
 from flax import nnx, struct
 from jax.scipy.special import logit
 from jax.scipy.stats import norm
-from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -214,14 +214,9 @@ PRIOR_MEAN_U = jnp.array(
 PRIOR_SD_U = jnp.array([0.5, 0.5, 1.0, 1.0, 0.5])
 
 
-# MultiStart retries re-init the policy net from a fresh key. Module scope keeps this hook
-# a stable jit static, so the probe / warmup / sampling compilations are shared (no
-# recompilation as the sampler iterates).
-def draw_ic(key, x_old, args_old):
-    _, theta = nnx.split(
-        HomotheticPolicyMLP(WIDTH, K_SCALE, KAPPA_0, rngs=nnx.Rngs(key)), nnx.Param
-    )
-    return theta, args_old
+# MultiStart retries re-init the policy net from a fresh key. DrawNNXModule is value-hashable
+# on its (module_cls, args) spec, so the probe / warmup / sampling solves share one compilation.
+draw_ic = DrawNNXModule(HomotheticPolicyMLP, WIDTH, K_SCALE, KAPPA_0)
 
 
 # Each log-density evaluation re-solves the policy at the trial parameters via MultiStart:

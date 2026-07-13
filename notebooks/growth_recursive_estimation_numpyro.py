@@ -1,0 +1,327 @@
+# Bayesian estimation of the recursive growth model with HMC: simulate noisy
+# log(y_t), log(c_t) data at a pseudotrue calibration, then sample the posterior of
+# (z_0, g, beta, delta, sigma) with NumPyro NUTS (4 vectorized chains). The policy is
+# re-solved at every parameter draw; the solve -> simulate -> likelihood chain is
+# differentiable end to end because the LM solver ships implicit jvp/vjp rules. This is the
+# idiomatic-PPL twin of the explicit blackjax notebook: same MultiStart solve and target,
+# with automatic constrain/unconstrain transforms, obs= likelihood, and built-in R-hat.
+# Run with: uv run --with numpyro python notebooks/growth_recursive_estimation_numpyro.py
+import functools
+import math
+import time
+
+import jax
+import jax.numpy as jnp
+import numpyro
+import numpyro.distributions as dist
+from flax import nnx, struct
+from jax.scipy.special import logit
+from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
+from numpyro.diagnostics import effective_sample_size
+from numpyro.infer import MCMC, NUTS, init_to_value
+
+jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
+# Persistent compilation cache: reuse compiles across re-runs (set before the first compile).
+jax.config.update("jax_compilation_cache_dir", ".jax_cache")
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+
+
+# p carries the differentiable inputs (structural parameters + initial condition);
+# args carries the solver-inert policy architecture.
+@struct.dataclass
+class Params:
+    alpha: jax.Array
+    beta: jax.Array
+    delta: jax.Array
+    sigma: jax.Array
+    g: jax.Array
+    z_0: jax.Array
+    k_0: jax.Array
+
+
+@struct.dataclass
+class ResidualArgs:
+    graphdef: nnx.GraphDef = struct.field(pytree_node=False)
+
+
+def production(z, k, p):
+    return z * (k / z) ** p.alpha
+
+
+def mpk(z, k, p):  # f'(k)
+    return p.alpha * (k / z) ** (p.alpha - 1.0)
+
+
+# No feasibility clamp: an infeasible trial step gives a NaN residual, which the LM
+# solver rejects and the log-density maps to -inf.
+def consumption(z, k, k_next, p):
+    return production(z, k, p) + (1.0 - p.delta) * k - k_next
+
+
+# Log-form Euler residual sigma log(c'/c) - log(beta (1 - delta + f'(k'))), vmapped.
+@functools.partial(jax.vmap, in_axes=(0, None, None))
+def euler_residual(state, policy, p):
+    z, k = state[0], state[1]
+    k_next = policy(state)
+    z_next = (1.0 + p.g) * z
+    k_next2 = policy(jnp.array([z_next, k_next]))
+    c_t = consumption(z, k, k_next, p)
+    c_next = consumption(z_next, k_next, k_next2, p)
+    return p.sigma * jnp.log(c_next / c_t) - jnp.log(
+        p.beta * (1.0 - p.delta + mpk(z_next, k_next, p))
+    )
+
+
+# Simulate the policy forward from a batch of initial conditions.
+@functools.partial(jax.vmap, in_axes=(0, None, None, None))
+def simulate(state0, T, policy, p):
+    def step(state, _):
+        z = state[0]
+        return jnp.array([(1.0 + p.g) * z, policy(state)]), state
+
+    state_T, traj = jax.lax.scan(step, state0, None, length=T)
+    return traj, state_T
+
+
+# Homothetic policy k'(z, k) = z * k_scale * softplus(NN((kappa - kappa_0)/kappa_0)).
+class HomotheticPolicyMLP(nnx.Module):
+    def __init__(self, width, k_scale, kappa_0, *, rngs: nnx.Rngs):
+        self.k_scale = k_scale
+        self.kappa_0 = kappa_0
+        self.l1 = nnx.Linear(1, width, param_dtype=jnp.float64, rngs=rngs)
+        self.l2 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
+        self.l3 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            width,
+            1,
+            kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64,
+            rngs=rngs,
+        )
+
+    def __call__(self, state):
+        z, k = state[0], state[1]
+        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jax.nn.silu(self.l1(h))
+        h = jax.nn.silu(self.l2(h))
+        h = jax.nn.silu(self.l3(h))
+        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+
+
+def residual_fn(theta, args, p):
+    policy = nnx.merge(args.graphdef, theta)
+    state_0 = jnp.array([p.z_0, p.k_0])
+    traj, _ = simulate(state_0[None, :], TRAIN_T, policy, p)
+    r = euler_residual(traj.reshape(-1, 2), policy, p)
+    return r / jnp.sqrt(r.size)
+
+
+# Observation equation: log y_t and log c_t along the deterministic path for
+# t = 0..DATA_T-1, each observed with iid N(0, OBS_SD^2) measurement error;
+# z_t itself is never observed.
+def log_observables(policy, p):
+    traj, _ = simulate(jnp.array([[p.z_0, p.k_0]]), DATA_T + 1, policy, p)
+    z, k, k_next = traj[0, :-1, 0], traj[0, :-1, 1], traj[0, 1:, 1]
+    return jnp.log(production(z, k, p)), jnp.log(consumption(z, k, k_next, p))
+
+
+WIDTH = 16  # hidden width of the policy network
+SEED = 0
+TRAIN_T = 40  # horizon the Euler equation is collocated on
+DATA_T = 50  # observed sample length
+N_STEPS = 600  # LM cap for the pseudotrue solve
+OBS_SD = 0.01  # known measurement-error sd
+
+# Per-draw solve: MultiStart tries the warm start (attempt 0) then re-inits the net for up
+# to NUM_ATTEMPTS-1 retries; the first attempt to hit atol wins. SOLVE_STEPS is calibrated
+# so near-mode solves converge with headroom (warm-start p90 ~55 steps out to |u - u_true|
+# ~0.1, where the tight-trajectory sampler lives) while far proposals fail fast -> the log
+# density maps to -inf and NUTS stops the trajectory.
+SOLVE_STEPS = 100
+SOLVE_ATOL = 1e-8
+NUM_ATTEMPTS = 5
+# Fixed key: retry inits must be deterministic so the log density is a deterministic
+# function of the sampled parameters (HMC requires it).
+MULTISTART_KEY = jax.random.key(1)
+
+NUM_WARMUP = 400
+NUM_DRAWS = 1000
+# Vectorized (vmap) chains: the natural PPL default and the GPU-scaling path.
+NUM_CHAINS = 4
+# Safety valve, not a binding cap: trajectories U-turn by tree depth ~6 (<= 63 leapfrogs,
+# mean ~15), so this never truncates in-sample and NUTS picks each trajectory's length.
+MAX_DOUBLINGS = 7  # <= 127 leapfrogs per draw
+
+# Pseudotrue calibration; alpha, k_0, and OBS_SD are known to the estimator.
+P_TRUE = Params(
+    alpha=jnp.asarray(1.0 / 3.0),
+    beta=jnp.asarray(0.9),
+    delta=jnp.asarray(0.1),
+    sigma=jnp.asarray(1.0),
+    g=jnp.asarray(0.02),
+    z_0=jnp.asarray(1.0),
+    k_0=jnp.asarray(0.4),
+)
+
+# k_scale / kappa_0 are pure normalization -- the trained policy is invariant to any
+# reasonable positive values -- so they stay out of the differentiable p.
+K_SCALE = float(P_TRUE.k_0) / math.log(2.0)
+KAPPA_0 = float(P_TRUE.k_0 / P_TRUE.z_0)
+graphdef, theta_init = nnx.split(
+    HomotheticPolicyMLP(WIDTH, K_SCALE, KAPPA_0, rngs=nnx.Rngs(SEED)), nnx.Param
+)
+args = ResidualArgs(graphdef=graphdef)
+solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+result = solver.solve(theta_init, args, p=P_TRUE, max_steps=N_STEPS, atol=1e-9)
+theta_star_0 = result.x  # fixed warm start for every posterior-draw solve
+policy_true = nnx.merge(graphdef, theta_star_0)
+
+traj, _ = simulate(jnp.array([[P_TRUE.z_0, P_TRUE.k_0]]), DATA_T, policy_true, P_TRUE)
+euler = euler_residual(traj.reshape(-1, 2), policy_true, P_TRUE)
+mpk_ss = (1.0 + P_TRUE.g) ** P_TRUE.sigma / P_TRUE.beta - (1.0 - P_TRUE.delta)
+kappa_ss = (mpk_ss / P_TRUE.alpha) ** (1.0 / (P_TRUE.alpha - 1.0))
+print(
+    f"pseudotrue solve: loss {float(result.info.loss):.3e}"
+    f" in {int(result.steps)} steps (status {int(result.status)})"
+)
+print(f"mean |Euler residual|: {float(jnp.abs(euler).mean()):.3e}")
+print(
+    f"settled kappa={float(traj[0, -1, 1] / traj[0, -1, 0]):.4f}"
+    f"  (closed-form kappa_ss={float(kappa_ss):.4f})"
+)
+
+key = jax.random.key(SEED)
+y_key, c_key, warmup_key, sample_key = jax.random.split(key, 4)
+log_y_true, log_c_true = log_observables(policy_true, P_TRUE)
+data_log_y = log_y_true + OBS_SD * jax.random.normal(y_key, (DATA_T,))
+data_log_c = log_c_true + OBS_SD * jax.random.normal(c_key, (DATA_T,))
+
+
+# MultiStart retries re-init the policy net from a fresh key. DrawNNXModule is value-hashable
+# on its (module_cls, args) spec, so equal-spec retries share one jit compilation.
+draw_ic = DrawNNXModule(HomotheticPolicyMLP, WIDTH, K_SCALE, KAPPA_0)
+
+
+# LogNormal / sigmoid-transformed Normal priors are the constrained-space image of independent
+# Gaussians on [log z_0, log g, logit beta, logit delta, log sigma]; NumPyro's automatic
+# constrain/unconstrain transforms cancel the Jacobian, so the unconstrained target is exactly
+# those Gaussians. Prior centers are plausible values deliberately NOT at the pseudotrue.
+def model():
+    z_0 = numpyro.sample("z_0", dist.LogNormal(jnp.log(1.1), 0.5))
+    g = numpyro.sample("g", dist.LogNormal(jnp.log(0.015), 0.5))
+    beta = numpyro.sample(
+        "beta",
+        dist.TransformedDistribution(
+            dist.Normal(logit(0.92), 1.0), dist.transforms.SigmoidTransform()
+        ),
+    )
+    delta = numpyro.sample(
+        "delta",
+        dist.TransformedDistribution(
+            dist.Normal(logit(0.08), 1.0), dist.transforms.SigmoidTransform()
+        ),
+    )
+    sigma = numpyro.sample("sigma", dist.LogNormal(jnp.log(1.5), 0.5))
+    p = Params(
+        alpha=P_TRUE.alpha,
+        beta=beta,
+        delta=delta,
+        sigma=sigma,
+        g=g,
+        z_0=z_0,
+        k_0=P_TRUE.k_0,
+    )
+    # Re-solve the policy at the trial parameters; the winning solution differentiates
+    # implicitly. A draw where no attempt hits atol is gated to -inf by the factor below --
+    # NUTS marks the step divergent and stops the trajectory (rejected, not masked).
+    result = solver.solve(
+        theta_star_0,
+        args,
+        p=p,
+        max_steps=SOLVE_STEPS,
+        atol=SOLVE_ATOL,
+        multi_start=MultiStart(
+            key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic
+        ),
+    )
+    log_y, log_c = log_observables(nnx.merge(graphdef, result.x), p)
+    numpyro.factor("solved", jnp.where(result.multi_start.accepted, 0.0, -jnp.inf))
+    numpyro.sample("obs_y", dist.Normal(log_y, OBS_SD), obs=data_log_y)
+    numpyro.sample("obs_c", dist.Normal(log_c, OBS_SD), obs=data_log_c)
+
+
+# Chains initialize at the pseudotrue (a feasible point where the warm start is exact)
+# rather than the dispersed prior, so no chain starts on the -inf gate; warmup forgets it.
+init_vals = {
+    "z_0": float(P_TRUE.z_0),
+    "g": float(P_TRUE.g),
+    "beta": float(P_TRUE.beta),
+    "delta": float(P_TRUE.delta),
+    "sigma": float(P_TRUE.sigma),
+}
+kernel = NUTS(
+    model,
+    dense_mass=True,  # dense inverse mass matrix
+    target_accept_prob=0.8,  # the NUTS standard
+    max_tree_depth=MAX_DOUBLINGS,
+    init_strategy=init_to_value(values=init_vals),
+)
+mcmc = MCMC(
+    kernel,
+    num_warmup=NUM_WARMUP,
+    num_samples=NUM_DRAWS,
+    num_chains=NUM_CHAINS,
+    # vmap over chains (no set_host_device_count needed); the GPU-parallel path.
+    chain_method="vectorized",
+    progress_bar=False,
+)
+
+# warmup() then run() so the sampling phase is timed on its own; run() reuses the adapted
+# state (post_warmup_state) and does not repeat the warmup adaptation.
+print(f"\nrunning window adaptation ({NUM_WARMUP} steps x {NUM_CHAINS} chains)...")
+t0 = time.perf_counter()
+mcmc.warmup(warmup_key, collect_warmup=False)
+print(f"window adaptation: {time.perf_counter() - t0:.1f}s (includes compile)")
+
+print(f"sampling {NUM_DRAWS} draws x {NUM_CHAINS} chains...")
+t0 = time.perf_counter()
+mcmc.run(sample_key, extra_fields=("num_steps", "diverging", "accept_prob"))
+dt = time.perf_counter() - t0
+print(f"sampling: {dt:.1f}s ({dt / NUM_DRAWS:.2f}s per vectorized step)")
+
+mcmc.print_summary()
+
+extra = mcmc.get_extra_fields()
+leapfrogs, divergent, accept = (
+    extra["num_steps"],
+    extra["diverging"],
+    extra["accept_prob"],
+)
+n_total = int(leapfrogs.size)
+print(
+    f"\naverage acceptance: {float(accept.mean()):.3f}"
+    f"   divergences: {int(divergent.sum())}/{n_total}"
+)
+# Leapfrogs per draw vs the 2^MAX_DOUBLINGS-1 cap: at the cap the trajectory was truncated
+# before its U-turn, so mixing would improve with a larger MAX_DOUBLINGS.
+print(
+    f"leapfrogs/draw: mean {float(leapfrogs.mean()):.1f} max {int(leapfrogs.max())}"
+    f" (cap {2**MAX_DOUBLINGS - 1}); at cap"
+    f" {int((leapfrogs >= 2**MAX_DOUBLINGS - 1).sum())}/{n_total}"
+)
+
+# ESS pooled across chains; ESS/s uses the sampling wall-clock dt (the kernel is already
+# compiled from warmup, so dt is essentially steady state).
+samples = mcmc.get_samples(group_by_chain=True)
+print("posterior mean +/- sd vs pseudotrue (ESS, ESS/s over the sampling phase):")
+for name in ("z_0", "g", "beta", "delta", "sigma"):
+    draws = samples[name]
+    ess = float(effective_sample_size(draws))
+    flat = draws.reshape(-1)
+    print(
+        f"  {name:5s} {float(flat.mean()):8.4f} +/- {float(flat.std()):6.4f}"
+        f"   pseudotrue {float(getattr(P_TRUE, name)):.4f}"
+        f"   ESS {ess:5.0f} ({ess / dt:.1f}/s)"
+    )
