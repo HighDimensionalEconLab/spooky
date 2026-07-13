@@ -21,6 +21,9 @@ sweeps/logs/
 .results/*
 !.results/.gitkeep
 .results_float32/
+# Pre-migration result snapshots (manual comparison baselines, never committed)
+.results_pre/
+.results_float32_pre/
 
 # RED 2020 FiPIT package: not licensed for redistribution. Downloaded on demand by
 # mv2020_rbc_reference/regenerate_reference.sh; the committed reference is the small
