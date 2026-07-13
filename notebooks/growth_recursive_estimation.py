@@ -143,7 +143,7 @@ NUM_ATTEMPTS = 5
 MULTISTART_KEY = jax.random.key(1)
 
 NUM_WARMUP = 400
-NUM_DRAWS = 400
+NUM_DRAWS = 1000
 # Safety valve, not a binding cap: trajectories U-turn by tree depth ~6 (<= 63 leapfrogs,
 # mean ~15), so this never truncates in-sample and NUTS picks each trajectory's length.
 MAX_DOUBLINGS = 7  # <= 127 leapfrogs per draw
@@ -364,10 +364,13 @@ print(
     f"internal solve: warm start (attempt 0) won {int((attempt == 0).sum())}/{NUM_DRAWS},"
     f" a retry won {int((attempt > 0).sum())}"
 )
-print("posterior mean +/- sd vs pseudotrue (ESS on the unconstrained draws):")
+# ESS/s uses the sampling wall-clock dt; the NUTS kernel is already compiled from warmup,
+# so dt is essentially steady-state (compile is a couple of seconds over the whole scan).
+print("posterior mean +/- sd vs pseudotrue (ESS, ESS/s over the sampling phase):")
 for i, name in enumerate(("z_0", "g", "beta", "delta", "sigma")):
     draws = getattr(posterior, name)
     print(
         f"  {name:5s} {float(draws.mean()):8.4f} +/- {float(draws.std()):6.4f}"
-        f"   pseudotrue {float(getattr(P_TRUE, name)):.4f}   ESS {float(ess[i]):5.0f}"
+        f"   pseudotrue {float(getattr(P_TRUE, name)):.4f}"
+        f"   ESS {float(ess[i]):5.0f} ({float(ess[i]) / dt:.1f}/s)"
     )
