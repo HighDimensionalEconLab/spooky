@@ -14,10 +14,14 @@ import jax.numpy as jnp
 from flax import nnx, struct
 from jax.scipy.special import logit
 from jax.scipy.stats import norm
-from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
+from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
+# Persistent compilation cache: reuse compiles across re-runs (set before the first compile).
+jax.config.update("jax_compilation_cache_dir", ".jax_cache")
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
 
 # p carries the differentiable inputs (structural parameters + initial condition);
@@ -126,15 +130,23 @@ DATA_T = 50  # observed sample length
 N_STEPS = 600  # LM cap for the pseudotrue solve
 OBS_SD = 0.01  # known measurement-error sd
 
-# Fail-early budget per posterior draw: a warm-started solve that has not hit the
-# atol (RMS Euler residual) within SOLVE_STEPS LM steps reports MAX_STEPS, the
-# log density maps to -inf, and NUTS stops expanding the trajectory immediately.
-SOLVE_STEPS = 50
+# Per-draw solve: MultiStart tries the warm start (attempt 0) then re-inits the net for up
+# to NUM_ATTEMPTS-1 retries; the first attempt to hit atol wins. SOLVE_STEPS is calibrated
+# so near-mode solves converge with headroom (warm-start p90 ~55 steps out to |u - u_true|
+# ~0.1, where the tight-trajectory sampler lives) while far proposals fail fast -> the log
+# density maps to -inf and NUTS stops the trajectory.
+SOLVE_STEPS = 100
 SOLVE_ATOL = 1e-8
+NUM_ATTEMPTS = 5
+# Fixed key: retry inits must be deterministic so the log density is a deterministic
+# function of u (HMC requires it).
+MULTISTART_KEY = jax.random.key(1)
 
 NUM_WARMUP = 400
 NUM_DRAWS = 400
-MAX_DOUBLINGS = 6  # <= 63 leapfrogs per draw
+# Safety valve, not a binding cap: trajectories U-turn by tree depth ~6 (<= 63 leapfrogs,
+# mean ~15), so this never truncates in-sample and NUTS picks each trajectory's length.
+MAX_DOUBLINGS = 7  # <= 127 leapfrogs per draw
 
 # Pseudotrue calibration; alpha, k_0, and OBS_SD are known to the estimator.
 P_TRUE = Params(
@@ -149,14 +161,10 @@ P_TRUE = Params(
 
 # k_scale / kappa_0 are pure normalization -- the trained policy is invariant to any
 # reasonable positive values -- so they stay out of the differentiable p.
+K_SCALE = float(P_TRUE.k_0) / math.log(2.0)
+KAPPA_0 = float(P_TRUE.k_0 / P_TRUE.z_0)
 graphdef, theta_init = nnx.split(
-    HomotheticPolicyMLP(
-        WIDTH,
-        float(P_TRUE.k_0) / math.log(2.0),
-        float(P_TRUE.k_0 / P_TRUE.z_0),
-        rngs=nnx.Rngs(SEED),
-    ),
-    nnx.Param,
+    HomotheticPolicyMLP(WIDTH, K_SCALE, KAPPA_0, rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = ResidualArgs(graphdef=graphdef)
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
@@ -206,14 +214,31 @@ PRIOR_MEAN_U = jnp.array(
 PRIOR_SD_U = jnp.array([0.5, 0.5, 1.0, 1.0, 0.5])
 
 
-# Each log-density evaluation re-solves the policy at the trial parameters,
-# warm-started at the pseudotrue solution. A solve that fails its budget (or an
-# infeasible path: NaN residuals, negative consumption) maps to -inf: NUTS marks
+# MultiStart retries re-init the policy net from a fresh key. Module scope keeps this hook
+# a stable jit static, so the probe / warmup / sampling compilations are shared (no
+# recompilation as the sampler iterates).
+def draw_ic(key, x_old, args_old):
+    _, theta = nnx.split(
+        HomotheticPolicyMLP(WIDTH, K_SCALE, KAPPA_0, rngs=nnx.Rngs(key)), nnx.Param
+    )
+    return theta, args_old
+
+
+# Each log-density evaluation re-solves the policy at the trial parameters via MultiStart:
+# the warm start (attempt 0) plus fresh random inits on retry. A draw where no attempt hits
+# atol (or an infeasible path: NaN residuals, negative consumption) maps to -inf: NUTS marks
 # the leapfrog step divergent and stops the trajectory -- rejected, not masked.
 def logdensity_fn(u):
     p = to_params(u)
     result = solver.solve(
-        theta_star_0, args, p=p, max_steps=SOLVE_STEPS, atol=SOLVE_ATOL
+        theta_star_0,
+        args,
+        p=p,
+        max_steps=SOLVE_STEPS,
+        atol=SOLVE_ATOL,
+        multi_start=MultiStart(
+            key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic
+        ),
     )
     log_y, log_c = log_observables(nnx.merge(graphdef, result.x), p)
     loglik = (
@@ -222,8 +247,7 @@ def logdensity_fn(u):
     )
     logprior = norm.logpdf(u, PRIOR_MEAN_U, PRIOR_SD_U).sum()
     ld = loglik + logprior
-    solved = result.status == LMStatus.CONVERGED
-    return jnp.where(solved & jnp.isfinite(ld), ld, -jnp.inf)
+    return jnp.where(result.multi_start.accepted & jnp.isfinite(ld), ld, -jnp.inf)
 
 
 # The chain initializes at the pseudotrue u (a feasible point where the warm start
@@ -244,10 +268,13 @@ probe = solver.solve(
     p=to_params(PRIOR_MEAN_U),
     max_steps=SOLVE_STEPS,
     atol=SOLVE_ATOL,
+    multi_start=MultiStart(key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic),
 )
 print(
-    f"\nwarm-started solve at the dispersed prior mean: {int(probe.steps)} steps"
-    f" (status {int(probe.status)})"
+    f"\nMultiStart solve at the dispersed prior mean:"
+    f" accepted={bool(probe.multi_start.accepted)}"
+    f" on attempt {int(probe.multi_start.attempt)}"
+    f" of {int(probe.multi_start.attempts_run)} run ({int(probe.steps)} steps)"
 )
 
 value_and_grad = jax.jit(jax.value_and_grad(logdensity_fn))
@@ -262,13 +289,20 @@ print(f"gradient finite: {bool(jnp.all(jnp.isfinite(grad_0)))}")
 
 print(f"\nrunning window adaptation ({NUM_WARMUP} steps)...")
 warmup = blackjax.window_adaptation(
-    blackjax.nuts, logdensity_fn, max_num_doublings=MAX_DOUBLINGS
+    blackjax.nuts,
+    logdensity_fn,
+    is_mass_matrix_diagonal=False,  # dense mass matrix
+    target_acceptance_rate=0.8,  # the NUTS standard
+    max_num_doublings=MAX_DOUBLINGS,
 )
 t0 = time.perf_counter()
 (state, nuts_params), _ = warmup.run(warmup_key, u_init, num_steps=NUM_WARMUP)
 jax.block_until_ready(state.position)
 print(f"window adaptation: {time.perf_counter() - t0:.1f}s (includes compile)")
 print(f"adapted step size: {float(nuts_params['step_size']):.4f}")
+print(
+    f"inverse mass matrix shape: {nuts_params['inverse_mass_matrix'].shape} (dense = 2-D)"
+)
 
 # nuts_params already carries the max_num_doublings passed to window_adaptation
 nuts = blackjax.nuts(logdensity_fn, **nuts_params)
@@ -276,12 +310,17 @@ nuts = blackjax.nuts(logdensity_fn, **nuts_params)
 
 def draw(state, key):
     state, info = nuts.step(key, state)
-    return state, (state.position, info.acceptance_rate, info.is_divergent)
+    return state, (
+        state.position,
+        info.acceptance_rate,
+        info.is_divergent,
+        info.num_integration_steps,
+    )
 
 
 print(f"sampling {NUM_DRAWS} draws...")
 t0 = time.perf_counter()
-_, (positions, acceptance, divergent) = jax.lax.scan(
+_, (positions, acceptance, divergent, leapfrogs) = jax.lax.scan(
     draw, state, jax.random.split(sample_key, NUM_DRAWS)
 )
 jax.block_until_ready(positions)
@@ -289,14 +328,46 @@ dt = time.perf_counter() - t0
 print(f"sampling: {dt:.1f}s ({dt / NUM_DRAWS:.2f}s/draw, includes compile)")
 
 posterior = jax.vmap(to_params)(positions)
+ess = blackjax.diagnostics.effective_sample_size(
+    positions[None], chain_axis=0, sample_axis=1
+)
 print(
     f"\naverage acceptance: {float(acceptance.mean()):.3f}"
     f"   divergences: {int(divergent.sum())}/{NUM_DRAWS}"
 )
-print("posterior mean +/- sd vs pseudotrue:")
-for name in ("z_0", "g", "beta", "delta", "sigma"):
+# Leapfrogs per draw vs the 2^MAX_DOUBLINGS-1 cap: at the cap the trajectory was truncated
+# before its U-turn, so mixing would improve with a larger MAX_DOUBLINGS.
+print(
+    f"leapfrogs/draw: mean {float(leapfrogs.mean()):.1f} max {int(leapfrogs.max())}"
+    f" (cap {2**MAX_DOUBLINGS - 1}); at cap {int((leapfrogs >= 2**MAX_DOUBLINGS - 1).sum())}/{NUM_DRAWS}"
+)
+
+
+# How the internal solve fared across the draws: attempt 0 = the warm start won, >0 = a
+# retry rescued it (a warm-start-only solve would have gated those draws to -inf).
+def solve_at(u):
+    r = solver.solve(
+        theta_star_0,
+        args,
+        p=to_params(u),
+        max_steps=SOLVE_STEPS,
+        atol=SOLVE_ATOL,
+        multi_start=MultiStart(
+            key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic
+        ),
+    )
+    return r.multi_start.attempt
+
+
+attempt = jax.jit(jax.vmap(solve_at))(positions)
+print(
+    f"internal solve: warm start (attempt 0) won {int((attempt == 0).sum())}/{NUM_DRAWS},"
+    f" a retry won {int((attempt > 0).sum())}"
+)
+print("posterior mean +/- sd vs pseudotrue (ESS on the unconstrained draws):")
+for i, name in enumerate(("z_0", "g", "beta", "delta", "sigma")):
     draws = getattr(posterior, name)
     print(
         f"  {name:5s} {float(draws.mean()):8.4f} +/- {float(draws.std()):6.4f}"
-        f"   pseudotrue {float(getattr(P_TRUE, name)):.4f}"
+        f"   pseudotrue {float(getattr(P_TRUE, name)):.4f}   ESS {float(ess[i]):5.0f}"
     )
