@@ -20,8 +20,12 @@ uv run quarto render notebooks/asset_pricing_sequential.qmd
 
 `uv run` prepends `.venv/bin` to `PATH`, so the system `quarto` discovers the
 venv's `python3` kernel and executes against the pinned scientific stack. Each
-render writes a gitignored `.ipynb` next to its `.qmd`; with `execute: cache:
-true` the solve runs only once and is reused on re-render.
+render writes a committed `.ipynb` next to its `.qmd` (so it previews on
+GitHub, while the `.html` and render intermediates stay gitignored); with
+`execute: cache: true` the solve runs only once and is reused on re-render. A
+cold render (empty `notebooks/.jupyter_cache/`) re-executes every notebook and
+takes **~5 minutes**; with the cache warm, re-rendering all notebooks takes
+**~20 seconds**.
 
 ## Optional Dependencies
 
