@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
+from nlls_gram import LMStatus, MultiStart, UnderdeterminedLevenbergMarquardt
 
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
@@ -131,6 +131,21 @@ def snapshot(states, p, sp, step=None):
     return df
 
 
+# Value-hashable MultiStart draw: equal (hc_set, dtype) hash equal, so all seeds in an
+# experiment share one compilation (a fresh closure would recompile every call). Re-inits
+# the net from a fresh key on each retry.
+@dataclass(frozen=True)
+class DrawInit:
+    hc_set: SequentialMLPSettings
+    dtype: object
+
+    def __call__(self, key, x_old, args_old):
+        _, theta = nnx.split(
+            SequentialMLP(self.hc_set, dtype=self.dtype, rngs=nnx.Rngs(key)), nnx.Param
+        )
+        return theta, args_old
+
+
 def asset_pricing_sequential(
     y_0: float = 0.08,
     seed: int = 0,
@@ -199,52 +214,52 @@ def asset_pricing_sequential(
     # mean-squared train_loss threshold maps exactly onto its square root.
     atol = math.sqrt(stop_set.train_loss_threshold)
 
-    accepted = False
-    snapshots = []
-    for attempt in range(1, stop_set.num_attempts + 1):
-        p = SequentialMLP(hc_set, dtype=dtype, rngs=rngs)
-        # Get the initial trainable weights theta of the approximation
-        _, theta = nnx.split(p, nnx.Param)
+    # First-attempt weights; DrawInit re-inits the net for each MultiStart retry
+    # (acceptance defaults to the solver's convergence status).
+    _, theta_0 = nnx.split(SequentialMLP(hc_set, dtype=dtype, rngs=rngs), nnx.Param)
 
-        start_time = time.perf_counter()
-        result = solver.solve(
-            theta,
-            args,
-            p=sp,
-            max_steps=stop_set.max_steps,
-            atol=atol,
-            save_steps=record_snapshots,
+    start_time = time.perf_counter()
+    result = solver.solve(
+        theta_0,
+        args,
+        p=sp,
+        max_steps=stop_set.max_steps,
+        atol=atol,
+        save_steps=record_snapshots,
+        multi_start=MultiStart(
+            key=rngs(),
+            num_starts=stop_set.num_attempts,
+            draw=DrawInit(hc_set, dtype),
+        ),
+    )
+    jax.block_until_ready(result.x)
+    train_time = time.perf_counter() - start_time
+
+    p = nnx.merge(graphdef, result.x)
+    steps = int(result.steps)
+    train_loss = float(result.info.loss)
+    stopping_reason = {
+        LMStatus.CONVERGED: "early_stopping_met",
+        LMStatus.NONFINITE: "loss_divergence",
+    }.get(int(result.status), "max_steps")
+    accepted = bool(result.multi_start.accepted)
+    attempt = int(result.multi_start.attempt) + 1
+    if verbose:
+        print(
+            f"attempt {attempt}: {stopping_reason} after {steps} steps, "
+            f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
         )
-        jax.block_until_ready(result.x)
-        train_time = time.perf_counter() - start_time
-
-        p = nnx.merge(graphdef, result.x)
-        steps = int(result.steps)
-        train_loss = float(result.info.loss)
-        stopping_reason = {
-            LMStatus.CONVERGED: "early_stopping_met",
-            LMStatus.NONFINITE: "loss_divergence",
-        }.get(int(result.status), "max_steps")
-        accepted = int(result.status) == LMStatus.CONVERGED
-        if verbose:
-            print(
-                f"attempt {attempt}: {stopping_reason} after {steps} steps, "
-                f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
+    snapshots = []
+    if record_snapshots:
+        snapshots = [
+            snapshot(
+                test_states,
+                nnx.merge(graphdef, jax.tree.map(lambda buf: buf[s], result.x_history)),
+                sp,
+                step=s,
             )
-        if record_snapshots:
-            snapshots = [
-                snapshot(
-                    test_states,
-                    nnx.merge(
-                        graphdef, jax.tree.map(lambda buf: buf[s], result.x_history)
-                    ),
-                    sp,
-                    step=s,
-                )
-                for s in range(steps + 1)
-            ]
-        if accepted:
-            break
+            for s in range(steps + 1)
+        ]
 
     # Apply the solution to both its training and test points.
     train_df = snapshot(train_states, p, sp)

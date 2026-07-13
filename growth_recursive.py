@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import LMStatus, UnderdeterminedLevenbergMarquardt
+from nlls_gram import LMStatus, MultiStart, UnderdeterminedLevenbergMarquardt
 
 from growth_baseline import fhat, shooting_baseline_df
 from utilities import ACTIVATIONS, OptimizerSettings, long_df
@@ -62,12 +62,9 @@ class StoppingCriteria:
     num_attempts: int = 3
     # accept when the training Euler MSE clears this
     train_loss_threshold: float = 1e-11
-    # reject if the log-TVC exceeds this (a capital bubble)
+    # log-TVC threshold for the transversality_ok diagnostic (a capital bubble
+    # drives the log-TVC positive).
     log_tvc_threshold: float = 1.0
-    # Off by default: the TVC is recorded as a diagnostic only. Set true to also
-    # reject (and retry) solutions whose log-TVC exceeds the threshold. This is a
-    # post-training acceptance filter -- the TVC is never part of the training loss.
-    reject_tvc_violations: bool = False
 
 
 # Architecture settings for HomotheticPolicyMLP (override via hc_set); runtime k_scale and kappa_0
@@ -229,6 +226,22 @@ def residual_fn(theta, args, p):
     return euler / jnp.sqrt(euler.size), (traj, k_next, c)
 
 
+# Value-hashable MultiStart draw: equal (hc_set, dtype) hash equal, so all seeds in an
+# experiment share one compilation (a fresh closure would recompile every call). Re-inits
+# the policy net from a fresh key on each retry.
+@dataclass(frozen=True)
+class DrawInit:
+    hc_set: HomotheticPolicyMLPSettings
+    dtype: object
+
+    def __call__(self, key, x_old, args_old):
+        _, theta = nnx.split(
+            HomotheticPolicyMLP(self.hc_set, dtype=self.dtype, rngs=nnx.Rngs(key)),
+            nnx.Param,
+        )
+        return theta, args_old
+
+
 def growth_recursive(
     k_0: float | list[float] = 0.4,
     z_0: float = 1.0,
@@ -359,63 +372,62 @@ def growth_recursive(
     # mean-squared train_loss threshold maps exactly onto its square root.
     atol = math.sqrt(stop_set.train_loss_threshold)
 
-    frames = []
-    frame_offset = 0
+    # First-attempt weights; DrawInit re-inits the net for each MultiStart retry
+    # (acceptance defaults to the solver's convergence status).
+    _, theta_0 = nnx.split(
+        HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs), nnx.Param
+    )
 
-    accepted = False
-    for attempt in range(1, stop_set.num_attempts + 1):
-        policy = HomotheticPolicyMLP(hc_set, dtype=dtype, rngs=rngs)
-        _, theta = nnx.split(policy, nnx.Param)
+    start_time = time.perf_counter()
+    result = solver.solve(
+        theta_0,
+        args,
+        p=p,
+        max_steps=stop_set.max_steps,
+        atol=atol,
+        save_steps=record_trajectories,
+        multi_start=MultiStart(
+            key=rngs(),
+            num_starts=stop_set.num_attempts,
+            draw=DrawInit(hc_set, dtype),
+        ),
+    )
+    jax.block_until_ready(result.x)
+    train_time = time.perf_counter() - start_time
 
-        start_time = time.perf_counter()
-        result = solver.solve(
-            theta,
-            args,
-            p=p,
-            max_steps=stop_set.max_steps,
-            atol=atol,
-            save_steps=record_trajectories,
+    policy = nnx.merge(graphdef, result.x)
+    steps = int(result.steps)
+    train_loss = float(result.info.loss)
+    stopping_reason = {
+        LMStatus.CONVERGED: "early_stopping_met",
+        LMStatus.NONFINITE: "loss_divergence",
+    }.get(int(result.status), "max_steps")
+    accepted = bool(result.multi_start.accepted)
+    attempt = int(result.multi_start.attempt) + 1
+    if verbose:
+        print(
+            f"attempt {attempt}: {stopping_reason} after {steps} steps, "
+            f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
         )
-        jax.block_until_ready(result.x)
-        train_time = time.perf_counter() - start_time
 
-        policy = nnx.merge(graphdef, result.x)
-        steps = int(result.steps)
-        train_loss = float(result.info.loss)
-        stopping_reason = {
-            LMStatus.CONVERGED: "early_stopping_met",
-            LMStatus.NONFINITE: "loss_divergence",
-        }.get(int(result.status), "max_steps")
-        if verbose:
-            print(
-                f"attempt {attempt}: {stopping_reason} after {steps} steps, "
-                f"train_loss={train_loss:.3e} ({train_time:.2f}s)"
-            )
-        if record_trajectories:
-            # One frame per saved LM step (step == frame index within the attempt); frame is a
-            # running index across attempts. aux_history is row-aligned with the iterates.
-            rows = steps + 1
-            aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
-            df = long_df(
+    frames = []
+    if record_trajectories:
+        # One frame per saved LM step of the winning attempt (step == frame index);
+        # aux_history is row-aligned with the iterates.
+        rows = steps + 1
+        aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
+        frames.append(
+            long_df(
                 aux_columns(aux, p),
                 ("frame", "trajectory", "t"),
                 scalars={"attempt": attempt, "step": np.arange(rows)},
             )
-            df["frame"] += frame_offset
-            frame_offset += rows
-            frames.append(df)
+        )
 
-        # Accept on training convergence (Euler); the log-TVC is recorded as a diagnostic
-        # and only filters acceptance (reject + retry) when stop_set.reject_tvc_violations.
-        max_log_tvc_residual = float(
-            jnp.max(log_tvc_residual(train_ics, tvc_T, policy, p))
-        )
-        transversality_ok = bool(max_log_tvc_residual < stop_set.log_tvc_threshold)
-        accepted = stopping_reason == "early_stopping_met" and (
-            transversality_ok or not stop_set.reject_tvc_violations
-        )
-        if accepted:
-            break
+    # Transversality diagnostic on the trained policy: a capital bubble drives the
+    # log-TVC positive.
+    max_log_tvc_residual = float(jnp.max(log_tvc_residual(train_ics, tvc_T, policy, p)))
+    transversality_ok = bool(max_log_tvc_residual < stop_set.log_tvc_threshold)
 
     # Test Euler metrics on the final policy, computed once for reporting (not a gate).
     test_traj, _ = simulate(test_ics, train_T, policy, p)

@@ -24,7 +24,7 @@ or may not exist for a particular driver:
   `uv run python -m replication.<driver>`.
 - `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
 - `generate_all_results.sh` / `.ps1` — runs every driver, then every figure script,
-  then `replication/collect_json.py` end to end (~15 min on a fast desktop;
+  then `replication/collect_json.py` end to end (~5 min on a fast desktop;
   `--float32` → `.results_float32/`). The collect step writes
   `.results/all_results.json` — the authoritative source for every number embedded in
   the paper: any number that appears in the paper must come from that file; add it to

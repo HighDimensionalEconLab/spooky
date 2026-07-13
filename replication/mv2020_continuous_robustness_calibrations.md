@@ -7,7 +7,7 @@ methods cannot be set up reliably when parameters move the ergodic distribution.
 
 All runs: `mv2020_rbc_continuous`, k_0 = 630, b_0 = -100, float64, 3×32 policy net,
 128 test trajectories, identical stopping criteria, TVC recorded as confirmation
-only (`reject_tvc_violations = false`). Everything not listed stays at MV 2020
+only (never gates acceptance). Everything not listed stays at MV 2020
 baseline values (omega = 1.8461, phi = 0.2579, delta = 0.0880, alpha = 0.5924,
 eta = 0.1022, gamma = 0.3054, tau = 0.1686, A_bar = 6.982, p_bar = 1.028,
 corr_AR = -0.67).

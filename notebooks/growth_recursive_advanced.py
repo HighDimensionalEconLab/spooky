@@ -7,7 +7,7 @@ import math
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -244,23 +244,49 @@ for out in ("kappa", "c_tilde", "R"):
 
 # Experiment 3: drop the hard-coded homotheticity. The same solver and residual_fn are
 # reused -- only args["graphdef"] changes, since the architecture rides in args. The
-# weaker inductive bias makes the occasional seed converge to a worse solve, hence the
-# retry loop over fresh initializations.
-for attempt in range(1, 6):
-    general = GeneralPolicyMLP(
+# weaker inductive bias makes the occasional seed converge to a worse solve, so MultiStart
+# retries fresh initializations; the solve sets no atol, so acceptance is loss-based.
+graphdef_general, theta_general = nnx.split(
+    GeneralPolicyMLP(
         WIDTH,
         (p["k_0"] / p["z_0"]) / math.log(2.0),
         p["k_0"] / p["z_0"],
         p["z_0"],
         p["k_0"],
-        rngs=nnx.Rngs(SEED + attempt),
+        rngs=nnx.Rngs(SEED + 1),
+    ),
+    nnx.Param,
+)
+
+
+def draw_general(key, x_old, args_old):
+    _, theta = nnx.split(
+        GeneralPolicyMLP(
+            WIDTH,
+            (p["k_0"] / p["z_0"]) / math.log(2.0),
+            p["k_0"] / p["z_0"],
+            p["z_0"],
+            p["k_0"],
+            rngs=nnx.Rngs(key),
+        ),
+        nnx.Param,
     )
-    graphdef_general, theta_general = nnx.split(general, nnx.Param)
-    result_general = solver.solve(
-        theta_general, {"graphdef": graphdef_general}, p=p, max_steps=N_STEPS
-    )
-    if float(result_general.info.loss) < 1e-9:
-        break
+    return theta, args_old
+
+
+result_general = solver.solve(
+    theta_general,
+    {"graphdef": graphdef_general},
+    p=p,
+    max_steps=N_STEPS,
+    multi_start=MultiStart(
+        key=jax.random.key(SEED),
+        num_starts=5,
+        draw=draw_general,
+        accept=lambda key, r: r.info.loss < 1e-9,
+    ),
+)
+attempt = int(result_general.multi_start.attempt) + 1
 policy_general = nnx.merge(graphdef_general, result_general.x)
 
 traj_general, _ = simulate(jnp.array([[p["z_0"], p["k_0"]]]), TEST_T, policy_general, p)

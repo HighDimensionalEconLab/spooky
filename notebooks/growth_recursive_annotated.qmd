@@ -25,7 +25,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
 ```
 
 Structural parameters shared by every experiment ($\sigma = 1$ gives log utility).
@@ -244,13 +244,13 @@ $$
 
 There is **no initial-condition row** — the simulation is seeded at $(z_0, k_0)$ by
 construction — and the transversality (no-bubble) condition is not added as a training
-penalty; we instead check it *after* each solve and retry if it fails (just below). We
+penalty; we instead check it *after* the solve as a diagnostic (just below). We
 minimize with the Gram-form Levenberg–Marquardt solver
 ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), built as
 `UnderdeterminedLevenbergMarquardt(residual_fn)` with no tuning — it converges on its
 defaults.
 
-First, the no-bubble check we will **gate on**: the log transversality term
+First, the no-bubble check we **report ex post**: the log transversality term
 $T\log\beta - \sigma\log c_T + \log k_{T+1}$ on a long simulation. Transversality drives
 $\beta^T u'(c_T)\,k_{T+1} \to 0$, i.e. this term to $-\infty$, so a converged solution
 sits well below zero; a positive value (or `nan` from a runaway) flags a capital bubble.
@@ -266,38 +266,51 @@ def log_tvc_residual(state0, T, policy, p):
 
 `train_policy` builds a fresh homothetic net from the initial conditions (the scale
 $s$ and centering $\kappa_0$ come only from the initial capital, never a steady state),
-splits out $\theta$, and runs the LM loop. It follows a good general pattern for these
-ML solvers: **let the method solve fast, then check the economics ex post.** The smooth
-net's inductive bias almost always selects the stable saddle path, but the same tiny
-Euler residual can occasionally be met by a *bubble* — a path that satisfies the Euler
-equation while capital runs away. When the transversality gate flags one, we retry from
-a fresh initialization, accepting the first attempt whose Euler loss converges **and**
-whose transversality clears the threshold.
+splits out $\theta$, and runs the LM solve under
+[`MultiStart`](https://highdimensionaleconlab.github.io/nlls_gram/multi_start/), which
+retries from a fresh initialization whenever the Euler loss fails to converge. It
+follows a good general pattern for these ML solvers: **let the method solve fast, then
+check the economics ex post.** The smooth net's inductive bias almost always selects the
+stable saddle path, but the same tiny Euler residual can occasionally be met by a
+*bubble* — a path that satisfies the Euler equation while capital runs away — so we
+report the transversality term after the solve as a diagnostic (below). The first solve
+starts from `nnx.Rngs(seed)`, and `accept` gates on the Euler loss.
 
 ```{python}
 def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
     z0 = float(train_ics[0, 0])
     k_0_ref = float(jnp.mean(train_ics[:, 1]))
-    # A low Euler loss can hide a bubble; verify transversality ex post and retry if flagged.
-    for attempt in range(n_attempts):
-        net = HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed + attempt))
-        graphdef, theta = nnx.split(net, nnx.Param)
+    graphdef, theta0 = nnx.split(
+        HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed)),
+        nnx.Param,
+    )
 
-        def residual_fn(theta):
-            policy = nnx.merge(graphdef, theta)
-            traj, _ = simulate(train_ics, TRAIN_T, policy, p)
-            r = euler_residual(traj.reshape(-1, 2), policy, p)
-            return r / jnp.sqrt(r.size)
+    def residual_fn(theta):
+        policy = nnx.merge(graphdef, theta)
+        traj, _ = simulate(train_ics, TRAIN_T, policy, p)
+        r = euler_residual(traj.reshape(-1, 2), policy, p)
+        return r / jnp.sqrt(r.size)
 
-        solver = UnderdeterminedLevenbergMarquardt(residual_fn)
-        result = solver.solve(theta, max_steps=n_steps)
-        loss = float(result.info.loss)
-        policy = nnx.merge(graphdef, result.x)
+    def draw_ic(key, theta_old, args_old):
+        _, theta = nnx.split(
+            HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(key)),
+            nnx.Param,
+        )
+        return theta, args_old
 
-        max_tvc = max(log_tvc_residual(ic, TVC_T, policy, p) for ic in train_ics)
-        if loss < 1e-9 and math.isfinite(max_tvc) and max_tvc < 1.0:
-            return policy, loss
-    return policy, loss
+    solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+    result = solver.solve(
+        theta0,
+        max_steps=n_steps,
+        multi_start=MultiStart(
+            key=jax.random.key(seed),
+            num_starts=n_attempts,
+            draw=draw_ic,
+            accept=lambda key, r: r.info.loss < 1e-9,
+        ),
+    )
+    policy = nnx.merge(graphdef, result.x)
+    return policy, float(result.info.loss)
 ```
 
 The learned **detrended policy** $\kappa'(\kappa)$ on a grid: feed states
@@ -598,15 +611,31 @@ class GeneralPolicyMLP(nnx.Module):
 ```
 
 ```{python}
-for attempt in range(1, 6):
-    general = GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4,
-                               rngs=nnx.Rngs(SEED + attempt))
-    graphdef_general, theta_general = nnx.split(general, nnx.Param)
-    result_general = solver.solve(
-        theta_general, {"graphdef": graphdef_general}, p=p_base, max_steps=N_STEPS
+graphdef_general, theta_general = nnx.split(
+    GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4, rngs=nnx.Rngs(SEED + 1)),
+    nnx.Param,
+)
+
+def draw_general(key, theta_old, args_old):
+    _, theta = nnx.split(
+        GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4, rngs=nnx.Rngs(key)),
+        nnx.Param,
     )
-    if float(result_general.info.loss) < 1e-9:
-        break
+    return theta, args_old
+
+result_general = solver.solve(
+    theta_general,
+    {"graphdef": graphdef_general},
+    p=p_base,
+    max_steps=N_STEPS,
+    multi_start=MultiStart(
+        key=jax.random.key(SEED),
+        num_starts=5,
+        draw=draw_general,
+        accept=lambda key, r: r.info.loss < 1e-9,
+    ),
+)
+attempt = int(result_general.multi_start.attempt) + 1
 policy_general = nnx.merge(graphdef_general, result_general.x)
 
 traj_general, _ = simulate(jnp.array([[z_0, 0.4]]), TEST_T, policy_general, p_base)

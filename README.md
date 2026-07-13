@@ -57,7 +57,7 @@ Or on Windows PowerShell with:
 ./generate_all_results.ps1
 ```
 
-This runs every solver then every figure script: **~15–20 minutes total** on a powerful desktop CPU such as a Mac Studio — roughly **2,000** individual model solves in all. For Float32 and other variations, see [`replication/README.md`](replication/README.md).
+This runs every solver then every figure script: **~5 minutes total** on a powerful desktop CPU such as a Mac Studio — roughly **2,000** individual model solves in all. For Float32 and other variations, see [`replication/README.md`](replication/README.md).
 
 The final step writes `.results/all_results.json` — the **authoritative source for every number embedded in the paper** (selected and rounded to copy/paste significant digits by `replication/collect_json.py`, and only there).
 

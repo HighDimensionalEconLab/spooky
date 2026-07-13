@@ -12,7 +12,12 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
+from nlls_gram import (
+    LMSolveAction,
+    LMStatus,
+    MultiStart,
+    UnderdeterminedLevenbergMarquardt,
+)
 
 from utilities import ACTIVATIONS, OptimizerSettings, long_df
 
@@ -111,11 +116,9 @@ class StoppingCriteria:
     train_loss_threshold: float = 1e-9
     # End-of-attempt acceptance bar on the test Euler mean-abs (else retry with a fresh net init).
     test_euler_mean_abs_threshold: float = 5e-5
-    # TVC bars (max-in-log), reported as confirmation; gate acceptance only when
-    # reject_tvc_violations.
+    # TVC bars (max-in-log).
     log_b_tvc_threshold: float = -10.0
     log_k_tvc_threshold: float = -10.0
-    reject_tvc_violations: bool = False
 
 
 # Architecture / scale settings for PolicyMLP; runtime-derived scales folded in with replace().
@@ -699,10 +702,6 @@ def mv2020_rbc_discrete(
             "tvc_q_T": q_T,
         }
 
-    # Optional per-step training frames for the video.
-    frames = []
-    frame_offset = 0
-
     # At each epoch boundary: resample the data lifetime, reset the damping, and
     # early-stop on the fresh lifetime's loss (an out-of-sample check).
     def epoch_callback(ctx):
@@ -720,7 +719,7 @@ def mv2020_rbc_discrete(
             status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
             return (
                 stop,
-                status.astype(jnp.int32),
+                status,
                 fresh,
                 jnp.asarray(opt_set.init_damping, dtype),
             )
@@ -729,7 +728,7 @@ def mv2020_rbc_discrete(
             # RUNNING is the no-op status: solve only reads it when stop fires.
             return (
                 jnp.asarray(False),
-                jnp.asarray(LMStatus.RUNNING, dtype=jnp.int32),
+                jnp.asarray(LMStatus.RUNNING),
                 ctx.args,
                 ctx.lm_state.damping,
             )
@@ -744,52 +743,83 @@ def mv2020_rbc_discrete(
             lm_state=replace(ctx.lm_state, damping=damping),
         )
 
-    accepted = False
-    for attempt in range(1, stop_set.num_attempts + 1):
-        policy = PolicyMLP(hc_set, dtype=dtype, rngs=rngs)
-        _, theta = nnx.split(policy, nnx.Param)
-        sampler_key, exo_key, loop_key = jax.random.split(sampler_key, 3)
-        args = ResidualArgs(
-            graphdef=graphdef,
-            state_0=state_0_train,
+    # First-attempt weights and args; draw_ic re-inits the net and resamples
+    # exo/key/epoch for each MultiStart retry.
+    _, theta_0 = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=rngs), nnx.Param)
+    sampler_key, exo_key, loop_key = jax.random.split(sampler_key, 3)
+    args_0 = ResidualArgs(
+        graphdef=graphdef,
+        state_0=state_0_train,
+        exo=simulate_markov_chain(exo_key, s_0_train, p.P_cumsum, data_set.train_T),
+        key=loop_key,
+        epoch=jnp.asarray(0, dtype=jnp.int32),
+    )
+
+    def draw_ic(key, x_old, args_old):
+        hc_key, exo_key, loop_key = jax.random.split(key, 3)
+        _, theta = nnx.split(
+            PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(hc_key)), nnx.Param
+        )
+        return theta, args_old.replace(
             exo=simulate_markov_chain(exo_key, s_0_train, p.P_cumsum, data_set.train_T),
             key=loop_key,
             epoch=jnp.asarray(0, dtype=jnp.int32),
         )
 
-        start_time = time.perf_counter()
-        result = solver.solve(
-            theta,
-            args,
-            p=p,
-            max_steps=stop_set.max_epochs * stop_set.steps_per_epoch,
-            callback=epoch_callback,
-            save_steps=record_trajectories,
+    # Accept on a fresh-test-draw Euler bar.
+    def accept_euler(key, result):
+        test_key, tvc_key = jax.random.split(key)
+        policy = nnx.merge(graphdef, result.x)
+        test_exo = simulate_markov_chain(
+            test_key, s_0_test, p.P_cumsum, data_set.test_T
         )
-        jax.block_until_ready(result.x)
-        train_time = time.perf_counter() - start_time
+        tvc_exo = simulate_markov_chain(tvc_key, s_0_test, p.P_cumsum, data_set.tvc_T)
+        m = trajectory_metrics(state_0_test, test_exo, tvc_exo, policy, p)
+        return m["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
 
-        theta, info = result.x, result.info
-        train_loss = float(info.loss)
-        steps = int(result.steps)
-        epochs_run = -(-steps // stop_set.steps_per_epoch)
-        stopping_reason = {
-            LMStatus.CONVERGED: "early_stopping_met",
-            LMStatus.NONFINITE: "loss_divergence",
-        }.get(int(result.status), "max_epochs")
-        if verbose:
-            print(
-                f"attempt {attempt}: {stopping_reason} after {epochs_run} epochs "
-                f"({steps} steps), train_loss={train_loss:.3e} ({train_time:.2f}s)"
-            )
-        policy = nnx.merge(graphdef, theta)
+    start_time = time.perf_counter()
+    result = solver.solve(
+        theta_0,
+        args_0,
+        p=p,
+        max_steps=stop_set.max_epochs * stop_set.steps_per_epoch,
+        callback=epoch_callback,
+        save_steps=record_trajectories,
+        multi_start=MultiStart(
+            key=sampler_key,
+            num_starts=stop_set.num_attempts,
+            draw=draw_ic,
+            accept=accept_euler,
+        ),
+    )
+    jax.block_until_ready(result.x)
+    train_time = time.perf_counter() - start_time
 
-        if record_trajectories:
-            # One frame per step from the saved histories.
-            rows = steps + 1
-            epoch = np.asarray(result.args_history.epoch[:rows])
-            aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
-            df = long_df(
+    theta, info = result.x, result.info
+    train_loss = float(info.loss)
+    steps = int(result.steps)
+    epochs_run = -(-steps // stop_set.steps_per_epoch)
+    stopping_reason = {
+        LMStatus.CONVERGED: "early_stopping_met",
+        LMStatus.NONFINITE: "loss_divergence",
+    }.get(int(result.status), "max_epochs")
+    accepted = bool(result.multi_start.accepted)
+    attempt = int(result.multi_start.attempt) + 1
+    if verbose:
+        print(
+            f"attempt {attempt}: {stopping_reason} after {epochs_run} epochs "
+            f"({steps} steps), train_loss={train_loss:.3e} ({train_time:.2f}s)"
+        )
+    policy = nnx.merge(graphdef, theta)
+
+    frames = []
+    if record_trajectories:
+        # One frame per step from the winning attempt's saved histories.
+        rows = steps + 1
+        epoch = np.asarray(result.args_history.epoch[:rows])
+        aux = jax.tree.map(lambda buf: buf[:rows], result.aux_history)
+        frames.append(
+            long_df(
                 aux_columns(aux, p),
                 ("frame", "trajectory", "t"),
                 scalars={
@@ -798,34 +828,19 @@ def mv2020_rbc_discrete(
                     "step": np.arange(rows) - epoch * stop_set.steps_per_epoch,
                 },
             )
-            df["frame"] += frame_offset
-            frame_offset += rows
-            frames.append(df)
-        # Accept on fresh test data: the Euler mean-abs bar, and the TVC bars only
-        # when reject_tvc_violations.
-        sampler_key, test_key, tvc_key = jax.random.split(sampler_key, 3)
-        test_exo = simulate_markov_chain(
-            test_key, s_0_test, p.P_cumsum, data_set.test_T
         )
-        test_df = simulation_df(state_0_test, test_exo, policy, p)
-        tvc_exo = simulate_markov_chain(tvc_key, s_0_test, p.P_cumsum, data_set.tvc_T)
-        test_metrics = {
-            k: v.item()
-            for k, v in trajectory_metrics(
-                state_0_test, test_exo, tvc_exo, policy, p
-            ).items()
-        }
-        tvc_ok = (
-            test_metrics["log_b_tvc"] < stop_set.log_b_tvc_threshold
-            and test_metrics["log_k_tvc"] < stop_set.log_k_tvc_threshold
-        )
-        accepted = test_metrics[
-            "euler_mean_abs"
-        ] < stop_set.test_euler_mean_abs_threshold and (
-            tvc_ok or not stop_set.reject_tvc_violations
-        )
-        if accepted:
-            break
+
+    # Test/TVC metrics on the trained policy from fresh sampler-key draws.
+    sampler_key, test_key, tvc_key = jax.random.split(sampler_key, 3)
+    test_exo = simulate_markov_chain(test_key, s_0_test, p.P_cumsum, data_set.test_T)
+    test_df = simulation_df(state_0_test, test_exo, policy, p)
+    tvc_exo = simulate_markov_chain(tvc_key, s_0_test, p.P_cumsum, data_set.tvc_T)
+    test_metrics = {
+        k: v.item()
+        for k, v in trajectory_metrics(
+            state_0_test, test_exo, tvc_exo, policy, p
+        ).items()
+    }
 
     results = {
         "k_0": k_0,

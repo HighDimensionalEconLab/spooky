@@ -668,11 +668,11 @@ def epoch_callback(ctx):
         r = residual_fn(ctx.x, fresh)[0]
         stop = jnp.sum(r * r) < TRAIN_LOSS_THRESHOLD
         status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
-        return stop, status.astype(jnp.int32), fresh, jnp.asarray(solver.init_damping, jnp.float32)
+        return stop, status, fresh, jnp.asarray(solver.init_damping, jnp.float32)
 
     def mid_epoch(_):
         # RUNNING is the no-op status: solve only reads it when stop fires.
-        return (jnp.asarray(False), jnp.asarray(LMStatus.RUNNING, dtype=jnp.int32),
+        return (jnp.asarray(False), jnp.asarray(LMStatus.RUNNING),
                 ctx.args, ctx.lm_state.damping)
 
     stop, status, cb_args, damping = jax.lax.cond(
