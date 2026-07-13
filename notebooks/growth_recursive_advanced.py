@@ -7,7 +7,7 @@ import math
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -259,21 +259,6 @@ graphdef_general, theta_general = nnx.split(
 )
 
 
-def draw_general(key, x_old, args_old):
-    _, theta = nnx.split(
-        GeneralPolicyMLP(
-            WIDTH,
-            (p["k_0"] / p["z_0"]) / math.log(2.0),
-            p["k_0"] / p["z_0"],
-            p["z_0"],
-            p["k_0"],
-            rngs=nnx.Rngs(key),
-        ),
-        nnx.Param,
-    )
-    return theta, args_old
-
-
 result_general = solver.solve(
     theta_general,
     {"graphdef": graphdef_general},
@@ -282,7 +267,14 @@ result_general = solver.solve(
     multi_start=MultiStart(
         key=jax.random.key(SEED),
         num_starts=5,
-        draw=draw_general,
+        draw=DrawNNXModule(
+            GeneralPolicyMLP,
+            WIDTH,
+            (p["k_0"] / p["z_0"]) / math.log(2.0),
+            p["k_0"] / p["z_0"],
+            p["z_0"],
+            p["k_0"],
+        ),
         accept=lambda key, r: r.info.loss < 1e-9,
     ),
 )

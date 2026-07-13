@@ -25,7 +25,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
-from nlls_gram import MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
 ```
 
 Structural parameters shared by every experiment ($\sigma = 1$ gives log utility).
@@ -291,13 +291,6 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         r = euler_residual(traj.reshape(-1, 2), policy, p)
         return r / jnp.sqrt(r.size)
 
-    def draw_ic(key, theta_old, args_old):
-        _, theta = nnx.split(
-            HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(key)),
-            nnx.Param,
-        )
-        return theta, args_old
-
     solver = UnderdeterminedLevenbergMarquardt(residual_fn)
     result = solver.solve(
         theta0,
@@ -305,7 +298,7 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         multi_start=MultiStart(
             key=jax.random.key(seed),
             num_starts=n_attempts,
-            draw=draw_ic,
+            draw=DrawNNXModule(HomotheticPolicyMLP, k_0_ref / math.log(2.0), k_0_ref / z0),
             accept=lambda key, r: r.info.loss < 1e-9,
         ),
     )
@@ -616,13 +609,6 @@ graphdef_general, theta_general = nnx.split(
     nnx.Param,
 )
 
-def draw_general(key, theta_old, args_old):
-    _, theta = nnx.split(
-        GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4, rngs=nnx.Rngs(key)),
-        nnx.Param,
-    )
-    return theta, args_old
-
 result_general = solver.solve(
     theta_general,
     {"graphdef": graphdef_general},
@@ -631,7 +617,7 @@ result_general = solver.solve(
     multi_start=MultiStart(
         key=jax.random.key(SEED),
         num_starts=5,
-        draw=draw_general,
+        draw=DrawNNXModule(GeneralPolicyMLP, 0.4 / math.log(2.0), 0.4, z_0, 0.4),
         accept=lambda key, r: r.info.loss < 1e-9,
     ),
 )

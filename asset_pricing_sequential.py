@@ -12,7 +12,12 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import LMStatus, MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import (
+    DrawNNXModule,
+    LMStatus,
+    MultiStart,
+    UnderdeterminedLevenbergMarquardt,
+)
 
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
@@ -131,21 +136,6 @@ def snapshot(states, p, sp, step=None):
     return df
 
 
-# Value-hashable MultiStart draw: equal (hc_set, dtype) hash equal, so all seeds in an
-# experiment share one compilation (a fresh closure would recompile every call). Re-inits
-# the net from a fresh key on each retry.
-@dataclass(frozen=True)
-class DrawInit:
-    hc_set: SequentialMLPSettings
-    dtype: object
-
-    def __call__(self, key, x_old, args_old):
-        _, theta = nnx.split(
-            SequentialMLP(self.hc_set, dtype=self.dtype, rngs=nnx.Rngs(key)), nnx.Param
-        )
-        return theta, args_old
-
-
 def asset_pricing_sequential(
     y_0: float = 0.08,
     seed: int = 0,
@@ -214,7 +204,7 @@ def asset_pricing_sequential(
     # mean-squared train_loss threshold maps exactly onto its square root.
     atol = math.sqrt(stop_set.train_loss_threshold)
 
-    # First-attempt weights; DrawInit re-inits the net for each MultiStart retry
+    # First-attempt weights; DrawNNXModule re-inits the net for each MultiStart retry
     # (acceptance defaults to the solver's convergence status).
     _, theta_0 = nnx.split(SequentialMLP(hc_set, dtype=dtype, rngs=rngs), nnx.Param)
 
@@ -229,7 +219,7 @@ def asset_pricing_sequential(
         multi_start=MultiStart(
             key=rngs(),
             num_starts=stop_set.num_attempts,
-            draw=DrawInit(hc_set, dtype),
+            draw=DrawNNXModule(SequentialMLP, hc_set, dtype=dtype),
         ),
     )
     jax.block_until_ready(result.x)
