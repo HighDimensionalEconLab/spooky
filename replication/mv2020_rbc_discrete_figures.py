@@ -60,15 +60,12 @@ def fig_stochastic(test_df, path):
 
 
 def fig_stochastic_matlab(test_df, path):
-    # Appendix version (MATLAB comparison), 3x2. Top row: at each t, the share of
+    # Appendix version (MATLAB comparison), 2x2. Top row: at each t, the share of
     # inside-grid trajectories whose bond / capital Euler residual is smaller than the
-    # MATLAB reference policy's (0.5 dashed = parity). Bottom two rows: the relative
-    # policy error vs MATLAB as dots, partitioned by who is more Euler-accurate at the
-    # point -- middle row = points where the NN wins (red; the discrepancy reflects
-    # MATLAB's local inaccuracy), bottom row = points where MATLAB wins (gray; the
-    # NN's). Every point falls in exactly one of the two bottom rows. Top row runs
-    # capital (left) / bond (right); the error rows run bond/lambda (left) and
-    # capital/q (right); the four error panes share a log y.
+    # MATLAB reference policy's (0.5 dashed = parity), capital (left) / bond (right).
+    # Bottom row: the relative policy error vs MATLAB at each t -- median across
+    # inside-grid points with a shaded 10th-90th percentile band, bond/lambda (left)
+    # and capital/q (right), on a shared log y.
     ig = test_df[test_df["euler_b_matlab"].notna()].assign(
         q_err=lambda d: ((d["q"] - d["q_matlab"]) / d["q_matlab"]).abs(),
         lam_err=lambda d: ((d["lam"] - d["lam_matlab"]) / d["lam_matlab"]).abs(),
@@ -76,64 +73,48 @@ def fig_stochastic_matlab(test_df, path):
         bond_better=lambda d: d["euler_b"].abs() < d["euler_b_matlab"].abs(),
     )
     share = ig.groupby("t")[["bond_better", "cap_better"]].mean()
-    style((10, 11))
+    style((10, 7))
 
-    ax = plt.subplot(321)
+    ax = plt.subplot(221)
     plt.plot(share.index, 100 * share["cap_better"], "C0")
     plt.axhline(50, ls="--", color="0.6", lw=0.8)
     plt.ylim(0, 100)
     plt.ylabel(r"\% of trajectories")
     plt.title(r"Capital Euler: NN more accurate than FiPIt")
-    plt.subplot(322, sharex=ax)
+    plt.subplot(222, sharex=ax)
     plt.plot(share.index, 100 * share["bond_better"], "C0")
     plt.axhline(50, ls="--", color="0.6", lw=0.8)
     plt.ylim(0, 100)
     plt.title(r"Bond Euler: NN more accurate than FiPIt")
 
-    def err_pane(idx, sub, err_col, color, title, share_ax, xlabel):
+    def quantile_pane(idx, err_col, sym, share_ax, line_color, fan_kw):
+        q = ig.groupby("t")[err_col].quantile([0.1, 0.5, 0.9]).unstack()
         a = plt.subplot(idx, sharex=ax, sharey=share_ax)
-        plt.scatter(sub["t"], sub[err_col], s=5, c=color, alpha=0.25)
+        plt.plot(q.index, q[0.5], color=line_color, label=rf"${sym}$: median")
+        plt.fill_between(
+            q.index, q[0.1], q[0.9], label="10th--90th percentiles", **fan_kw
+        )
         plt.yscale("log")
-        plt.title(title)
-        if xlabel:
-            plt.xlabel(r"Time($t$)")
+        plt.title(rf"Relative errors: ${sym}$ across trajectories")
+        plt.xlabel(r"Time($t$)")
+        dedup_legend(a, prop={"size": plt.rcParams["font.size"]})
         return a
 
-    ax_e = err_pane(
-        323,
-        ig[ig["bond_better"]],
+    ax_e = quantile_pane(
+        223,
         "lam_err",
-        "C3",
-        r"$|\hat{\lambda}-\lambda^*|/|\lambda^*|$, NN lower bond Euler",
+        r"|\varepsilon_\lambda(t)|",
         None,
-        False,
+        "b",
+        dict(facecolor="b", alpha=0.25),
     )
-    err_pane(
-        324,
-        ig[ig["cap_better"]],
+    quantile_pane(
+        224,
         "q_err",
-        "C3",
-        r"$|\hat{q}-q^*|/|q^*|$, NN lower capital Euler",
+        r"|\varepsilon_q(t)|",
         ax_e,
-        False,
-    )
-    err_pane(
-        325,
-        ig[~ig["bond_better"]],
-        "lam_err",
-        "0.4",
-        r"$|\hat{\lambda}-\lambda^*|/|\lambda^*|$, FiPIt lower bond Euler",
-        ax_e,
-        True,
-    )
-    err_pane(
-        326,
-        ig[~ig["cap_better"]],
-        "q_err",
-        "0.4",
-        r"$|\hat{q}-q^*|/|q^*|$, FiPIt lower capital Euler",
-        ax_e,
-        True,
+        "black",
+        dict(facecolor="gray", alpha=0.5),
     )
 
     plt.tight_layout()
