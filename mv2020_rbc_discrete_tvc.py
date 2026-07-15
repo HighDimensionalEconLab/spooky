@@ -14,7 +14,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import UnderdeterminedLevenbergMarquardt
 
-from utilities import ACTIVATIONS, OptimizerSettings, long_df
+from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
 
 # Simulation-based NLLS solver for the Mendoza-Villalvazo RED 2020 small open economy
 # with the paper's 8-state discrete Markov shocks; state (k, b, eps_A, eps_R, eps_p).
@@ -129,6 +129,7 @@ class PolicyMLPSettings:
     mlp_width: int = 16
     mlp_depth: int = 4
     hidden_activation: str = "silu"
+    q_local_slope: float = 0.5  # dq/d(raw) at the flat-policy initialization
     lambda_scale: float = 1.21e-5
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
@@ -136,15 +137,16 @@ class PolicyMLPSettings:
     exo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)  # inverse exo-state sd
 
 
-# Policy network state (k, b, eps) -> [q, lambda]; q is parameterized around 1 and
-# lambda as lambda_scale * exp(raw), so the near-zero head init starts flat
-# (q = 1, lambda = lambda_scale).
+# Policy network state (k, b, eps) -> [q, lambda]; q uses a positive,
+# upper-unbounded softplus centered at 1, and lambda is lambda_scale * exp(raw),
+# so the near-zero head init starts flat (q = 1, lambda = lambda_scale).
 class PolicyMLP(nnx.Module):
     def __init__(self, settings: PolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
         self.k_scale = settings.k_scale
         self.b_center = settings.b_center
         self.b_scale = settings.b_scale
         self.lambda_scale = settings.lambda_scale
+        self.q_local_slope = settings.q_local_slope
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         # plain tuple so nnx does not track it as state; converted to an array at call time
         self.exo_scale = tuple(float(s) for s in settings.exo_scale)
@@ -191,7 +193,7 @@ class PolicyMLP(nnx.Module):
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
         q_raw, lam_raw = self.head(h)
-        q = jnp.maximum(1.0 + 0.5 * jnp.tanh(q_raw), 1e-6)
+        q = unit_softplus(q_raw, self.q_local_slope)
         lam = self.lambda_scale * jnp.exp(lam_raw)
         return jnp.array([q, lam])
 

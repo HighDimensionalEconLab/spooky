@@ -18,6 +18,14 @@ ACTIVATIONS = {
 }
 
 
+# Positive output map normalized so f(0) = 1 and f'(0) = local_slope.
+def unit_softplus(raw, local_slope=0.5):
+    one = jnp.ones((), dtype=raw.dtype)
+    bias = jnp.log(jnp.expm1(one))
+    scale = jnp.asarray(local_slope, dtype=raw.dtype) / jax.nn.sigmoid(bias)
+    return jax.nn.softplus(bias + scale * raw)
+
+
 # Long-format DataFrame from a dict of same-shaped arrays: one row per element,
 # index columns from np.indices (one per index name), one data column per key.
 # `scalars` maps column name -> python scalar, or array indexed by the FIRST

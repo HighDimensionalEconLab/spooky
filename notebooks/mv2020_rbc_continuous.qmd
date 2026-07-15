@@ -9,9 +9,11 @@ exogenous shocks follow smooth AR(1) processes (the continuous analogue of the
 discrete chain in [`mv2020_rbc_discrete.qmd`](mv2020_rbc_discrete.qmd)), and the
 policy network chooses next period's stocks $(k_{t+1}, b_{t+1})$ directly, a
 functional form that fulfills the bond transversality condition automatically,
-so training needs only the Euler residuals. It runs the default solve, plots the
-test fan of economic variables and the smooth shock paths, and records a short
-training video.
+so training needs only the Euler residuals. Its raw capital head is mapped to a
+positive, upper-unbounded Tobin's $q$ by a softplus normalized to $q(0)=1$ and
+$q'(0)=1/2$, preserving the identity initialization $k_{t+1}=k_t$. It runs the
+default solve, plots the test fan of economic variables and the smooth shock
+paths, and records a short training video.
 
 ## Setup
 

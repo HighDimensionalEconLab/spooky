@@ -71,7 +71,10 @@ import price — and the policy network maps the state to next period's stocks
 $(k_{t+1}, b_{t+1})$; the full allocation is closed form given that choice:
 Tobin's $q_t = 1 + a(k_{t+1}/k_t - 1)$, consumption from the budget identity at
 the chosen $b_{t+1}$, and the marginal utility of wealth $\lambda_t$ from the
-GHH first-order condition. With `deterministic=True` the shocks are pinned at
+GHH first-order condition. The raw capital head is mapped to a positive,
+upper-unbounded $q_t$ by a softplus normalized to $q(0)=1$ and $q'(0)=1/2$,
+so its near-zero initialization still gives $k_{t+1}=k_t$. With
+`deterministic=True` the shocks are pinned at
 their anchors, so in particular the gross rate is $R_t = \bar R = 1/\beta$
 forever.
 

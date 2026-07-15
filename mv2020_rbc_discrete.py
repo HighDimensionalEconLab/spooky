@@ -19,7 +19,7 @@ from nlls_gram import (
     UnderdeterminedLevenbergMarquardt,
 )
 
-from utilities import ACTIVATIONS, OptimizerSettings, long_df
+from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
 
 # Simulation-based NLLS solver for the Mendoza-Villalvazo RED 2020 small open economy
 # with the paper's 8-state discrete Markov shocks; state (k, b, eps_A, eps_R, eps_p).
@@ -127,6 +127,7 @@ class PolicyMLPSettings:
     mlp_width: int = 16
     mlp_depth: int = 4
     hidden_activation: str = "silu"
+    q_local_slope: float = 0.5  # dq/d(raw) at the identity-policy initialization
     a: float = 2.75  # capital adjustment cost (folded from the structural a at runtime)
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
@@ -143,6 +144,7 @@ class PolicyMLP(nnx.Module):
         self.k_scale = settings.k_scale
         self.b_center = settings.b_center
         self.b_scale = settings.b_scale
+        self.q_local_slope = settings.q_local_slope
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         # plain tuple so nnx does not track it as state; converted to an array at call time
         self.exo_scale = tuple(float(s) for s in settings.exo_scale)
@@ -189,8 +191,9 @@ class PolicyMLP(nnx.Module):
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
         k_raw, b_raw = self.head(h)
-        # k'/k in 1 +- 0.5 tanh/a, i.e. the implied Tobin-q in 1 +- 0.5 tanh, with a floor.
-        k_next = k * jnp.maximum(1.0 + 0.5 * jnp.tanh(k_raw) / self.a, 1e-6)
+        # Positive, upper-unbounded Tobin-q with q(0) = 1; invert q = 1 + a(k'/k - 1).
+        q = unit_softplus(k_raw, self.q_local_slope)
+        k_next = k * jnp.maximum(1.0 + (q - 1.0) / self.a, 1e-6)
         b_next = b + self.b_scale * b_raw
         return jnp.array([k_next, b_next])
 
