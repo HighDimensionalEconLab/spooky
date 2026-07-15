@@ -460,8 +460,20 @@ unknown steady state: capital is centered and scaled by $k_0$; the bond input is
 `tanh`-squashed around $b_0$ at scale $y_0$ (output at the IC) so an off-manifold
 simulation cannot blow up the net; and each exogenous component is scaled by the
 inverse of its AR(1) ergodic standard deviation $\sqrt{1-\rho^2}/\sigma$. The outputs
-are parameterized around "keep what you have": $k' = k\big(1 + \tfrac{1}{2a}\tanh(\cdot)\big)$
-(so the implied Tobin's $q$ stays in $1 \pm \tfrac12$) and $b' = b + y_0 \cdot (\text{raw})$.
+are parameterized around "keep what you have." If $r_k$ is the raw capital-head
+output, its implied Tobin's $q$ is
+
+$$
+q(r_k) = \operatorname{softplus}(b_{\mathrm{sp}} + c_{\mathrm{sp}}r_k),
+\qquad
+b_{\mathrm{sp}} = \log(e-1),
+\qquad
+c_{\mathrm{sp}} = \frac{1/2}{1-e^{-1}}.
+$$
+
+Thus $q(0)=1$, $q'(0)=1/2$, and $q$ is positive but upper-unbounded. Capital follows
+$k' = k\big(1 + (q-1)/a\big)$, while bonds follow
+$b' = b + y_0 \cdot (\text{raw})$.
 The near-zero head initialization therefore starts at the identity map
 $(k' = k,\ b' = b)$ at every state — the zero-drift bond plan at the saddle slope,
 which is what lets the Euler residuals alone select the transversality-satisfying
@@ -480,6 +492,9 @@ y_0 = float(
 )
 b_scale = y_0                                                   # bond scale = output at the IC
 exo_scale = jnp.asarray(np.sqrt(1.0 - rho_vec**2) / sigma_vec)  # inverse AR(1) ergodic sd
+q_local_slope = 0.5
+softplus_one_bias = jnp.log(jnp.expm1(jnp.ones((), dtype=jnp.float32)))
+softplus_one_scale = q_local_slope / jax.nn.sigmoid(softplus_one_bias)
 
 
 # Policy network state (k, b, z_A, z_R, z_p) -> [k', b']. k' is parameterized multiplicatively
@@ -510,8 +525,8 @@ class PolicyMLP(nnx.Module):
         h = jax.nn.silu(self.l3(h))
         h = jax.nn.silu(self.l4(h))
         k_raw, b_raw = self.head(h)
-        # k'/k in 1 +- 0.5 tanh/a, i.e. the implied Tobin-q in 1 +- 0.5 tanh, with a floor
-        k_next = k * jnp.maximum(1.0 + 0.5 * jnp.tanh(k_raw) / a, 1e-6)
+        q = jax.nn.softplus(softplus_one_bias + softplus_one_scale * k_raw)
+        k_next = k * jnp.maximum(1.0 + (q - 1.0) / a, 1e-6)
         b_next = b + b_scale * b_raw
         return jnp.array([k_next, b_next])
 ```
