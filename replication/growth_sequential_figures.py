@@ -71,7 +71,9 @@ def end_zoom(ax, t, qcol, benchmark, x0, x1, line_color, fan_kw, rect=None):
 
 # 1x2 overview for the baseline case: capital and consumption paths together on the
 # left, both relative errors on the right; combined band+line legend keys.
-def fig_kc_overview(test_df, train_T, path):
+def fig_kc_overview(
+    test_df, train_T, path, end_zoom_window=(47, 49), end_zoom_rect=None
+):
     q, bar = bands(test_df, ["k", "c", "k_rel_error", "c_rel_error"])
     t = bar.index.values
     style()
@@ -96,17 +98,17 @@ def fig_kc_overview(test_df, train_T, path):
         fancybox=False,
         framealpha=1.0,
     )
-    end_zoom(
-        ax,
-        t,
-        q["k"],
-        bar["k_baseline"].values,
-        47,
-        49,
-        line_color="black",
-        fan_kw=FAN,
-        rect=[0.66, 0.52, 0.28, 0.24],
-    )
+    if end_zoom_window is not None:
+        end_zoom(
+            ax,
+            t,
+            q["k"],
+            bar["k_baseline"].values,
+            *end_zoom_window,
+            line_color="black",
+            fan_kw=FAN,
+            rect=end_zoom_rect or [0.66, 0.52, 0.28, 0.24],
+        )
 
     ax2 = plt.subplot(122, sharex=ax)
     hek = series(ax2, "k_rel_error", "black", FAN)
@@ -488,12 +490,20 @@ def figures(output_dir: str = ".results"):
 
     if (out / "growth_sequential_g_positive_results.parquet").exists():
         gp, gp_results, Tp = load("g_positive")
-        fig_fan_kc(gp, Tp, path("g_positive"))
+        fig_kc_overview(gp, Tp, path("g_positive"), end_zoom_window=None)
         fig_g_histogram(gp_results, path("g_histogram"))
         fig_g_pp_error(gp_results, path("g_pp_error"))
 
     lin, _, Tl = load("g_positive_linear_scaling")
-    fig_fan_kc(lin, Tl, path("g_positive_linear_scaling"), end_zoom_window=(46, 50))
+    # growing paths occupy the upper right, so the zoom inset moves to the
+    # lower right (below the consumption curve)
+    fig_kc_overview(
+        lin,
+        Tl,
+        path("g_positive_linear_scaling"),
+        end_zoom_window=(46, 50),
+        end_zoom_rect=[0.68, 0.09, 0.28, 0.23],
+    )
 
     # single-seed butterfly: capital trajectories from each IC (wrong basin in red,
     # non-converged ICs omitted). g=0 always converges, so its title is just
