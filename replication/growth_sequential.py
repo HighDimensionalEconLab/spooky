@@ -20,7 +20,7 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         mlp_depth=3,
         mlp_width=32,
         hidden_activation="tanh",
-        last_activation="softplus",
+        last_activation="unit_softplus",
         hidden_bias=True,
         last_bias=True,
     )
@@ -132,6 +132,11 @@ def run(use_float64: bool = True, n_seeds: int = 100, verbose: bool = False):
         g=0.02,
         output_rescaling="linear",
         data_set=dict(train_t_min=0, train_t_max=29, test_T=50),
+        stop_set=dict(
+            train_loss_threshold=train_loss_threshold,
+            max_steps=2000,
+            num_attempts=10,
+        ),
     )
 
     # Butterfly basin outcome (correct / false-positive / failed) over the k_0 grid.

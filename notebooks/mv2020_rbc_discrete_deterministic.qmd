@@ -71,12 +71,11 @@ import price — and the policy network maps the state to next period's stocks
 $(k_{t+1}, b_{t+1})$; the full allocation is closed form given that choice:
 Tobin's $q_t = 1 + a(k_{t+1}/k_t - 1)$, consumption from the budget identity at
 the chosen $b_{t+1}$, and the marginal utility of wealth $\lambda_t$ from the
-GHH first-order condition. The raw capital head is mapped to a positive,
-upper-unbounded $q_t$ by a softplus normalized to $q(0)=1$ and $q'(0)=1/2$,
-so its near-zero initialization still gives $k_{t+1}=k_t$. With
-`deterministic=True` the shocks are pinned at
-their anchors, so in particular the gross rate is $R_t = \bar R = 1/\beta$
-forever.
+GHH first-order condition. The raw capital head parameterizes the positive ratio
+$k_{t+1}/k_t=U(r_k)$ with $U(0)=U'(0)=1$, so its near-zero initialization gives
+$k_{t+1}=k_t$; $q_t$ is then implied by the equation above. With
+`deterministic=True` the shocks are pinned at their anchors, so in particular
+the gross rate is $R_t = \bar R = 1/\beta$ forever.
 
 **Constant marginal utility.** The bond Euler equation is
 
@@ -115,14 +114,13 @@ on permanently different levels rather than reverting to a common steady state.
 The Euler equations alone leave a one-parameter family of solutions, and the
 transversality condition $\beta^T \lambda_T |b_T| \to 0$ picks out the saddle
 path. We parameterize the policy in $(k_{t+1}, b_{t+1})$ precisely because this
-form fulfills transversality automatically: choosing next period's bonds
-directly, starting from the near-flat initialization $b_{t+1} = b_t$, puts the
-network at the zero-drift (annuity) bond plan — which is also the saddle-path
-slope under $\beta R = 1$ — so training on the Euler residuals alone converges
-to the transversality-satisfying member of the family, with no terminal
-condition anywhere in the loss. The exact discounted transversality conditions
-are still computed post hoc, gate early stopping and acceptance, and are
-reported as max-in-log residuals,
+gives a useful inductive bias: the near-flat initialization $b_{t+1}=b_t$ puts
+the network at the zero-drift (annuity) bond plan, which is also the saddle-path
+slope under $\beta R=1$. In these simulations, training on the Euler residuals
+alone converges to the transversality-satisfying member of the family. The exact
+discounted transversality conditions are not imposed in the loss or acceptance
+criteria; they are computed ex post on longer paths and reported as max-in-log
+residuals,
 
 $$
 \texttt{log\_b\_tvc} = T \log \beta + \log \lambda_T + \log |b_T|, \qquad

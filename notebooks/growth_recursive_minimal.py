@@ -1,5 +1,4 @@
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -71,11 +70,14 @@ def simulate(state0, T, policy):
     return traj, state_T
 
 
-# Homothetic policy k'(z, k) = z * k_scale * softplus(NN((kappa - kappa_0)/kappa_0)).
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+
+# Homothetic policy k'(z, k) = z * U(NN(log(k/z))).
 class PolicyMLP(nnx.Module):
-    def __init__(self, k_scale, kappa_0, *, rngs: nnx.Rngs):
-        self.k_scale = k_scale
-        self.kappa_0 = kappa_0
+    def __init__(self, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
@@ -89,17 +91,15 @@ class PolicyMLP(nnx.Module):
 
     def __call__(self, state):
         z, k = state[0], state[1]
-        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jnp.atleast_1d(jnp.log(k / z))
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 
 
 train_ics = jnp.array([[z_0, k_0]])
-graphdef, theta = nnx.split(
-    PolicyMLP(k_0 / math.log(2.0), k_0 / z_0, rngs=nnx.Rngs(SEED)), nnx.Param
-)
+graphdef, theta = nnx.split(PolicyMLP(rngs=nnx.Rngs(SEED)), nnx.Param)
 
 
 def residual_fn(theta):

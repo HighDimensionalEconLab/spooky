@@ -99,31 +99,62 @@ float(k_ss)
 We approximate the capital function $k_\theta(t)$ directly, where
 $\theta \in \Theta$ are the parameters of the approximation class. We use a "neural
 network" with nested affine maps using `tanh` as the source of nonlinearity (the
-activation function) and end with a `softplus`,
-$\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at
-the "head" so capital stays positive. A Flax NNX
+activation function) and apply a normalized `softplus` at the head so capital stays
+positive. Writing
+
+$$
+U(r) = \frac{\operatorname{softplus}(2\log(2)r)}{\log(2)},
+$$
+
+gives $U(0)=U'(0)=1$. Therefore $k_\theta(t)=k_0U(r_\theta(t))$ starts near the
+flat path $k_0$ when the final layer starts near zero. A Flax NNX
 [`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its
 weights, $\theta$, as attributes — much like an ordinary Python class — and
 `__call__` defines the forward pass for a single scalar $t$.
 
+There are two separate conditioning goals in an ML approximation. Inputs should be
+centered near zero and have roughly unit variance so the hidden activations and the
+Jacobian seen by the optimizer stay on comparable scales. The raw output should then
+be mapped back into economic units *after* the network, so changing the network's
+internal scale does not change the scale of capital. This example implements the
+output side with $k_0U(\cdot)$; it leaves the short scalar time grid unscaled for
+transparency. On a longer or irregular grid, centering and scaling $t$ would be the
+natural additional step. The anchored output and small head kernel together make the
+initial function nearly flat at $k_0$. Moreover, $U'(0)=1=O(1)$ means an order-one
+raw-head change produces an order-one *relative* change in capital near initialization,
+so the output transform neither suppresses nor magnifies the optimizer's Jacobian.
+
 ```{python}
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+# The NN learns an order-one deformation; scale restores capital units afterward.
+# A near-zero head therefore initializes the whole path close to the flat path k_0.
 class CapitalMLP(nnx.Module):
-    def __init__(self, *, rngs: nnx.Rngs):
+    def __init__(self, scale, *, rngs: nnx.Rngs):
+        self.scale = scale
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH,
+            1,
+            kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64,
+            rngs=rngs,
+        )
 
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))
         h = jnp.tanh(self.l2(h))
         h = jnp.tanh(self.l3(h))
-        return jax.nn.softplus(self.head(h)[0])
+        return self.scale * unit_softplus(self.head(h)[0])
 ```
 
 This approximation implements
-$k_{\theta}(t) = \operatorname{softplus}\!\big(W_4\,\varphi(W_3\,\varphi(W_2\,\varphi(W_1 t + b_1) + b_2) + b_3) + b_4\big)$,
+$k_{\theta}(t) = k_0 U\!\big(W_4\,\varphi(W_3\,\varphi(W_2\,\varphi(W_1 t + b_1) + b_2) + b_3) + b_4\big)$,
 where $\theta = \{W_1, b_1, \dots, W_4, b_4\}$ ($W_4, b_4$ being the `head`) and
 $\varphi$ is the pointwise `tanh` (distinct from the CRRA curvature $\sigma$).
 
@@ -133,15 +164,16 @@ $\varphi$ is the pointwise `tanh` (distinct from the CRRA curvature $\sigma$).
 
 A Flax NNX `Module` bundles a network's trainable parameters — our $\theta$, the
 affine weights and biases — together with everything static about it: the layer
-types and sizes and how the forward pass combines them (the `tanh`/`softplus`
-nonlinearities live in `__call__`). To hand the solver just the trainable weights we
+types and sizes, the fixed output scale, and how the forward pass combines them
+(the `tanh` and normalized `softplus` nonlinearities live in `__call__`). To hand
+the solver just the trainable weights we
 [`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
 it into two pieces: a static **`graphdef`** (that structure — no parameter values)
 and **`theta`**, the pytree of `nnx.Param` arrays we optimize and that JAX
 differentiates.
 
 ```{python}
-k_net = CapitalMLP(rngs=nnx.Rngs(SEED))
+k_net = CapitalMLP(k_0, rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(k_net, nnx.Param)
 ```
 

@@ -22,6 +22,49 @@ from nlls_gram import (
 from growth_baseline import fhat, shooting_baseline_df
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
 
+# Direct specialization of the current sequential-growth network, retained as a
+# reference if this file ever stops using the shared SequentialMLP implementation.
+# from utilities import unit_softplus
+#
+#
+# class SequentialGrowthMLP(nnx.Module):
+#     def __init__(
+#         self,
+#         scale,
+#         mlp_width,
+#         mlp_depth,
+#         include_growth=False,
+#         *,
+#         dtype,
+#         rngs: nnx.Rngs,
+#     ):
+#         self.scale = scale
+#         self.include_growth = include_growth
+#         if include_growth:
+#             self.log_growth = nnx.Param(jnp.zeros((), dtype=dtype))
+#         linear = functools.partial(
+#             nnx.Linear, dtype=dtype, param_dtype=dtype, rngs=rngs
+#         )
+#         self.layers = nnx.List(
+#             [
+#                 linear(1 if i == 0 else mlp_width, mlp_width)
+#                 for i in range(mlp_depth)
+#             ]
+#         )
+#         self.head = linear(
+#             mlp_width, 1, kernel_init=nnx.initializers.normal(1e-3)
+#         )
+#
+#     def __call__(self, t):
+#         h = jnp.atleast_1d(t)
+#         for layer in self.layers:
+#             h = jnp.tanh(layer(h))
+#         raw = self.head(h)[0]
+#         out = self.scale * unit_softplus(raw)
+#         if self.include_growth:
+#             out = jnp.exp(self.log_growth[...] * t) * out
+#         return out
+
 
 @struct.dataclass
 class StructuralParameters:
@@ -201,7 +244,7 @@ def growth_sequential(
         mlp_width=32,
         mlp_depth=3,
         hidden_activation="tanh",
-        last_activation="softplus",
+        last_activation="unit_softplus",
     ),
     opt_set: OptimizerSettings = OptimizerSettings(),
     stop_set: StoppingCriteria = StoppingCriteria(),
@@ -275,10 +318,8 @@ def growth_sequential(
     test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
-    # Head inits near zero -> flat softplus(0) = ln 2 start; k_0 / ln 2 lifts it to k_0. The max
-    # keeps standard runs (k_0 <= 0.4) at 1.0 and starts the butterfly above the kink in its basin.
-    output_scale = max(1.0, k_0 / math.log(2.0))
-    hc_set = replace(hc_set, output_scale=output_scale)
+    # Keep enough output scale for the model to solve transitions from very small k_0.
+    hc_set = replace(hc_set, output_scale=max(k_0, 0.1))
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are
     # all differentiable.

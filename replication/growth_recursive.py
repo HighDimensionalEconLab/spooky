@@ -45,7 +45,8 @@ def run(
 
     std_stop = dict(
         train_loss_threshold=1e-11 if use_float64 else 3e-10,
-        max_steps=1600,
+        max_steps=200,
+        num_attempts=3,
     )
     go("g0", k_0=0.4, g=0.0, stop_set=std_stop)  # capital -> steady state
     go("g_positive", k_0=0.4, g=0.02, stop_set=std_stop)  # balanced growth path

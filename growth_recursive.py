@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import math
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +20,7 @@ from nlls_gram import (
 )
 
 from growth_baseline import fhat, shooting_baseline_df
-from utilities import ACTIVATIONS, OptimizerSettings, long_df
+from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
 
 # Deterministic recursive neoclassical-growth solver: learn a homothetic policy k'(z, k),
 # simulate it forward, and (for butterfly production) classify which steady state it settles to.
@@ -72,25 +72,18 @@ class StoppingCriteria:
     log_tvc_threshold: float = 1.0
 
 
-# Architecture settings for HomotheticPolicyMLP (override via hc_set); runtime k_scale and kappa_0
-# are folded in via replace() from k_0 / z_0 in the driver.
+# Architecture settings for HomotheticPolicyMLP (override via hc_set).
 @dataclass(frozen=True)
 class HomotheticPolicyMLPSettings:
     mlp_width: int = 16
     mlp_depth: int = 3
     hidden_activation: str = "silu"
-    k_scale: float = 1.0
-    # initial detrended capital k_0 / z_0; input normalization reference
-    kappa_0: float = 1.0
 
 
-# Homothetic-by-construction policy net: state [z, k] -> next capital k'(z, k). The input is the
-# detrended kappa = k/z normalized by kappa_0 = k_0/z_0; the output z * k_scale * softplus(head) is
-# homogeneous of degree one in (z, k).
+# Homothetic-by-construction policy net: the input log(k/z) is scale-free, while multiplying the
+# normalized positive output by z gives k'(lambda z, lambda k) = lambda k'(z, k).
 class HomotheticPolicyMLP(nnx.Module):
     def __init__(self, settings: HomotheticPolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
-        self.k_scale = settings.k_scale
-        self.kappa_0 = settings.kappa_0
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         self.layers = nnx.List(
             [
@@ -121,11 +114,46 @@ class HomotheticPolicyMLP(nnx.Module):
     def __call__(self, state):
         z, k = state[0], state[1]
         kappa = k / z
-        h = jnp.atleast_1d((kappa - self.kappa_0) / self.kappa_0)
+        h = jnp.atleast_1d(jnp.log(kappa))
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
         raw = self.head(h)[0]
-        return z * self.k_scale * jax.nn.softplus(raw)
+        return z * unit_softplus(raw)
+
+
+# A general positive policy can retain the homothetic initialization without imposing homotheticity:
+#
+# class AlmostHomotheticPolicyMLP(nnx.Module):
+#     def __init__(self, k_0_ref, z_0_ref, width, depth, *, dtype, rngs):
+#         self.k_0_ref, self.z_0_ref = k_0_ref, z_0_ref
+#
+#         def input_kernel_init(key, shape, dtype):
+#             kernel = nnx.initializers.lecun_normal()(key, shape, dtype)
+#             return kernel.at[1:, :].set(0.0)  # start independent of the level coordinates
+#
+#         self.layers = nnx.List([
+#             nnx.Linear(
+#                 3 if i == 0 else width, width,
+#                 kernel_init=input_kernel_init if i == 0 else nnx.initializers.lecun_normal(),
+#                 dtype=dtype, param_dtype=dtype, rngs=rngs,
+#             )
+#             for i in range(depth)
+#         ])
+#         self.head = nnx.Linear(
+#             width, 1, kernel_init=nnx.initializers.normal(1e-3),
+#             dtype=dtype, param_dtype=dtype, rngs=rngs,
+#         )
+#
+#     def __call__(self, state):
+#         z, k = state
+#         h = jnp.stack((
+#             jnp.log(k / z),
+#             jnp.arcsinh(jnp.log(k / self.k_0_ref)),
+#             jnp.arcsinh(jnp.log(z / self.z_0_ref)),
+#         ))
+#         for layer in self.layers:
+#             h = jax.nn.silu(layer(h))
+#         return z * unit_softplus(self.head(h)[0])
 
 
 # Economic model functions (used by the solver below)
@@ -223,7 +251,8 @@ class ResidualArgs:
 
 # Training residual: Euler rows on the simulated trajectory, scaled by 1/sqrt(size), pure over
 # (theta, args, p); the aux carries the simulation (traj, k', c) for the post-solve frames. The
-# softplus(0) flat init selects the butterfly basin, so no transversality row is needed in training.
+# flat positive initialization supplies a feasible starting policy, so no transversality row is
+# needed in training.
 def residual_fn(theta, args, p):
     policy = nnx.merge(args.graphdef, theta)
     traj, _ = simulate(args.train_ics, args.train_T, policy, p)
@@ -249,7 +278,7 @@ def growth_recursive(
     use_float64: bool = True,
     matmul_highest: bool = True,
     data_set: DataSettings = DataSettings(),
-    # Prominent MLP fields pinned inline; runtime k_scale and kappa_0 are folded in via replace().
+    # Prominent MLP fields pinned inline.
     hc_set: HomotheticPolicyMLPSettings = HomotheticPolicyMLPSettings(
         mlp_width=32,
         mlp_depth=3,
@@ -329,12 +358,6 @@ def growth_recursive(
         np.stack([np.full_like(test_k_0s, z_0), test_k_0s], axis=1), dtype=dtype
     )
 
-    # Output scale and input normalization, both from the initial condition only. The head inits near
-    # zero -> flat z * k_scale * softplus(0) = z * k_scale * ln 2, so k_0_ref / ln 2 lifts the start
-    # to k_0; the input rescales by kappa_0 = k_0_ref / z_0, so no steady state or kink enters the net.
-    k_0_ref = float(np.mean(k_0s))
-    k_scale = k_0_ref / math.log(2.0)
-    hc_set = replace(hc_set, k_scale=k_scale, kappa_0=k_0_ref / z_0)
     rngs = nnx.Rngs(seed)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are all differentiable.

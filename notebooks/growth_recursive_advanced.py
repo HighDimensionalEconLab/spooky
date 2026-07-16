@@ -2,7 +2,6 @@
 # is pure, with p the differentiable inputs (structural parameters + initial condition)
 # and args the solver-inert pytrees; solver.solve binds one particular calibration.
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -52,11 +51,14 @@ def simulate(state0, T, policy, p):
     return traj, state_T
 
 
-# Homothetic policy k'(z, k) = z * k_scale * softplus(NN((kappa - kappa_0)/kappa_0)).
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+
+# Homothetic policy k'(z, k) = z * U(NN(log(k/z))).
 class HomotheticPolicyMLP(nnx.Module):
-    def __init__(self, width, k_scale, kappa_0, *, rngs: nnx.Rngs):
-        self.k_scale = k_scale
-        self.kappa_0 = kappa_0
+    def __init__(self, width, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(1, width, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
@@ -70,27 +72,30 @@ class HomotheticPolicyMLP(nnx.Module):
 
     def __call__(self, state):
         z, k = state[0], state[1]
-        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jnp.atleast_1d(jnp.log(k / z))
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 
 
-# General policy k'(z, k) = z * kappa_scale * softplus(NN(inputs)) where the inputs are
-# the detrended (kappa - kappa_0)/kappa_0 plus the raw (z - z_scale)/z_scale and
-# (k - k_scale)/k_scale channels: nothing forces homogeneity -- the net can undo the
-# z scaling -- so this is a generic positive policy that merely STARTS near the
-# homothetic parameterization.
-class GeneralPolicyMLP(nnx.Module):
-    def __init__(
-        self, width, kappa_scale, kappa_0, z_scale, k_scale, *, rngs: nnx.Rngs
-    ):
-        self.kappa_scale = kappa_scale
-        self.kappa_0 = kappa_0
-        self.z_scale = z_scale
-        self.k_scale = k_scale
-        self.l1 = nnx.Linear(3, width, param_dtype=jnp.float64, rngs=rngs)
+# Almost-homothetic policy: centered level coordinates start inactive but remain trainable.
+class AlmostHomotheticPolicyMLP(nnx.Module):
+    def __init__(self, width, k_0_ref, z_0_ref, *, rngs: nnx.Rngs):
+        self.k_0_ref = k_0_ref
+        self.z_0_ref = z_0_ref
+
+        def input_kernel_init(key, shape, dtype):
+            kernel = nnx.initializers.lecun_normal()(key, shape, dtype)
+            return kernel.at[1:, :].set(0.0)
+
+        self.l1 = nnx.Linear(
+            3,
+            width,
+            kernel_init=input_kernel_init,
+            param_dtype=jnp.float64,
+            rngs=rngs,
+        )
         self.l2 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
         self.head = nnx.Linear(
@@ -105,15 +110,15 @@ class GeneralPolicyMLP(nnx.Module):
         z, k = state[0], state[1]
         h = jnp.array(
             [
-                (k / z - self.kappa_0) / self.kappa_0,
-                (z - self.z_scale) / self.z_scale,
-                (k - self.k_scale) / self.k_scale,
+                jnp.log(k / z),
+                jnp.arcsinh(jnp.log(k / self.k_0_ref)),
+                jnp.arcsinh(jnp.log(z / self.z_0_ref)),
             ]
         )
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.kappa_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 
 
 # Pure over (theta, args, p); the simulation starts from the initial condition in p.
@@ -149,12 +154,8 @@ N_STEPS = 600  # Levenberg-Marquardt iterations
 mpk_ss = (1.0 + p["g"]) ** p["sigma"] / p["beta"] - (1.0 - p["delta"])
 kappa_ss = (mpk_ss / p["alpha"]) ** (1.0 / (p["alpha"] - 1.0))
 
-# k_scale / kappa_0 are pure normalization -- any reasonable positive values give the
-# same trained policy -- so they stay out of the differentiable p.
 graphdef, theta = nnx.split(
-    HomotheticPolicyMLP(
-        WIDTH, p["k_0"] / math.log(2.0), p["k_0"] / p["z_0"], rngs=nnx.Rngs(SEED)
-    ),
+    HomotheticPolicyMLP(WIDTH, rngs=nnx.Rngs(SEED)),
     nnx.Param,
 )
 args = {"graphdef": graphdef}
@@ -172,8 +173,8 @@ print(f"mean |Euler residual|: {float(jnp.abs(euler).mean()):.3e}")
 print(f"settled kappa={kappa_settled:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")
 
 # Experiment 1: solve for several initial conditions in ONE vmapped .solve (every lane
-# starts from the same theta), simulate each solution in parallel, and watch the spread
-# of the capital paths vanish: all initial conditions converge to the same steady state.
+# starts from the same theta), then compare the independently trained policies off-path.
+# Their spread diagnoses how weakly a single trajectory identifies the global policy.
 K_0S = jnp.linspace(0.2, 0.8, 5)
 
 
@@ -242,50 +243,46 @@ for out in ("kappa", "c_tilde", "R"):
             f"  {name:6s} nn={float(d_nn[out][name]):9.4f}   closed-form={float(d_cf[out][name]):9.4f}"
         )
 
-# Experiment 3: drop the hard-coded homotheticity. The same solver and residual_fn are
-# reused -- only args["graphdef"] changes, since the architecture rides in args. The
-# weaker inductive bias makes the occasional seed converge to a worse solve, so MultiStart
-# retries fresh initializations; the solve sets no atol, so acceptance is loss-based.
-graphdef_general, theta_general = nnx.split(
-    GeneralPolicyMLP(
+# Experiment 3: relax exact homotheticity. The same solver and residual_fn are reused --
+# only args["graphdef"] changes, since the architecture rides in args. The centered level
+# channels start inactive but can learn non-homothetic behavior; MultiStart retries fresh
+# initializations, and the solve uses a loss-based acceptance rule.
+graphdef_almost, theta_almost = nnx.split(
+    AlmostHomotheticPolicyMLP(
         WIDTH,
-        (p["k_0"] / p["z_0"]) / math.log(2.0),
-        p["k_0"] / p["z_0"],
-        p["z_0"],
         p["k_0"],
+        p["z_0"],
         rngs=nnx.Rngs(SEED + 1),
     ),
     nnx.Param,
 )
 
 
-result_general = solver.solve(
-    theta_general,
-    {"graphdef": graphdef_general},
+result_almost = solver.solve(
+    theta_almost,
+    {"graphdef": graphdef_almost},
     p=p,
     max_steps=N_STEPS,
     multi_start=MultiStart(
         key=jax.random.key(SEED),
         num_starts=5,
         draw=DrawNNXModule(
-            GeneralPolicyMLP,
+            AlmostHomotheticPolicyMLP,
             WIDTH,
-            (p["k_0"] / p["z_0"]) / math.log(2.0),
-            p["k_0"] / p["z_0"],
-            p["z_0"],
             p["k_0"],
+            p["z_0"],
         ),
         accept=lambda key, r: r.info.loss < 1e-9,
     ),
 )
-attempt = int(result_general.multi_start.attempt) + 1
-policy_general = nnx.merge(graphdef_general, result_general.x)
+attempt = int(result_almost.multi_start.attempt) + 1
+policy_almost = nnx.merge(graphdef_almost, result_almost.x)
 
-traj_general, _ = simulate(jnp.array([[p["z_0"], p["k_0"]]]), TEST_T, policy_general, p)
-euler_general = euler_residual(traj_general.reshape(-1, 2), policy_general, p)
-kappa_general = float(traj_general[0, -1, 1] / traj_general[0, -1, 0])
+traj_almost, _ = simulate(jnp.array([[p["z_0"], p["k_0"]]]), TEST_T, policy_almost, p)
+euler_almost = euler_residual(traj_almost.reshape(-1, 2), policy_almost, p)
+kappa_almost = float(traj_almost[0, -1, 1] / traj_almost[0, -1, 0])
 
-print(f"\ngeneral (non-homothetic) policy, accepted on attempt {attempt}:")
-print(f"  final loss: {float(result_general.info.loss):.3e}")
-print(f"  mean |Euler residual|: {float(jnp.abs(euler_general).mean()):.3e}")
-print(f"  settled kappa={kappa_general:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")
+print(f"\nalmost-homothetic policy, accepted on attempt {attempt}:")
+print(f"  final loss: {float(result_almost.info.loss):.3e}")
+print(f"  mean |Euler residual|: {float(jnp.abs(euler_almost).mean()):.3e}")
+print(f"  settled kappa={kappa_almost:.4f}  (closed-form kappa_ss={kappa_ss:.4f})")

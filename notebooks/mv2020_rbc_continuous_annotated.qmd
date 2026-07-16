@@ -195,13 +195,13 @@ the bond Euler collapses to $\lambda = \mathbb{E}[\lambda']$ — the marginal ut
 wealth is a martingale, the bond has a **unit root**, and net foreign assets are
 **history-dependent** (there is no deterministic steady-state $b$). The transversality
 condition $\beta^T \lambda_T |b_T| \to 0$ is what selects the non-explosive saddle path;
-without it the unit root admits bubble solutions. We parameterize the policy in
-$(k', b')$ because this functional form fulfills transversality automatically: the
-network chooses next period's bonds directly, and its near-flat initialization
-$b' = b$ is the zero-drift bond plan — under $\beta\bar R = 1$ also the saddle-path
-slope — so training on the Euler residuals alone converges to the
-transversality-satisfying solution, and both transversality conditions are verified
-post hoc. Capital, by contrast, still has a well-defined deterministic steady state
+without it the unit root admits bubble solutions. Parameterizing the policy in
+$(k',b')$ gives a useful inductive bias: the near-flat initialization $b'=b$ is
+the zero-drift bond plan and, under $\beta\bar R=1$, also the saddle-path slope.
+In these simulations, Euler-only training converges to solutions that satisfy
+both discounted transversality conditions when checked ex post on longer paths;
+the conditions are not imposed in the loss or acceptance criteria. Capital, by
+contrast, still has a well-defined deterministic steady state
 $k_{ss}$ — where $q=1$ and the MPK equals $1/\beta - 1 + \delta$ — which we solve in
 closed form as a reference line.
 
@@ -455,30 +455,32 @@ def simulation_df(state0s, exo, policy):
 ## The hypothesis class
 
 The policy network maps the state to next period's stocks $(k', b')$. Inputs are
-rescaled to roughly unit magnitude using only **initial-condition** scales, never the
-unknown steady state: capital is centered and scaled by $k_0$; the bond input is
-`tanh`-squashed around $b_0$ at scale $y_0$ (output at the IC) so an off-manifold
-simulation cannot blow up the net; and each exogenous component is scaled by the
-inverse of its AR(1) ergodic standard deviation $\sqrt{1-\rho^2}/\sigma$. The outputs
-are parameterized around "keep what you have." If $r_k$ is the raw capital-head
-output, its implied Tobin's $q$ is
+centered near zero and rescaled toward unit variance using only **initial-condition**
+or shock-process scales, never the unknown steady state: capital is centered and
+scaled by $k_0$; the bond input is `tanh`-squashed around $b_0$ at scale $y_0$
+(output at the IC) so an off-manifold simulation cannot blow up the net; and each
+exogenous component is scaled by the inverse of its AR(1) ergodic standard deviation
+$\sqrt{1-\rho^2}/\sigma$. Keeping these coordinates near zero and order one improves
+the conditioning of the hidden activations, derivatives, and LM residual Jacobian.
+
+The outputs are rescaled only after the network so its arbitrary raw scale cannot set
+the economic scale of stocks. If $r_k$ is the raw capital-head output, define
 
 $$
-q(r_k) = \operatorname{softplus}(b_{\mathrm{sp}} + c_{\mathrm{sp}}r_k),
+\frac{k'}{k}=U(r_k),
 \qquad
-b_{\mathrm{sp}} = \log(e-1),
-\qquad
-c_{\mathrm{sp}} = \frac{1/2}{1-e^{-1}}.
+U(r)=\frac{\operatorname{softplus}(2\log(2)r)}{\log(2)}.
 $$
 
-Thus $q(0)=1$, $q'(0)=1/2$, and $q$ is positive but upper-unbounded. Capital follows
-$k' = k\big(1 + (q-1)/a\big)$, while bonds follow
-$b' = b + y_0 \cdot (\text{raw})$.
-The near-zero head initialization therefore starts at the identity map
-$(k' = k,\ b' = b)$ at every state — the zero-drift bond plan at the saddle slope,
-which is what lets the Euler residuals alone select the transversality-satisfying
-solution. Hidden activations are `silu` (smooth, like `tanh` but unsaturating on one
-side).
+Thus $U(0)=U'(0)=1$ and $U(r)>0$. Capital follows $k'=kU(r_k)$, while bonds follow
+$b'=b+y_0\cdot(\text{raw})$. The small near-zero head therefore starts at the simple
+identity map $(k'=k,\ b'=b)$ at every state. This flat initialization is feasible and
+does not depend on the adjustment-cost parameter $a$. The order-one local slope
+$U'(0)=1$ also makes an order-one raw-head movement produce an order-one relative
+movement in $k'/k$, preventing the output transform from shrinking or inflating the
+initial policy Jacobian. Tobin's $q$ is subsequently implied by the economic relation
+$q=1+a(k'/k-1)$. Hidden activations are `silu` (smooth, like `tanh` but unsaturating
+on one side).
 
 ```{python}
 WIDTH = 16   # hidden width of the policy network
@@ -492,20 +494,21 @@ y_0 = float(
 )
 b_scale = y_0                                                   # bond scale = output at the IC
 exo_scale = jnp.asarray(np.sqrt(1.0 - rho_vec**2) / sigma_vec)  # inverse AR(1) ergodic sd
-q_local_slope = 0.5
-softplus_one_bias = jnp.log(jnp.expm1(jnp.ones((), dtype=jnp.float32)))
-softplus_one_scale = q_local_slope / jax.nn.sigmoid(softplus_one_bias)
+
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
 
 
-# Policy network state (k, b, z_A, z_R, z_p) -> [k', b']. k' is parameterized multiplicatively
-# around k and b' additively around b, so the near-zero head init is the identity map
-# (k' = k, b' = b). Params are float32 (the single-precision config above).
+# Centered, order-one inputs condition the NN; economic stock units are restored afterward.
+# The anchored capital ratio and additive bond update make the near-zero head the identity map.
 class PolicyMLP(nnx.Module):
     def __init__(self, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(5, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
         self.l4 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float32, rngs=rngs)
+        # A small head kernel initializes both raw policy changes near zero.
         self.head = nnx.Linear(
             WIDTH, 2, kernel_init=nnx.initializers.normal(1e-3),
             param_dtype=jnp.float32, rngs=rngs,
@@ -514,6 +517,7 @@ class PolicyMLP(nnx.Module):
     def __call__(self, state):
         k, b = state[0], state[1]
         exo_state = state[2:5]
+        # IC-centered, order-one inputs condition the MLP without steady-state scaling.
         k_in = (k - k_scale) / k_scale
         # squash the bond input to ~2x its scale so an off-manifold b cannot blow up the net
         b_in = 2.0 * jnp.tanh((b - b_center) / (2.0 * b_scale))
@@ -525,13 +529,13 @@ class PolicyMLP(nnx.Module):
         h = jax.nn.silu(self.l3(h))
         h = jax.nn.silu(self.l4(h))
         k_raw, b_raw = self.head(h)
-        q = jax.nn.softplus(softplus_one_bias + softplus_one_scale * k_raw)
-        k_next = k * jnp.maximum(1.0 + (q - 1.0) / a, 1e-6)
+        # Positive capital supports a unit-anchored ratio, giving k'=k at raw=0.
+        k_ratio = unit_softplus(k_raw)
+        k_next = k * k_ratio
+        # Signed bonds can cross zero, so b'/b is invalid; use an additive update.
         b_next = b + b_scale * b_raw
         return jnp.array([k_next, b_next])
 ```
-
-Note that this approximation rescales the inputs - a common trick with machine learning and deep learning approximations.  The main reason is numerical stability, since parameter approximations of the same relative scale centered around zero are better conditioned - leading to higher accuracy and faster convergence with iterative optimizers such as Adam, LBFGS, and Levenberg-Marquardt.
 
 
 ## Splitting weights from structure
