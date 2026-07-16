@@ -12,9 +12,21 @@ a **butterfly** production variant with two steady states, plotting the standard
 diagnostics (capital / consumption / MPK against the shooting baseline and the policy
 $\kappa'(\kappa)$) and recording a short training video per run.
 
+The production solver uses the exactly homothetic positive policy
+
+$$
+k'_\theta(z,k)=z\,U\!\left(r_\theta(\log(k/z))\right),
+\qquad
+U(r)=\frac{\operatorname{softplus}(2\log(2)r)}{\log(2)}.
+$$
+
+Here $U(0)=U'(0)=1$, so the near-zero head starts at $k'=z$. The approximator receives
+no $g$, initial-condition normalization, or steady-state quantity.
+
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+This notebook assumes you have installed `ffmpeg`. For example, on macOS use
+[Homebrew](https://brew.sh): `brew install ffmpeg`.
 
 ```{python}
 import sys

@@ -116,9 +116,6 @@ class StoppingCriteria:
     train_loss_threshold: float = 1e-9
     # End-of-attempt acceptance bar on the test Euler mean-abs (else retry with a fresh net init).
     test_euler_mean_abs_threshold: float = 5e-5
-    # TVC bars (max-in-log).
-    log_b_tvc_threshold: float = -10.0
-    log_k_tvc_threshold: float = -10.0
 
 
 # Architecture / scale settings for PolicyMLP; runtime-derived scales folded in with replace().
@@ -127,8 +124,7 @@ class PolicyMLPSettings:
     mlp_width: int = 16
     mlp_depth: int = 4
     hidden_activation: str = "silu"
-    q_local_slope: float = 0.5  # dq/d(raw) at the identity-policy initialization
-    a: float = 2.75  # capital adjustment cost (folded from the structural a at runtime)
+    k_ratio_local_slope: float = 1.0  # d(k'/k)/d(raw) at the identity initialization
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
     b_scale: float | None = None  # None -> output y_0 at the IC
@@ -140,11 +136,10 @@ class PolicyMLPSettings:
 # k' = k, b' = b -- the inductive bias that selects the saddle path.
 class PolicyMLP(nnx.Module):
     def __init__(self, settings: PolicyMLPSettings, *, dtype, rngs: nnx.Rngs):
-        self.a = settings.a
         self.k_scale = settings.k_scale
         self.b_center = settings.b_center
         self.b_scale = settings.b_scale
-        self.q_local_slope = settings.q_local_slope
+        self.k_ratio_local_slope = settings.k_ratio_local_slope
         self.hidden_activation = ACTIVATIONS[settings.hidden_activation]
         # plain tuple so nnx does not track it as state; converted to an array at call time
         self.exo_scale = tuple(float(s) for s in settings.exo_scale)
@@ -165,6 +160,7 @@ class PolicyMLP(nnx.Module):
                     rngs=rngs,
                 )
             )
+        # A small head kernel initializes both raw policy changes near zero.
         self.head = nnx.Linear(
             settings.mlp_width,
             2,
@@ -175,8 +171,7 @@ class PolicyMLP(nnx.Module):
         )
 
     def __call__(self, state):
-        # Inputs rescaled to ~unit size; the bond input is tanh-squashed so an off-manifold
-        # simulation can't blow up the net.
+        # IC-centered, order-one inputs condition the MLP without steady-state scaling.
         k, b = state[0], state[1]
         exo_state = state[2:5]
         k_in = (k - self.k_scale) / self.k_scale
@@ -191,9 +186,10 @@ class PolicyMLP(nnx.Module):
         for lyr in self.layers:
             h = self.hidden_activation(lyr(h))
         k_raw, b_raw = self.head(h)
-        # Positive, upper-unbounded Tobin-q with q(0) = 1; invert q = 1 + a(k'/k - 1).
-        q = unit_softplus(k_raw, self.q_local_slope)
-        k_next = k * jnp.maximum(1.0 + (q - 1.0) / self.a, 1e-6)
+        # Positive capital supports a unit-anchored ratio, giving k'=k at raw=0.
+        k_ratio = unit_softplus(k_raw, self.k_ratio_local_slope)
+        k_next = k * k_ratio
+        # Signed bonds can cross zero, so b'/b is invalid; use an additive update.
         b_next = b + self.b_scale * b_raw
         return jnp.array([k_next, b_next])
 
@@ -632,7 +628,6 @@ def mv2020_rbc_discrete(
     b_scale = y_0 if hc_set.b_scale is None else hc_set.b_scale
     hc_set = replace(
         hc_set,
-        a=a,
         k_scale=k_scale,
         b_center=b_center,
         b_scale=b_scale,

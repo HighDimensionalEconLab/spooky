@@ -19,7 +19,6 @@ jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
 import functools
-import math
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -51,6 +50,12 @@ TRAIN_T = 40        # horizon the Euler equation is collocated on
 TEST_T = 50         # horizon for evaluation / plotting
 TVC_T = 200         # long horizon for the post-hoc transversality check
 N_STEPS = 600       # Levenberg–Marquardt iterations for the policy
+```
+
+```{python}
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
 ```
 
 ## The recursive growth model
@@ -176,27 +181,42 @@ def simulate(state0, T, policy, p):
 
 ## The hypothesis class $k'_\theta$
 
-We approximate the policy with a network that is **homothetic by construction**: it
-reads only the detrended state $\kappa = k/z$ (centered and scaled by the initial
-$\kappa_0$) and multiplies its output by $z$,
+Good numerical parameterizations separate internal NN coordinates from economic
+units. Inputs should be centered near zero with roughly order-one dispersion whenever
+possible; this keeps activations, derivatives, and the least-squares Jacobian better
+conditioned. The output should then be rescaled only after the network so the raw
+network scale cannot distort the economic magnitude. An anchored output map also
+makes a small final layer represent a simple, nearly flat initial function.
+
+We approximate the policy with a network that is **homothetic by construction**. It
+reads the scale-free state $\log\kappa=\log(k/z)$ and multiplies a normalized positive
+output by $z$,
 
 $$
-k'_\theta(z, k) = z\,s\,\operatorname{softplus}\!\Big(\mathrm{NN}_\theta\big((\kappa-\kappa_0)/\kappa_0\big)\Big),
-\qquad \kappa = k/z .
+k'_\theta(z,k)=z\,U\!\left(r_\theta(\log(k/z))\right),
+\qquad
+U(r)=\frac{\operatorname{softplus}(2\log(2)r)}{\log(2)}.
 $$
 
-Because the output scales with $z$, the policy is homogeneous of degree one in
-$(z, k)$ — the balanced-growth invariance the model has, so one detrended policy works
-at every $z$. The `softplus` head keeps capital positive; with the head initialized
-near zero the untrained net is the flat line $z\,s\,\ln 2$, and $s = k_0/\ln 2$ lifts
-it to $\approx k_0$ — for the butterfly, that starts each simulation on the correct
-side of the kink. Activations are `silu` (smooth, like `tanh` but unsaturating on one side).
+The transform has domain $r\in\mathbb R$, range $U(r)\in(0,\infty)$, and satisfies
+$U(0)=U'(0)=1$. Thus a near-zero head initializes at the flat positive policy $k'=z$
+with unit local sensitivity. The log ratio removes units, is zero at $k/z=1$, and
+keeps the relevant state variation order one without a data-derived normalization.
+Multiplication by $z$ restores the economic level only after the network. No $g$,
+initial condition, calculated normalization, or steady state enters the approximator.
+Since $U'(0)=1=O(1)$, raw-head perturbations also translate into order-one relative
+changes in $k'/z$ near initialization rather than vanishing or exploding through the
+output transform.
+Moreover, scaling both state variables by $\lambda>0$ leaves $\log(k/z)$ unchanged
+and scales the output by $\lambda$, so
+$k'_\theta(\lambda z,\lambda k)=\lambda k'_\theta(z,k)$. Activations are `silu`
+(smooth, like `tanh` but unsaturating on one side).
 
 ```{python}
+# log(k/z) supplies an order-one, scale-free input; z restores output units afterward.
+# U(0) = 1 and the small head initialize the detrended policy k'/z nearly flat at one.
 class HomotheticPolicyMLP(nnx.Module):
-    def __init__(self, k_scale, kappa_0, *, rngs: nnx.Rngs):
-        self.k_scale = k_scale    # output level s; sets the flat-init capital
-        self.kappa_0 = kappa_0    # input centering (initial detrended capital)
+    def __init__(self, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
@@ -207,11 +227,11 @@ class HomotheticPolicyMLP(nnx.Module):
 
     def __call__(self, state):
         z, k = state[0], state[1]
-        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jnp.atleast_1d(jnp.log(k / z))
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 ```
 
 ## Splitting weights from structure
@@ -226,7 +246,7 @@ optimizes;
 rebuilds an identical, callable policy. The round-trip is exact:
 
 ```{python}
-demo = HomotheticPolicyMLP(0.4 / math.log(2.0), 0.4, rngs=nnx.Rngs(SEED))
+demo = HomotheticPolicyMLP(rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(demo, nnx.Param)
 demo2 = nnx.merge(graphdef, theta)
 bool(demo(jnp.array([z_0, 0.4])) == demo2(jnp.array([z_0, 0.4])))
@@ -264,9 +284,8 @@ def log_tvc_residual(state0, T, policy, p):
     return float(T * jnp.log(p.beta) - p.sigma * jnp.log(c_T) + jnp.log(k_Tp1))
 ```
 
-`train_policy` builds a fresh homothetic net from the initial conditions (the scale
-$s$ and centering $\kappa_0$ come only from the initial capital, never a steady state),
-splits out $\theta$, and runs the LM solve under
+`train_policy` builds a fresh homothetic net with no economic or initial-condition
+normalization, splits out $\theta$, and runs the LM solve under
 [`MultiStart`](https://highdimensionaleconlab.github.io/nlls_gram/multi_start/), which
 retries from a fresh initialization whenever the Euler loss fails to converge. It
 follows a good general pattern for these ML solvers: **let the method solve fast, then
@@ -278,11 +297,8 @@ starts from `nnx.Rngs(seed)`, and `accept` gates on the Euler loss.
 
 ```{python}
 def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
-    z0 = float(train_ics[0, 0])
-    k_0_ref = float(jnp.mean(train_ics[:, 1]))
     graphdef, theta0 = nnx.split(
-        HomotheticPolicyMLP(k_0_ref / math.log(2.0), k_0_ref / z0, rngs=nnx.Rngs(seed)),
-        nnx.Param,
+        HomotheticPolicyMLP(rngs=nnx.Rngs(seed)), nnx.Param,
     )
 
     def residual_fn(theta):
@@ -298,7 +314,7 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         multi_start=MultiStart(
             key=jax.random.key(seed),
             num_starts=n_attempts,
-            draw=DrawNNXModule(HomotheticPolicyMLP, k_0_ref / math.log(2.0), k_0_ref / z0),
+            draw=DrawNNXModule(HomotheticPolicyMLP),
             accept=lambda key, r: r.info.loss < 1e-9,
         ),
     )
@@ -479,7 +495,7 @@ def residual_fn(theta, args, p):
     return r / jnp.sqrt(r.size)
 
 graphdef, theta0 = nnx.split(
-    HomotheticPolicyMLP(0.4 / math.log(2.0), 0.4, rngs=nnx.Rngs(SEED)), nnx.Param
+    HomotheticPolicyMLP(rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = {"graphdef": graphdef}
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
@@ -492,9 +508,9 @@ print(f"final loss: {float(result.info.loss):.3e}")
 Because `p` is ordinary pytree data, `solver.solve` composes with
 [`jax.vmap`](https://docs.jax.dev/en/latest/automatic-vectorization.html): one batched
 call trains a separate policy for each initial condition, every lane starting from the
-same `theta0`. Simulating each lane's solution shows the **turnpike** property — paths
-started anywhere in the basin converge to the same steady state, so the spread across
-initial conditions dies out:
+same `theta0`. This is deliberately a local, one-trajectory solve in each lane, so the
+learned policies need not agree away from their own training paths. The spread below is
+therefore a diagnostic of that identification problem, not an imposed turnpike result:
 
 ```{python}
 K_0S = jnp.linspace(0.2, 0.8, 5)
@@ -566,23 +582,44 @@ for out in ("kappa", "c_tilde", "R"):
               f"   closed-form={float(getattr(d_cf[out], name)):9.4f}")
 ```
 
-### A general policy, without built-in homotheticity
+### An almost-homothetic initialization, without a homothetic restriction
 
-Finally, the `args` payoff: swap the hypothesis class without touching the solver or
-the residual. `GeneralPolicyMLP` also sees the raw $(z, k)$ inputs, so nothing forces
-$k'(z,k)$ to be homogeneous of degree one — it is a generic positive policy that merely
-*starts* near the homothetic parameterization. The weaker inductive bias means an
-occasional seed converges to a worse solve, so we wrap the same accept/retry pattern as
-`train_policy` around it — fresh initializations until the Euler loss clears the bar.
+The exact homothetic policy is appropriate for the production function above, but a
+slightly nonhomothetic technology should be able to induce a nonhomothetic policy. We
+can retain the numerically useful initialization without restricting the hypothesis
+class. For positive $k,z$, define
+
+$$
+\psi(x)=\operatorname{asinh}(\log x),
+\qquad
+h(z,k)=\left(\log(k/z),\ \psi(k/k_0),\ \psi(z/z_0)\right).
+$$
+
+The two relative-level coordinates equal zero at the initial condition. Locally,
+$\psi(1+\varepsilon)\approx\varepsilon$, so they behave like ordinary relative
+deviations, while for large $x$ they grow only like $\log(2\log x)$. The transformation
+is invertible, so it retains the full positive $(z,k)$ state and does **not** impose
+homotheticity. We initialize the first-layer weights on those two coordinates at zero:
+the network starts homothetically, but any nonhomothetic signal in the Euler residual
+can immediately train them away from zero. The references are initial conditions only;
+neither $g$ nor a steady state enters the approximator.
 
 ```{python}
-class GeneralPolicyMLP(nnx.Module):
-    def __init__(self, kappa_scale, kappa_0, z_scale, k_scale, *, rngs: nnx.Rngs):
-        self.kappa_scale = kappa_scale
-        self.kappa_0 = kappa_0
-        self.z_scale = z_scale
-        self.k_scale = k_scale
-        self.l1 = nnx.Linear(3, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+# Relative level inputs are zero at the reference and compressed away from it.
+# Their first-layer weights start at zero, preserving the homothetic initialization.
+class AlmostHomotheticPolicyMLP(nnx.Module):
+    def __init__(self, k_0_ref, z_0_ref, *, rngs: nnx.Rngs):
+        self.k_0_ref = k_0_ref
+        self.z_0_ref = z_0_ref
+
+        def input_kernel_init(key, shape, dtype):
+            kernel = nnx.initializers.lecun_normal()(key, shape, dtype)
+            return kernel.at[1:, :].set(0.0)
+
+        self.l1 = nnx.Linear(
+            3, WIDTH, kernel_init=input_kernel_init,
+            param_dtype=jnp.float64, rngs=rngs,
+        )
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.head = nnx.Linear(
@@ -592,20 +629,20 @@ class GeneralPolicyMLP(nnx.Module):
 
     def __call__(self, state):
         z, k = state[0], state[1]
-        h = jnp.array([
-            (k / z - self.kappa_0) / self.kappa_0,
-            (z - self.z_scale) / self.z_scale,
-            (k - self.k_scale) / self.k_scale,
-        ])
+        h = jnp.stack((
+            jnp.log(k / z),
+            jnp.arcsinh(jnp.log(k / self.k_0_ref)),
+            jnp.arcsinh(jnp.log(z / self.z_0_ref)),
+        ))
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.kappa_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 ```
 
 ```{python}
 graphdef_general, theta_general = nnx.split(
-    GeneralPolicyMLP(0.4 / math.log(2.0), 0.4, z_0, 0.4, rngs=nnx.Rngs(SEED + 1)),
+    AlmostHomotheticPolicyMLP(0.4, z_0, rngs=nnx.Rngs(SEED + 1)),
     nnx.Param,
 )
 
@@ -617,7 +654,7 @@ result_general = solver.solve(
     multi_start=MultiStart(
         key=jax.random.key(SEED),
         num_starts=5,
-        draw=DrawNNXModule(GeneralPolicyMLP, 0.4 / math.log(2.0), 0.4, z_0, 0.4),
+        draw=DrawNNXModule(AlmostHomotheticPolicyMLP, 0.4, z_0),
         accept=lambda key, r: r.info.loss < 1e-9,
     ),
 )

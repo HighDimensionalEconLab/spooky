@@ -32,22 +32,34 @@ def consumption(k_t, k_next):
 k_ss = (alpha / (1.0 / beta - (1.0 - delta))) ** (1.0 / (1.0 - alpha))
 
 
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+
 class CapitalMLP(nnx.Module):
-    def __init__(self, *, rngs: nnx.Rngs):
+    def __init__(self, scale, *, rngs: nnx.Rngs):
+        self.scale = scale
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
-        self.head = nnx.Linear(WIDTH, 1, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH,
+            1,
+            kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64,
+            rngs=rngs,
+        )
 
     def __call__(self, t):
         h = jnp.atleast_1d(t)
         h = jnp.tanh(self.l1(h))
         h = jnp.tanh(self.l2(h))
         h = jnp.tanh(self.l3(h))
-        return jax.nn.softplus(self.head(h)[0])
+        return self.scale * unit_softplus(self.head(h)[0])
 
 
-k_net = CapitalMLP(rngs=nnx.Rngs(SEED))
+k_net = CapitalMLP(k_0, rngs=nnx.Rngs(SEED))
 graphdef, theta = nnx.split(k_net, nnx.Param)
 
 

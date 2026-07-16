@@ -7,7 +7,6 @@
 # with automatic constrain/unconstrain transforms, obs= likelihood, and built-in R-hat.
 # Run with: uv run --with numpyro python notebooks/growth_recursive_estimation_numpyro.py
 import functools
-import math
 import time
 
 import jax
@@ -85,11 +84,14 @@ def simulate(state0, T, policy, p):
     return traj, state_T
 
 
-# Homothetic policy k'(z, k) = z * k_scale * softplus(NN((kappa - kappa_0)/kappa_0)).
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+
+# Homothetic policy k'(z, k) = z * U(NN(log(k/z))).
 class HomotheticPolicyMLP(nnx.Module):
-    def __init__(self, width, k_scale, kappa_0, *, rngs: nnx.Rngs):
-        self.k_scale = k_scale
-        self.kappa_0 = kappa_0
+    def __init__(self, width, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(1, width, param_dtype=jnp.float64, rngs=rngs)
         self.l2 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
         self.l3 = nnx.Linear(width, width, param_dtype=jnp.float64, rngs=rngs)
@@ -103,11 +105,11 @@ class HomotheticPolicyMLP(nnx.Module):
 
     def __call__(self, state):
         z, k = state[0], state[1]
-        h = jnp.atleast_1d((k / z - self.kappa_0) / self.kappa_0)
+        h = jnp.atleast_1d(jnp.log(k / z))
         h = jax.nn.silu(self.l1(h))
         h = jax.nn.silu(self.l2(h))
         h = jax.nn.silu(self.l3(h))
-        return z * self.k_scale * jax.nn.softplus(self.head(h)[0])
+        return z * unit_softplus(self.head(h)[0])
 
 
 def residual_fn(theta, args, p):
@@ -165,12 +167,8 @@ P_TRUE = Params(
     k_0=jnp.asarray(0.4),
 )
 
-# k_scale / kappa_0 are pure normalization -- the trained policy is invariant to any
-# reasonable positive values -- so they stay out of the differentiable p.
-K_SCALE = float(P_TRUE.k_0) / math.log(2.0)
-KAPPA_0 = float(P_TRUE.k_0 / P_TRUE.z_0)
 graphdef, theta_init = nnx.split(
-    HomotheticPolicyMLP(WIDTH, K_SCALE, KAPPA_0, rngs=nnx.Rngs(SEED)), nnx.Param
+    HomotheticPolicyMLP(WIDTH, rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = ResidualArgs(graphdef=graphdef)
 solver = UnderdeterminedLevenbergMarquardt(residual_fn)
@@ -201,7 +199,7 @@ data_log_c = log_c_true + OBS_SD * jax.random.normal(c_key, (DATA_T,))
 
 # MultiStart retries re-init the policy net from a fresh key. DrawNNXModule is value-hashable
 # on its (module_cls, args) spec, so equal-spec retries share one jit compilation.
-draw_ic = DrawNNXModule(HomotheticPolicyMLP, WIDTH, K_SCALE, KAPPA_0)
+draw_ic = DrawNNXModule(HomotheticPolicyMLP, WIDTH)
 
 
 # LogNormal / sigmoid-transformed Normal priors are the constrained-space image of independent

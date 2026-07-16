@@ -83,7 +83,21 @@ p_f_test = H[0] + H[1] * y_test
 
 We approximate the price function $p_\theta(t)$, where $\theta \in \Theta$ are the parameters of the approximation class. In the baseline below, we use a "neural network" with nested affine maps using `tanh` as the source of nonlinearity (i.e. the activation function) and end with a `softplus`, $\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at the "head" so the price stays positive. A Flax NNX [`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its weights, $\theta$, as attributes — much like an ordinary Python class — and `__call__` defines the forward pass for a single scalar $t$.
 
+In a larger ML approximation, we would usually center and scale the inputs so their
+typical values are near zero with order-one dispersion, then restore the economic
+units after the network with a separate output scale or structural transform. This
+keeps hidden activations and the residual Jacobian better conditioned, prevents the
+network's arbitrary raw scale from setting the scale of prices, and makes a small
+final layer initialize a nearly flat function. This deliberately minimal example
+leaves $t$ in calendar units and uses `softplus` only for positivity: no external
+price anchor is available here, so `unit_softplus` would merely choose the arbitrary
+normalization $p_\theta\approx1$. Ordinary `softplus` nevertheless has
+$\operatorname{softplus}'(0)=1/2=O(1)$, so the output map does not choke or amplify
+the initial Jacobian even though its level $\log 2$ has no economic interpretation.
+
 ```{python}
+# Minimal exception: raw t is unscaled and softplus only enforces positivity.
+# Larger state spaces should condition inputs first and restore output units last.
 class PriceMLP(nnx.Module):
     def __init__(self, *, rngs: nnx.Rngs):
         self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)

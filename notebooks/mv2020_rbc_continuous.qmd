@@ -8,16 +8,18 @@ continuous-state Mendoza–Villalvazo (RED 2020) small open economy RBC. The
 exogenous shocks follow smooth AR(1) processes (the continuous analogue of the
 discrete chain in [`mv2020_rbc_discrete.qmd`](mv2020_rbc_discrete.qmd)), and the
 policy network chooses next period's stocks $(k_{t+1}, b_{t+1})$ directly, a
-functional form that fulfills the bond transversality condition automatically,
-so training needs only the Euler residuals. Its raw capital head is mapped to a
-positive, upper-unbounded Tobin's $q$ by a softplus normalized to $q(0)=1$ and
-$q'(0)=1/2$, preserving the identity initialization $k_{t+1}=k_t$. It runs the
-default solve, plots the test fan of economic variables and the smooth shock
-paths, and records a short training video.
+functional form initialized near $(k_{t+1},b_{t+1})=(k_t,b_t)$, so training uses
+only the Euler residuals. Its raw capital head parameterizes the positive ratio
+$k_{t+1}/k_t=U(r_k)$, where $U(0)=U'(0)=1$; Tobin's $q$ is then implied by the
+economic model. In the reported simulations, the resulting solutions also
+satisfy the discounted bond and capital transversality conditions, checked ex
+post on longer paths rather than imposed in the loss. The notebook runs the
+default solve, plots the test fan and smooth shock paths, and records a short
+training video.
 
 ## Setup
 
-This notebook assumes you have installed `ffmeg`.  For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`
+This notebook assumes you have installed `ffmpeg`. For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`.
 
 ```{python}
 import sys

@@ -509,8 +509,6 @@ def mv2020_rbc_discrete(out):
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],
-            "log_b_tvc_threshold": hp["stop_set"]["log_b_tvc_threshold"],
-            "log_k_tvc_threshold": hp["stop_set"]["log_k_tvc_threshold"],
         },
         "stochastic": {
             "b_0": stoch["b_0"],
@@ -560,8 +558,6 @@ def mv2020_rbc_continuous(out):
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],
-            "log_b_tvc_threshold": hp["stop_set"]["log_b_tvc_threshold"],
-            "log_k_tvc_threshold": hp["stop_set"]["log_k_tvc_threshold"],
         },
         "stochastic": {
             "b_0": stoch["b_0"],

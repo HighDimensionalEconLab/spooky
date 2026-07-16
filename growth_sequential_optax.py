@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import functools
-import math
 import time
 from dataclasses import asdict, dataclass, replace
 
@@ -223,7 +222,7 @@ def growth_sequential_optax(
         mlp_width=32,
         mlp_depth=3,
         hidden_activation="tanh",
-        last_activation="softplus",
+        last_activation="unit_softplus",
     ),
     opt_set: OptaxOptimizerSettings = OptaxOptimizerSettings(),
     stop_set: StoppingCriteria = StoppingCriteria(),
@@ -297,10 +296,8 @@ def growth_sequential_optax(
     test_states = simulate(jnp.arange(0, int(data_set.test_T) + 1, dtype=dtype))
     rngs = nnx.Rngs(seed)
 
-    # Head inits near zero -> flat softplus(0) = ln 2 start; k_0 / ln 2 lifts it to k_0. The max
-    # keeps standard runs (k_0 <= 0.4) at 1.0 and starts the butterfly above the kink in its basin.
-    output_scale = max(1.0, k_0 / math.log(2.0))
-    hc_set = replace(hc_set, output_scale=output_scale)
+    # unit_softplus(0) = 1, so the near-zero head initializes to the flat path k(t) = k_0.
+    hc_set = replace(hc_set, output_scale=k_0)
 
     # Fixed graphdef for the hypothesis class so the trainable weights theta are
     # all differentiable (the line-search value_fn evaluates the loss over theta).
