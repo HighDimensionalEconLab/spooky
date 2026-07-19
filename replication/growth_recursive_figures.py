@@ -12,6 +12,14 @@ from replication.utilities import QUANTILES, dedup_legend, style, write_summary
 FAN = dict(facecolor="gray", alpha=0.5)
 BLUE_FAN = dict(facecolor="b", alpha=0.25)
 
+# Benchmark paths: thick, light, and dotted, drawn under the median so both stay
+# visible where the approximation sits on top of it (same style as asset pricing).
+# The blue variant keeps the capital/consumption color coding in shared panels.
+BASELINE_KW = dict(color="0.6", linestyle="dotted", linewidth=2.4, zorder=1.8)
+BLUE_BASELINE_KW = dict(
+    color="cornflowerblue", linestyle="dotted", linewidth=2.4, zorder=1.8
+)
+
 
 def bands(test_df, cols):
     q = test_df.groupby("t")[cols].quantile(QUANTILES).unstack()
@@ -33,7 +41,7 @@ def fan_panel(
 ):
     plt.plot(t, median, color=line_color, label=label)
     if benchmark is not None:
-        plt.plot(t, benchmark, "black", linestyle="dashed", label=bench_label)
+        plt.plot(t, benchmark, label=bench_label, **BASELINE_KW)
     plt.fill_between(
         t, fan_low, fan_high, label="10th--90th percentiles", **(fan_kw or FAN)
     )
@@ -121,8 +129,8 @@ def fig_kc_overview(test_df, train_T, path):
         return (band, line)
 
     ax = plt.subplot(121)
-    (bench_k,) = ax.plot(t, bar["k_baseline"].values, "black", linestyle="dashed")
-    (bench_c,) = ax.plot(t, bar["c_baseline"].values, "b", linestyle="dashed")
+    (bench_k,) = ax.plot(t, bar["k_baseline"].values, **BASELINE_KW)
+    (bench_c,) = ax.plot(t, bar["c_baseline"].values, **BLUE_BASELINE_KW)
     hk = series(ax, "k", "black", FAN)
     hc = series(ax, "c", "b", BLUE_FAN)
     ax.set_title(r"Capital and Consumption: $\hat{k}(t)$, $\hat{c}(t)$")
@@ -186,10 +194,8 @@ def fig_generalization(test_df, path):
         ax_k.plot(
             bench.index,
             bench.values,
-            color="black",
-            linestyle="dashed",
-            linewidth=0.9,
             label=r"$k(t)$",
+            **BASELINE_KW,
         )
     for j, k_train in enumerate(train_ics):
         ax_k.axhline(
@@ -218,10 +224,8 @@ def fig_generalization(test_df, path):
         ax_c.plot(
             bench.index,
             bench.values,
-            color="b",
-            linestyle="dashed",
-            linewidth=0.9,
             label=r"$c(t)$",
+            **BLUE_BASELINE_KW,
         )
     ax_c.set_xlabel(r"Time($t$)")
     ax_c.set_title("Consumption by initial condition")
