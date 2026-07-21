@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from flax import nnx, struct
 from jax.scipy.special import logit
 from jax.scipy.stats import norm
-from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, LevenbergMarquardt, MultiStart
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -165,7 +165,7 @@ graphdef, theta_init = nnx.split(
     HomotheticPolicyMLP(WIDTH, rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = ResidualArgs(graphdef=graphdef)
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta_init, args, p=P_TRUE, max_steps=N_STEPS, atol=1e-9)
 theta_star_0 = result.x  # fixed warm start for every posterior-draw solve
 policy_true = nnx.merge(graphdef, theta_star_0)
@@ -228,6 +228,7 @@ def logdensity_fn(u):
         args,
         p=p,
         max_steps=SOLVE_STEPS,
+        max_steps_is_success=False,
         atol=SOLVE_ATOL,
         multi_start=MultiStart(
             key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic
@@ -260,6 +261,7 @@ probe = solver.solve(
     args,
     p=to_params(PRIOR_MEAN_U),
     max_steps=SOLVE_STEPS,
+    max_steps_is_success=False,
     atol=SOLVE_ATOL,
     multi_start=MultiStart(key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic),
 )
@@ -344,6 +346,7 @@ def solve_at(u):
         args,
         p=to_params(u),
         max_steps=SOLVE_STEPS,
+        max_steps_is_success=False,
         atol=SOLVE_ATOL,
         multi_start=MultiStart(
             key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic

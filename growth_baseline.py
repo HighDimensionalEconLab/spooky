@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 from flax import struct
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 
 # Detrended economics (kappa = k/z) and the shooting-method reference solution shared across the
 # growth solvers. `p` exposes the structural scalars and is hashable by value to key the lru_cache.
@@ -54,7 +54,7 @@ def shooting_residual(interior, args, p):
     return euler_det(path[:-2], path[1:-1], path[2:], p)
 
 
-shooting_solver = UnderdeterminedLevenbergMarquardt(
+shooting_solver = LevenbergMarquardt(
     shooting_residual, init_damping=1e-3, geodesic_acceleration=False
 )
 

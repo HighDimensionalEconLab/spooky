@@ -13,10 +13,10 @@ import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
+    LevenbergMarquardt,
     LMSolveAction,
     LMStatus,
     MultiStart,
-    UnderdeterminedLevenbergMarquardt,
 )
 
 from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
@@ -669,10 +669,9 @@ def mv2020_rbc_discrete(
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
     # Levenberg-Marquardt solving linear sub-steps with the gram-form cholesky.
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
         has_aux=True,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,

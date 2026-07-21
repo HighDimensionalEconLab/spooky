@@ -15,7 +15,7 @@ import numpyro
 import numpyro.distributions as dist
 from flax import nnx, struct
 from jax.scipy.special import logit
-from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, LevenbergMarquardt, MultiStart
 from numpyro.diagnostics import effective_sample_size
 from numpyro.infer import MCMC, NUTS, init_to_value
 
@@ -171,7 +171,7 @@ graphdef, theta_init = nnx.split(
     HomotheticPolicyMLP(WIDTH, rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = ResidualArgs(graphdef=graphdef)
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta_init, args, p=P_TRUE, max_steps=N_STEPS, atol=1e-9)
 theta_star_0 = result.x  # fixed warm start for every posterior-draw solve
 policy_true = nnx.merge(graphdef, theta_star_0)
@@ -239,6 +239,7 @@ def model():
         args,
         p=p,
         max_steps=SOLVE_STEPS,
+        max_steps_is_success=False,
         atol=SOLVE_ATOL,
         multi_start=MultiStart(
             key=MULTISTART_KEY, num_starts=NUM_ATTEMPTS, draw=draw_ic

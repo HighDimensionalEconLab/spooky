@@ -14,9 +14,9 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
     DrawNNXModule,
+    LevenbergMarquardt,
     LMStatus,
     MultiStart,
-    UnderdeterminedLevenbergMarquardt,
 )
 
 from growth_baseline import fhat, shooting_baseline_df
@@ -332,9 +332,8 @@ def growth_sequential(
         t_0=jnp.zeros((), dtype=dtype),
     )
 
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,
@@ -356,6 +355,7 @@ def growth_sequential(
         args,
         p=p,
         max_steps=stop_set.max_steps,
+        max_steps_is_success=False,
         atol=atol,
         save_steps=record_snapshots,
         multi_start=MultiStart(

@@ -3,7 +3,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -109,7 +109,7 @@ def residual_fn(theta):
     return r / jnp.sqrt(r.size)
 
 
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta, max_steps=N_STEPS)
 policy = nnx.merge(graphdef, result.x)
 
