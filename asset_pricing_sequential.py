@@ -74,14 +74,24 @@ def make_train_t_grid(data_set, dtype):
 
 
 # Deterministic payoff path y(t).
+def linear_payoff_path(operand):
+    t, sp = operand
+    return sp.y_0 + sp.c * t
+
+
+def geometric_payoff_path(operand):
+    t, sp = operand
+    y_bar = -sp.c / sp.g
+    return y_bar + (1.0 + sp.g) ** t * (sp.y_0 - y_bar)
+
+
 def y(t, sp):
     t = jnp.asarray(t)
-    y_bar = -sp.c / sp.g
     return jax.lax.cond(
         jnp.abs(sp.g) < 1e-12,
-        lambda _: sp.y_0 + sp.c * t,
-        lambda _: y_bar + (1.0 + sp.g) ** t * (sp.y_0 - y_bar),
-        None,
+        linear_payoff_path,
+        geometric_payoff_path,
+        (t, sp),
     )
 
 

@@ -43,10 +43,6 @@ class StructuralParameters:
     def create(cls, dtype, **kwargs):
         return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
 
-    # Hashable by value to key the lru_cache'd shooting_baseline (auto __eq__ stays exact).
-    def __hash__(self):
-        return hash(tuple(float(getattr(self, f)) for f in self.__dataclass_fields__))
-
 
 @dataclass
 class DataSettings:
@@ -196,6 +192,7 @@ def euler_residual(state, policy, p):
 # Simulate the policy forward, vmapped over the leading axis: state0s (n, 2) ->
 # trajectories (n, T, 2) and terminal states (n, 2). policy, p and the horizon T are broadcast.
 @functools.partial(jax.vmap, in_axes=(0, None, None, None))
+@functools.partial(jax.jit, static_argnames=("T",))
 def simulate(state0, T, policy, p):
     def step(state, _):
         k_next = policy(state)

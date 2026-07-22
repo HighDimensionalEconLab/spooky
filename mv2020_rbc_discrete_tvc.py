@@ -510,8 +510,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
-# jit-friendly arguments for the residual calculations; exo/exo_tvc are resampled at
-# each epoch boundary via args.replace (treedef-stable, so nothing recompiles).
+# Residual data, including exogenous paths resampled at each epoch boundary.
 @struct.dataclass
 class ResidualArgs:
     graphdef: nnx.GraphDef
@@ -687,7 +686,6 @@ def mv2020_rbc_discrete_tvc(
     # Fixed policy architecture as a graphdef later for merge with theta.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Levenberg-Marquardt solving linear sub-steps with the gram-form cholesky.
     solver = LevenbergMarquardt(
         residual_fn,
         has_aux=True,

@@ -85,10 +85,6 @@ class StructuralParameters:
     def create(cls, dtype, **kwargs):
         return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
 
-    # Hashable by value to key the lru_cache'd shooting_baseline (auto __eq__ stays exact).
-    def __hash__(self):
-        return hash(tuple(float(getattr(self, f)) for f in self.__dataclass_fields__))
-
 
 @dataclass
 class DataSettings:
