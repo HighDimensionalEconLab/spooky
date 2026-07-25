@@ -33,7 +33,7 @@ import imageio_ffmpeg
 from IPython.display import HTML
 from flax import nnx
 from dataclasses import replace
-from nlls_gram import LevenbergMarquardt, LMSolveAction, LMStatus
+from nlls_gram import LevenbergMarquardt, LMAction, LMStatus
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -696,8 +696,8 @@ def epoch_callback(ctx):
 
     stop, status, cb_args, damping = jax.lax.cond(
         ctx.step % STEPS_PER_EPOCH == 0, next_epoch, mid_epoch, None)
-    return LMSolveAction(stop=stop, status=status, args=cb_args,
-                         lm_state=replace(ctx.lm_state, damping=damping))
+    return LMAction(stop=stop, status=status, args=cb_args,
+                    lm_state=replace(ctx.lm_state, damping=damping))
 
 result = solver.solve(theta, args, max_steps=MAX_EPOCHS * STEPS_PER_EPOCH,
                       callback=epoch_callback, save_steps=SAVE_VIDEO)

@@ -13,7 +13,7 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
     LevenbergMarquardt,
-    LMSolveAction,
+    LMAction,
     LMStatus,
     MultiStart,
 )
@@ -461,7 +461,7 @@ def epoch_callback(ctx):
     stop, status, cb_args, damping = jax.lax.cond(
         ctx.step % ctx.args.steps_per_epoch == 0, next_epoch, mid_epoch, ctx
     )
-    return LMSolveAction(
+    return LMAction(
         stop=stop,
         status=status,
         args=cb_args,
