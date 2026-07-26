@@ -16,8 +16,12 @@ def run(use_float64: bool = True, n_seeds: int = 1, verbose: bool = False):
         data_set=dict(num_test_trajectories=128),  # ensemble of stochastic paths
     )
     meta = dict(use_float64=use_float64, n_seeds=n_seeds)
-    # Float64 affords a tighter early-stop polish bar than the solver default 2e-8;
-    # float32 training MSE cannot reach this floor, so that path keeps the default.
+    # Float64 affords a tighter early-stop polish bar than the solver default 2e-8.
+    # float32 keeps the default -- not because it cannot reach 2e-9 (a GPU run
+    # settles at 8.8e-10, under it) but because the margin is thin enough that
+    # pinning the tighter bar would leave the float32 epoch count at the mercy
+    # of arithmetic noise. The discrete model is the one that genuinely cannot:
+    # it lands at 1.5e-10 against a 2e-11 float64 bar.
     stoch_stop = dict(train_loss_threshold=2e-9) if use_float64 else {}
 
     def go(name, **experiment):
