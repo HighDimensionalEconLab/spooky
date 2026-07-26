@@ -35,9 +35,6 @@ extend-exclude = ["notebooks/*.ipynb"]
 # transition-matrix data table (E501), so those rule groups are left off.
 select = ["E4", "E7", "E9", "F", "I"]
 
-[tool.uv.sources]
-nlls-gram = { path = "../nlls_gram", editable = true }
-
 [dependency-groups]
 dev = [
     "ruff>=0.15.17",
