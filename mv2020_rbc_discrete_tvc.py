@@ -574,7 +574,7 @@ def mv2020_rbc_discrete_tvc(
     # perfect-foresight limit). Otherwise use the supplied chain above.
     deterministic: bool = False,
     use_float64: bool = True,  # jax x64 flag (one setting per process)
-    matmul_highest: bool = False,  # force real float32 matmuls (no-op on CPU)
+    matmul_highest: bool = True,  # force real float32 matmuls (no-op on CPU)
     hc_set: PolicyMLPSettings = PolicyMLPSettings(),
     data_set: DataSettings = DataSettings(),
     stop_set: StoppingCriteria = StoppingCriteria(),
