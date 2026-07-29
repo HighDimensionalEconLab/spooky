@@ -35,7 +35,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 
 from growth_baseline import shooting_baseline_df
 from growth_sequential import StructuralParameters
@@ -136,7 +136,7 @@ def residual_fn(theta):
 ## Solve
 
 ```{python}
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta, max_steps=N_STEPS)
 c = nnx.merge(graphdef, result.x)
 print(f"final loss: {float(result.info.loss):.3e}")
