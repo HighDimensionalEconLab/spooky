@@ -33,12 +33,18 @@ echo "==> start: $(date)"
 echo "==> mv2020_rbc_discrete_tvc -> .results/"
 python -m replication.mv2020_rbc_discrete_tvc --use_float64 true
 
+# The sweep itself needs a GPU; the table only needs the sweep's parquets, so a
+# CPU machine with synced .results_float32/ bundles still regenerates the table
+# (and errors loudly on a partial matrix).
 if python -c "import jax; jax.devices('gpu')" >/dev/null 2>&1; then
-    echo "==> benign overparameterization (GPU, float32) -> .results_float32/"
+    echo "==> benign overparameterization sweep (GPU, float32) -> .results_float32/"
     python -m replication.mv2020_rbc_continuous_benign_overparameterization
     python -m replication.mv2020_rbc_continuous_benign_overparameterization_figures --output_dir .results_float32
+elif compgen -G ".results_float32/mv2020_rbc_continuous_benign_w*_results.parquet" > /dev/null; then
+    echo "==> no JAX GPU backend: benign table from cached sweep parquets -> .results_float32/"
+    python -m replication.mv2020_rbc_continuous_benign_overparameterization_figures --output_dir .results_float32
 else
-    echo "==> no JAX GPU backend: SKIPPING the benign-overparameterization sweep"
+    echo "==> no JAX GPU backend and no cached sweep output: SKIPPING benign overparameterization"
     echo "    (run this script on a GPU machine to generate it)"
 fi
 
