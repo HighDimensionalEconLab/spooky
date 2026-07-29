@@ -325,7 +325,7 @@ def max_log_tvcs(T, final, policy, p):
         final, jax.vmap(policy)(final), p
     )
     discounted_lam = T * jnp.log(p.beta) + jnp.log(jnp.maximum(alloc.lam, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
