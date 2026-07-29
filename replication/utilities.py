@@ -118,6 +118,11 @@ def write_summary(output_dir, prefix):
         ):
             continue
         d = json.loads(jf.read_text())
+        # Only this prefix's own experiments: a variant model sharing the prefix as a
+        # stem (e.g. mv2020_rbc_discrete_tvc_*) reuses experiment names and would
+        # silently overwrite entries here.
+        if jf.name != f"{prefix}_{d['experiment']}.json":
+            continue
         summary[d["experiment"]] = d
     (out / f"{prefix}_summary.json").write_text(json.dumps(summary, indent=2))
 
