@@ -4,8 +4,7 @@ Builds everything from the cached `.results/` output of
 `replication.mv2020_rbc_continuous_deep_parameters_robustness` (no training):
 one stochastic sanity figure per calibration
 (`mv2020_rbc_continuous_robust_<name>.pdf`) and the results table in LaTeX
-(`mv2020_rbc_continuous_robustness_table.tex`). The table
-matches `mv2020_continuous_robustness_results.md`: k_ss first, endpoint
+(`mv2020_rbc_continuous_robustness_table.tex`): k_ss first, endpoint
 (T = 49) means and standard deviations across the test trajectories, mean
 absolute Euler residuals over all test periods, and the exact discounted TVC
 products as conservative powers-of-ten upper bounds (values are stored as

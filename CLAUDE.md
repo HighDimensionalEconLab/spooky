@@ -23,8 +23,9 @@ or may not exist for a particular driver:
   needs into `.results/` (parquet dataframes + JSON). Run as a module:
   `uv run python -m replication.<driver>`.
 - `replication/<driver>_figures.py` — builds the paper figures from `.results/`.
-- `generate_all_results.sh` / `.ps1` — runs every driver, then every figure script,
-  then `replication/collect_json.py` end to end (~8 min cold / ~5 min cache-warm on a
+- `generate_all_results.sh` / `.ps1` — runs every driver (including the mv2020
+  continuous deep-parameter robustness sweep), then every figure script, then
+  `replication/collect_json.py` end to end (~10 min cold / ~7 min cache-warm on a
   fast desktop;
   `--float32` → `.results_float32/`). The collect step writes
   `.results/all_results.json` — the authoritative source for every number embedded in
