@@ -1,6 +1,6 @@
 # Median summary table for the benign-overparameterization matrix: one row per
-# (width, depth) experiment found in output_dir (missing experiments are skipped, so
-# a partially run matrix still tabulates). Prints the table, writes it as CSV, and
+# (width, depth) experiment; a missing bundle is an error (generate the full matrix
+# with the companion sweep module first). Prints the table, writes it as CSV, and
 # writes the LaTeX table (mv2020_rbc_continuous_benign_overparameterization_table.tex)
 # in the robustness-table style: Euler and TVC entries as mantissa x 10^exp, the TVCs
 # as the discounted products exp(median log residual). Run as a module after the
@@ -38,7 +38,11 @@ def figures(output_dir: str = ".results_float32"):
             stem = f"mv2020_rbc_continuous_benign_w{width}_d{depth}"
             results_path = out / f"{stem}_results.parquet"
             if not results_path.exists():
-                continue
+                raise FileNotFoundError(
+                    f"{results_path} missing -- run "
+                    "replication.mv2020_rbc_continuous_benign_overparameterization "
+                    "(GPU) to generate the full matrix first"
+                )
             df = pd.read_parquet(results_path)
             test_df = pd.read_parquet(out / f"{stem}_test_df.parquet")
             hp = json.loads((out / f"{stem}_hyperparameters.json").read_text())

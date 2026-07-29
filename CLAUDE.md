@@ -31,6 +31,10 @@ or may not exist for a particular driver:
   `.results/all_results.json` — the authoritative source for every number embedded in
   the paper: any number that appears in the paper must come from that file; add it to
   `collect_json.py` (selection and rounding happen there), never compute it downstream.
+- `generate_extra_results.sh` — non-core experiments outside the paper/appendix: the
+  `mv2020_rbc_discrete_tvc` variant (float64) and the benign-overparameterization
+  sweep + table (float32; runs only when a JAX GPU backend is present, skipped
+  otherwise).
 - `notebooks/<driver>.qmd` — source for `notebooks/<driver>.ipynb`.
 - `notebooks/<driver>_annotated.qmd` — self-contained, pedagogical version that inlines
   the model, hypothesis class, and optimizer next to the math.

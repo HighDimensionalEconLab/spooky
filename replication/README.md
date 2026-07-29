@@ -14,6 +14,10 @@ asset-pricing-sequential, growth-sequential, growth-recursive, and mv2020 open-e
   ten-calibration robustness sweep for the continuous model (same CLI pattern);
   writes the `mv2020_rbc_continuous_robust_<name>_*` bundles, the summary JSON,
   and the LaTeX table `mv2020_rbc_continuous_robustness_table.tex`.
+- `mv2020_rbc_discrete_tvc.py` and
+  `mv2020_rbc_continuous_benign_overparameterization.py` / `..._figures.py` —
+  non-core extras (not in the paper or `all_results.json`), orchestrated by
+  `../generate_extra_results.sh`; the benign sweep is float32 and GPU-sized.
 - `collect_json.py` — collects every number embedded in the paper into
   `all_results.json` (`--output_dir`); runs last.
 - `utilities.py` — shared ensemble / IO / plotting helpers.
