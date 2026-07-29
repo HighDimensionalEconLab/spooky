@@ -1,0 +1,239 @@
+---
+title: Growth Sequential — Approximating Consumption
+---
+
+This notebook is the deliberate counter-example discussed in the Supplementary
+Material ("Approximating state and co-state variables, not jump variables"). The
+baseline [`growth_sequential.py`](../growth_sequential.py) solver approximates
+**capital** $k_\theta(t)$ and reads consumption off the resource constraint. Here
+we flip it: the network approximates the **jump variable** $c_\theta(t)$, and
+capital is obtained by forward-iterating feasibility from $k_0$,
+
+$$k(0) = k_0, \qquad k(t+1) = k(t)^\alpha + (1-\delta)\,k(t) - c_\theta(t).$$
+
+Only the Euler equation is collocated; the consumption *level* is left free (there
+is no initial condition on $c$). That free level is exactly the multiplicity the
+transversality condition would resolve. Because the transversality-violating
+consumption path converges to $0$ — so its slope is systematically small — the
+inductive bias toward flat functions does **not** rule it out. We expect a bad
+solution: capital drifts toward the max-output level and consumption collapses,
+even though the Euler residual is driven to numerical zero. This is not part of
+the replication pipeline — it is exploratory.
+
+## Setup
+
+```{python}
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent))  # repo-root solver modules live one level up.
+
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from flax import nnx
+from nlls_gram import UnderdeterminedLevenbergMarquardt
+
+from growth_baseline import shooting_baseline_df
+from growth_sequential import StructuralParameters
+
+jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
+```
+
+Model primitives and grids (same calibration as the baseline solver).
+
+```{python}
+beta = 0.9         # discount factor
+alpha = 1.0 / 3.0  # capital share in f(k) = k^alpha
+delta = 0.1        # depreciation rate
+sigma = 1.0        # CRRA curvature (sigma = 1 -> log utility)
+k_0 = 0.4          # initial capital
+
+WIDTH = 32
+SEED = 0
+TRAIN_T_MAX = 29   # collocate the Euler equation on t = 0, 1, ..., 29
+TEST_T = 50        # evaluate (and extrapolate) out to t = 50
+N_STEPS = 250      # Levenberg-Marquardt iterations
+
+t_train = jnp.arange(0, TRAIN_T_MAX + 1, dtype=jnp.float64)
+t_test = jnp.arange(0, TEST_T + 1, dtype=jnp.float64)
+
+# Closed-form steady state: beta (1 - delta + alpha k_ss^(alpha-1)) = 1.
+k_ss = (alpha / (1.0 / beta - (1.0 - delta))) ** (1.0 / (1.0 - alpha))
+c_ss = k_ss**alpha - delta * k_ss
+k_max = delta ** (1.0 / (alpha - 1.0))  # max-output level, f'(k) = delta
+pd.Series({"k_ss": float(k_ss), "c_ss": float(c_ss), "k_max": float(k_max)})
+```
+
+## The consumption network
+
+The network outputs the jump variable $c_\theta(t)$, positive by construction and
+scaled by $c_{ss}$.
+
+```{python}
+# Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
+def unit_softplus(raw):
+    return jax.nn.softplus(2.0 * jnp.log(2.0) * raw) / jnp.log(2.0)
+
+
+class ConsumptionMLP(nnx.Module):
+    def __init__(self, scale, *, rngs: nnx.Rngs):
+        self.scale = scale
+        self.l1 = nnx.Linear(1, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l2 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.l3 = nnx.Linear(WIDTH, WIDTH, param_dtype=jnp.float64, rngs=rngs)
+        self.head = nnx.Linear(
+            WIDTH, 1,
+            kernel_init=nnx.initializers.normal(1e-3),
+            param_dtype=jnp.float64, rngs=rngs,
+        )
+
+    def __call__(self, t):
+        h = jnp.atleast_1d(t)
+        h = jnp.tanh(self.l1(h))
+        h = jnp.tanh(self.l2(h))
+        h = jnp.tanh(self.l3(h))
+        return self.scale * unit_softplus(self.head(h)[0])
+
+
+c_net = ConsumptionMLP(c_ss, rngs=nnx.Rngs(SEED))
+graphdef, theta = nnx.split(c_net, nnx.Param)
+```
+
+Capital is **not** approximated: it is the forward iteration of feasibility from
+$k_0$. The residual is the log-form Euler equation on the training grid, with the
+only anchor being $k(0) = k_0$ (built into `capital_path`).
+
+```{python}
+def capital_path(c, n):
+    # Returns k(0), ..., k(n) by iterating k(t+1) = f(k(t)) - c_theta(t) from k_0.
+    # Capital is floored so k^alpha stays finite if the optimizer transiently
+    # overspends; the floor is inactive at any sensible solution.
+    c_drive = jax.vmap(c)(jnp.arange(0, n, dtype=jnp.float64))
+
+    def step(k_t, c_t):
+        k_next = jnp.maximum(k_t**alpha + (1.0 - delta) * k_t - c_t, 1e-8)
+        return k_next, k_next
+
+    _, k_next_seq = jax.lax.scan(step, jnp.asarray(k_0, dtype=jnp.float64), c_drive)
+    return jnp.concatenate([jnp.asarray([k_0], dtype=jnp.float64), k_next_seq])
+
+
+def residual_fn(theta):
+    c = nnx.merge(graphdef, theta)
+    n = TRAIN_T_MAX + 1
+    k_path = capital_path(c, n)                                    # k(0), ..., k(n)
+    c_vals = jax.vmap(c)(jnp.arange(0, n + 1, dtype=jnp.float64))  # c(0), ..., c(n)
+    mpk = alpha * k_path[1:] ** (alpha - 1.0)                      # f'(k(1)), ..., f'(k(n))
+    euler = sigma * jnp.log(c_vals[1:] / c_vals[:-1]) - jnp.log(beta * (1.0 - delta + mpk))
+    return euler / jnp.sqrt(euler.size)
+```
+
+## Solve
+
+```{python}
+solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+result = solver.solve(theta, max_steps=N_STEPS)
+c = nnx.merge(graphdef, result.x)
+print(f"final loss: {float(result.info.loss):.3e}")
+```
+
+## Diagnostics
+
+The Euler residual is driven to numerical zero, yet the solution is wrong: capital
+settles near the max-output level $k_{\max}$ instead of $k_{ss}$, consumption
+collapses toward $0$, and the log-transversality term **grows** instead of
+diverging to $-\infty$.
+
+```{python}
+@functools.partial(jax.jit, static_argnums=(1,))
+def euler_abs_mean(theta, n):
+    cc = nnx.merge(graphdef, theta)
+    k_path = capital_path(cc, n)
+    c_vals = jax.vmap(cc)(jnp.arange(0, n + 1, dtype=jnp.float64))
+    mpk = alpha * k_path[1:] ** (alpha - 1.0)
+    euler = sigma * jnp.log(c_vals[1:] / c_vals[:-1]) - jnp.log(beta * (1.0 - delta + mpk))
+    return jnp.abs(euler).mean()
+
+
+N_LONG = 200
+k_long = capital_path(c, N_LONG + 1)                                  # k(0), ..., k(201)
+c_long = jax.vmap(c)(jnp.arange(0, N_LONG + 2, dtype=jnp.float64))    # c(0), ..., c(201)
+# Log-TVC at t = 200: 200 log beta - sigma log c(200) + log k(201); well-behaved: -> -inf.
+log_tvc = N_LONG * jnp.log(beta) - sigma * jnp.log(c_long[N_LONG]) + jnp.log(k_long[N_LONG + 1])
+
+pd.Series({
+    "mean_abs_euler_train": float(euler_abs_mean(result.x, TRAIN_T_MAX + 1)),
+    "mean_abs_euler_test": float(euler_abs_mean(result.x, TEST_T + 1)),
+    "log_tvc_t200": float(log_tvc),
+    "settled_k_t50": float(k_long[TEST_T]),
+    "k_ss": float(k_ss),
+    "k_max": float(k_max),
+    "c_0": float(c_long[0]),
+    "c_t50": float(c_long[TEST_T]),
+    "c_ss": float(c_ss),
+}).to_frame("value")
+```
+
+## Comparison with the benchmark
+
+The optimal, transversality-satisfying path from the same shooting solver the paper
+uses ($g = 0$, so $\kappa = k$), plotted against the approximate-consumption
+solution. Same 2×2 layout as the capital notebook: capital and consumption on the
+top row (baseline dashed, learned solid), relative errors on the bottom; the dotted
+vertical line marks the training horizon.
+
+```{python}
+p = StructuralParameters.create(
+    jnp.float64, alpha=alpha, beta=beta, delta=delta, g=0.0, sigma=sigma,
+    z_0=1.0, k_0=k_0, a=1.0, b1=1.0, b2=0.0, kappa_thr=float("inf"),
+)
+bench, _ = shooting_baseline_df([k_0], [float(k_ss)], 1.0, p, TEST_T + 1, True)
+
+k_hat = np.asarray(capital_path(c, TEST_T + 1)[: TEST_T + 1])
+c_hat = np.asarray(jax.vmap(c)(t_test))
+test_df = pd.DataFrame({
+    "t": np.asarray(t_test),
+    "k": k_hat,
+    "c": c_hat,
+    "k_baseline": bench["k"].to_numpy(),
+    "c_baseline": bench["c"].to_numpy(),
+})
+test_df["k_rel_error"] = (test_df["k"] - test_df["k_baseline"]) / test_df["k_baseline"]
+test_df["c_rel_error"] = (test_df["c"] - test_df["c_baseline"]) / test_df["c_baseline"]
+```
+
+```{python}
+def plot_run(test_df, train_T, title):
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+    ax_k, ax_c, ax_ke, ax_ce = axes.ravel()
+    ax_k.plot(test_df["t"], test_df["k_baseline"], "k--", label=r"$\bar{k}(t)$ baseline")
+    ax_k.plot(test_df["t"], test_df["k"], "C0", label=r"$\hat{k}(t)$ approximating $c$")
+    ax_k.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
+    ax_k.set(xlabel="t", ylabel="capital", title="capital")
+    ax_k.legend(fontsize=8)
+    ax_c.plot(test_df["t"], test_df["c_baseline"], "k--", label=r"$\bar{c}(t)$ baseline")
+    ax_c.plot(test_df["t"], test_df["c"], "C0", label=r"$\hat{c}(t)$ approximating $c$")
+    ax_c.axvline(train_T, color="0.3", linestyle=":")
+    ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
+    ax_c.legend(fontsize=8)
+    ax_ke.plot(test_df["t"], test_df["k_rel_error"], "C0")
+    ax_ke.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+    ax_ke.axvline(train_T, color="0.3", linestyle=":")
+    ax_ke.set(xlabel="t", ylabel="relative capital error", title="relative capital error")
+    ax_ce.plot(test_df["t"], test_df["c_rel_error"], "C0")
+    ax_ce.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
+    ax_ce.axvline(train_T, color="0.3", linestyle=":")
+    ax_ce.set(xlabel="t", ylabel="relative consumption error", title="relative consumption error")
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+plot_run(test_df, TRAIN_T_MAX, "Approximating consumption (fails transversality)")
+plt.show()
+```
