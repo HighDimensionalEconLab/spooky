@@ -324,15 +324,15 @@ def simulate(state0, exo_next, policy, p):
 def max_log_tvcs(T, final, policy, p):
     policy_T = jax.vmap(policy)(final)
     q_T, lam_T = policy_T[:, 0], policy_T[:, 1]
-    k_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
+    x_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
         final, policy_T, p
-    ).x_next[:, 0]
+    ).x_next
     discounted_lam = T * jnp.log(p.beta) + jnp.log(jnp.maximum(lam_T, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(q_T, 1e-6))
-        + jnp.log(jnp.maximum(jnp.abs(k_next), 1e-30))
+        + jnp.log(jnp.maximum(jnp.abs(x_next[:, 0]), 1e-30))
     )
     return (
         jnp.max(log_b),

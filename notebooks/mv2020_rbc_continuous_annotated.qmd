@@ -194,7 +194,7 @@ Two features make this model distinctive. First, $\beta\bar R = 1$ by calibratio
 the bond Euler collapses to $\lambda = \mathbb{E}[\lambda']$ — the marginal utility of
 wealth is a martingale, the bond has a **unit root**, and net foreign assets are
 **history-dependent** (there is no deterministic steady-state $b$). The transversality
-condition $\beta^T \lambda_T |b_T| \to 0$ is what selects the non-explosive saddle path;
+condition $\beta^T \lambda_T |b_{T+1}| \to 0$ is what selects the non-explosive saddle path;
 without it the unit root admits bubble solutions. Parameterizing the policy in
 $(k',b')$ gives a useful inductive bias: the near-flat initialization $b'=b$ is
 the zero-drift bond plan and, under $\beta\bar R=1$, also the saddle-path slope.
@@ -651,7 +651,7 @@ solver = LevenbergMarquardt(
 
 Two no-bubble diagnostics for the final report: the discounted bond and capital
 transversality residuals in logs, max over the batch of final states. Transversality
-drives $\beta^T \lambda_T |b_T| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$,
+drives $\beta^T \lambda_T |b_{T+1}| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$,
 i.e. these terms to $-\infty$, so a converged solution sits well below zero. The
 terminal $\lambda_T$ and $q_T$ are read from the allocation at the final states.
 
@@ -661,7 +661,7 @@ def max_log_tvcs(T, final, policy):
         final, jax.vmap(policy)(final)
     )
     discounted_lam = T * jnp.log(beta) + jnp.log(jnp.maximum(alloc.lam, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
