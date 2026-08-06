@@ -28,7 +28,7 @@ from replication.utilities import enable_compilation_cache, ensemble, save_exper
 
 enable_compilation_cache()
 
-BASE_VOLS = dict(sigma_A=0.0134, sigma_R=0.0194, sigma_p=0.0345)
+BASE_VOLS = dict(sigma_A=0.0134, sigma_R=0.0196, sigma_p=0.0335)
 
 # The ten calibrations. Patient/impatient move the ergodic location along the
 # beta*R_bar = 1 manifold; the vol, persistence, and adjustment-cost sets move the
