@@ -45,18 +45,18 @@ ROWS = {
     ),
     "high_vol": (
         "Higher shock volatility",
-        r"$\sigma_A,\sigma_R,\sigma_p = 0.0201, 0.0291, 0.0518$"
-        r" (base $0.0134, 0.0194, 0.0345$)",
+        r"$\sigma_A,\sigma_R,\sigma_p = 0.0201, 0.0294, 0.0502$"
+        r" (base $0.0134, 0.0196, 0.0335$)",
     ),
     "low_vol": (
         "Lower shock volatility",
-        r"$\sigma_A,\sigma_R,\sigma_p = 0.0067, 0.0097, 0.0173$"
-        r" (base $0.0134, 0.0194, 0.0345$)",
+        r"$\sigma_A,\sigma_R,\sigma_p = 0.0067, 0.0098, 0.0167$"
+        r" (base $0.0134, 0.0196, 0.0335$)",
     ),
     "persistent": (
         "Higher shock persistences",
         r"$\rho_A,\rho_R,\rho_p = 0.75, 0.75, 0.85$"
-        r" (base $0.572, 0.537, 0.737$)",
+        r" (base $0.537, 0.572, 0.737$)",
     ),
     "high_risk_aversion": (
         "Higher risk aversion",
