@@ -270,7 +270,7 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
             (bench,) = ax.plot(t, benchmark, **BASELINE_KW)
             handles.append(bench)
             names.append(bench_label)
-        for qi, color, name in zip((q1, q2), colors, ("Grid 1", "Grid 2")):
+        for qi, color, name in zip((q1, q2), colors, ("Set 1", "Set 2")):
             (line,) = ax.plot(t, qi[col][0.5], color=color)
             band = ax.fill_between(
                 t, qi[col][0.1], qi[col][0.9], facecolor=color, alpha=0.35
