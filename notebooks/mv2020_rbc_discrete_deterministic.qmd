@@ -112,7 +112,7 @@ $\lambda$ satisfies the bond Euler equation, so the bond level carries a unit
 root and the long-run bond position is history-dependent: different $b_0$ settle
 on permanently different levels rather than reverting to a common steady state.
 The Euler equations alone leave a one-parameter family of solutions, and the
-transversality condition $\beta^T \lambda_T |b_T| \to 0$ picks out the saddle
+transversality condition $\beta^T \lambda_T |b_{T+1}| \to 0$ picks out the saddle
 path. We parameterize the policy in $(k_{t+1}, b_{t+1})$ precisely because this
 gives a useful inductive bias: the near-flat initialization $b_{t+1}=b_t$ puts
 the network at the zero-drift (annuity) bond plan, which is also the saddle-path
@@ -123,7 +123,7 @@ criteria; they are computed ex post on longer paths and reported as max-in-log
 residuals,
 
 $$
-\texttt{log\_b\_tvc} = T \log \beta + \log \lambda_T + \log |b_T|, \qquad
+\texttt{log\_b\_tvc} = T \log \beta + \log \lambda_T + \log |b_{T+1}|, \qquad
 \texttt{log\_k\_tvc} = T \log \beta + \log \lambda_T + \log q_T + \log k_{T+1},
 $$
 

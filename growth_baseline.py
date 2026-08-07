@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 from flax import struct
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 
-# Detrended economics (kappa = k/z) and the shooting-method reference solution shared across the
-# growth solvers. `p` exposes the structural scalars and is hashable by value to key the lru_cache.
+# Detrended economics (kappa = k/z) and the shooting-method reference solution.
 
 
 # Detrended production fhat(kappa) = a max(kappa^alpha, b1 kappa^alpha - b2).
@@ -54,23 +54,29 @@ def shooting_residual(interior, args, p):
     return euler_det(path[:-2], path[1:-1], path[2:], p)
 
 
-shooting_solver = UnderdeterminedLevenbergMarquardt(
+# Machine-noise Euler sum-of-squares at which the shooting benchmark stops; cited by
+# the paper (via collect_json), so it lives here as a named constant.
+SHOOTING_EULER_SSQ = 1e-22
+
+shooting_solver = LevenbergMarquardt(
     shooting_residual, init_damping=1e-3, geodesic_acceleration=False
 )
 
 
-# Detrended-kappa shooting baseline: solve the deterministic Euler two-point problem from kappa_0 to
-# kappa_ss, returning the path (n+1 points) and its final loss. lru_cached on p so ICs reuse solves.
+# Detrended-kappa shooting path from kappa_0 to kappa_ss, with n+1 points.
 @functools.lru_cache(maxsize=None)
-def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
+def shooting_baseline(p_host, kappa_0, kappa_ss, n, use_float64):
     dtype = jnp.float64 if use_float64 else jnp.float32
+    p = jax.tree.map(lambda value: jnp.asarray(value, dtype=dtype), p_host)
     args = ShootingArgs(
         kappa_0=jnp.array([kappa_0], dtype=dtype),
         kappa_ss=jnp.array([kappa_ss], dtype=dtype),
     )
     x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    # atol = sqrt(1e-22): stop at a machine-noise Euler SSQ on the path.
-    result = shooting_solver.solve(x, args, p=p, max_steps=400, atol=1e-11)
+    # atol = sqrt(SHOOTING_EULER_SSQ): stop at a machine-noise Euler SSQ on the path.
+    result = shooting_solver.solve(
+        x, args, p=p, max_steps=400, atol=math.sqrt(SHOOTING_EULER_SSQ)
+    )
     path = jnp.concatenate([args.kappa_0, result.x, args.kappa_ss])
     return np.asarray(path), float(result.info.loss)
 
@@ -80,10 +86,11 @@ def shooting_baseline(p, kappa_0, kappa_ss, n, use_float64):
 # returns the worst-case shooting loss across the ICs.
 def shooting_baseline_df(kappa_0s, targets, z_0, p, n, use_float64):
     g = float(p.g)
+    p_host = jax.tree.map(float, p)
     pieces, losses = [], []
     for trajectory, (kappa_0, kappa_ss) in enumerate(zip(kappa_0s, targets)):
         kappa_path, loss = shooting_baseline(
-            p, float(kappa_0), float(kappa_ss), n, use_float64
+            p_host, float(kappa_0), float(kappa_ss), n, use_float64
         )
         kappa = kappa_path[:-1]
         kappa_next = kappa_path[1:]

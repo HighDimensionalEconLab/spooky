@@ -12,10 +12,10 @@ import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
-    LMSolveAction,
+    LevenbergMarquardt,
+    LMAction,
     LMStatus,
     MultiStart,
-    UnderdeterminedLevenbergMarquardt,
 )
 
 from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
@@ -148,6 +148,7 @@ class PolicyMLPSettings:
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
     b_scale: float | None = None  # None -> output y_0 at the IC
+    head_init_scale: float = 1e-3  # sd of the near-zero head kernel init
     exo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)  # inverse AR(1) ergodic sd
 
 
@@ -184,7 +185,7 @@ class PolicyMLP(nnx.Module):
         self.head = nnx.Linear(
             settings.mlp_width,
             2,
-            kernel_init=nnx.initializers.normal(1e-3),
+            kernel_init=nnx.initializers.normal(settings.head_init_scale),
             dtype=dtype,
             param_dtype=dtype,
             rngs=rngs,
@@ -307,6 +308,7 @@ def euler_residuals(state, policy, p):
 
 
 # Sampled exogenous AR(1) trajectories z' = rho*z + eps; returns (n_traj, T+1, n_exo).
+@functools.partial(jax.jit, static_argnames=("T",))
 def simulate_exo(key, exo_0, rho, chol, T):
     eps = jax.random.normal(key, (T,) + exo_0.shape) @ chol.T
 
@@ -320,6 +322,7 @@ def simulate_exo(key, exo_0, rho, chol, T):
 
 # Differentiable simulation of the policy along pre-drawn exo paths; returns the visited
 # states (n_traj, T, 5) and the terminal states (n_traj, 5).
+@jax.jit
 @functools.partial(jax.vmap, in_axes=(0, 0, None, None))
 def simulate(state0, exo_next, policy, p):
     def step(state, exo_n):
@@ -338,7 +341,7 @@ def max_log_tvcs(T, final, policy, p):
         final, jax.vmap(policy)(final), p
     )
     discounted_lam = T * jnp.log(p.beta) + jnp.log(jnp.maximum(alloc.lam, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
@@ -387,6 +390,17 @@ class ResidualArgs:
     exo: jax.Array
     key: jax.Array
     epoch: jax.Array
+    rho_for_draw: jax.Array
+    shock_cholesky_matrix: jax.Array
+    train_loss_threshold: jax.Array
+    test_euler_threshold: jax.Array
+    init_damping: jax.Array
+    hc_set: PolicyMLPSettings = struct.field(pytree_node=False)
+    steps_per_epoch: int = struct.field(pytree_node=False)
+    num_test_trajectories: int = struct.field(pytree_node=False)
+    train_T: int = struct.field(pytree_node=False)
+    test_T: int = struct.field(pytree_node=False)
+    tvc_T: int = struct.field(pytree_node=False)
 
 
 # Euler rows for a simulation fixing sampled args.exo. Differentiable wrt theta.
@@ -396,6 +410,103 @@ def residual_fn(theta, args, p):
     euler_b, euler_k, alloc = euler_residuals(traj.reshape(-1, 5), policy, p)
     euler = jnp.concatenate([euler_b, euler_k])
     return euler / jnp.sqrt(euler.size), (traj, alloc, euler_b, euler_k)
+
+
+# Euler and TVC diagnostics on fresh simulations.
+@jax.jit
+def trajectory_metrics(state_0, euler_exo, tvc_exo, policy, p):
+    traj, _ = simulate(state_0, euler_exo[:, 1:], policy, p)
+    euler_b, euler_k, _ = euler_residuals(traj.reshape(-1, 5), policy, p)
+    r = jnp.concatenate([euler_b, euler_k])
+    T = tvc_exo.shape[1] - 1
+    _, final = simulate(state_0, tvc_exo[:, 1:], policy, p)
+    log_b, log_k = max_log_tvcs(T, final, policy, p)
+    return {
+        "euler_mse": jnp.mean(r**2),
+        "euler_mean_abs": jnp.mean(jnp.abs(r)),
+        "log_b_tvc": log_b,
+        "log_k_tvc": log_k,
+    }
+
+
+# Solver-inert callback data is carried by ResidualArgs.
+def next_epoch(ctx):
+    key, draw = jax.random.split(ctx.args.key)
+    fresh = ctx.args.replace(
+        exo=simulate_exo(
+            draw,
+            ctx.args.state_0[:, 2:],
+            ctx.args.rho_for_draw,
+            ctx.args.shock_cholesky_matrix,
+            ctx.args.train_T,
+        ),
+        key=key,
+        epoch=ctx.args.epoch + 1,
+    )
+    r = residual_fn(ctx.x, fresh, ctx.p)[0]
+    stop = jnp.sum(r * r) < ctx.args.train_loss_threshold
+    status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
+    return stop, status, fresh, ctx.args.init_damping
+
+
+def mid_epoch(ctx):
+    return (
+        jnp.asarray(False),
+        jnp.asarray(LMStatus.RUNNING),
+        ctx.args,
+        ctx.lm_state.damping,
+    )
+
+
+def epoch_callback(ctx):
+    stop, status, cb_args, damping = jax.lax.cond(
+        ctx.step % ctx.args.steps_per_epoch == 0, next_epoch, mid_epoch, ctx
+    )
+    return LMAction(
+        stop=stop,
+        status=status,
+        args=cb_args,
+        lm_state=replace(ctx.lm_state, damping=damping),
+    )
+
+
+def draw_ic(key, _, args_old):
+    hc_key, exo_key, loop_key = jax.random.split(key, 3)
+    _, theta = nnx.split(
+        PolicyMLP(
+            args_old.hc_set,
+            dtype=args_old.state_0.dtype,
+            rngs=nnx.Rngs(hc_key),
+        ),
+        nnx.Param,
+    )
+    return theta, args_old.replace(
+        exo=simulate_exo(
+            exo_key,
+            args_old.state_0[:, 2:],
+            args_old.rho_for_draw,
+            args_old.shock_cholesky_matrix,
+            args_old.train_T,
+        ),
+        key=loop_key,
+        epoch=jnp.asarray(0, dtype=jnp.int32),
+    )
+
+
+def accept_euler(key, result):
+    test_key, tvc_key = jax.random.split(key)
+    args, p = result.args, result.p
+    policy = nnx.merge(args.graphdef, result.x)
+    state_0_test = repeat_initial(args.state_0[0], args.num_test_trajectories)
+    exo_0_test = repeat_initial(p.exo_0, args.num_test_trajectories)
+    test_exo = simulate_exo(
+        test_key, exo_0_test, p.rho, args.shock_cholesky_matrix, args.test_T
+    )
+    tvc_exo = simulate_exo(
+        tvc_key, exo_0_test, p.rho, args.shock_cholesky_matrix, args.tvc_T
+    )
+    metrics = trajectory_metrics(state_0_test, test_exo, tvc_exo, policy, p)
+    return metrics["euler_mean_abs"] < args.test_euler_threshold
 
 
 def mv2020_rbc_continuous(
@@ -417,12 +528,12 @@ def mv2020_rbc_continuous(
     p_bar: float = 1.028,
     R_bar: float = 1.0 / 0.92,
     # AR(1) shock process for (A, R, p) in log-deviations; defaults from Mendoza AER 2010.
-    rho_A: float = 0.572,
-    rho_R: float = 0.537,
+    rho_A: float = 0.537,
+    rho_R: float = 0.572,
     rho_p: float = 0.737,
     sigma_A: float = 0.0134,
-    sigma_R: float = 0.0194,
-    sigma_p: float = 0.0345,
+    sigma_R: float = 0.0196,
+    sigma_p: float = 0.0335,
     corr_AR: float = -0.67,
     corr_Ap: float = 0.0,
     corr_Rp: float = 0.0,
@@ -533,74 +644,15 @@ def mv2020_rbc_continuous(
     # Fixed policy architecture as a graphdef later for merge with theta.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Levenberg-Marquardt solving linear sub-steps with the gram-form cholesky.
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
         has_aux=True,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,
         geodesic_acceleration=opt_set.geodesic_acceleration,
         geodesic_acceptance_ratio=opt_set.geodesic_acceptance_ratio,
     )
-
-    # Euler and TVC diagnostics on fresh simulations; returns device scalars.
-    @jax.jit
-    def trajectory_metrics(state_0, euler_exo, tvc_exo, policy, p):
-        traj, _ = simulate(state_0, euler_exo[:, 1:], policy, p)
-        euler_b, euler_k, _ = euler_residuals(traj.reshape(-1, 5), policy, p)
-        r = jnp.concatenate([euler_b, euler_k])
-        T = tvc_exo.shape[1] - 1
-        _, final = simulate(state_0, tvc_exo[:, 1:], policy, p)
-        log_b, log_k = max_log_tvcs(T, final, policy, p)
-        return {
-            "euler_mse": jnp.mean(r**2),
-            "euler_mean_abs": jnp.mean(jnp.abs(r)),
-            "log_b_tvc": log_b,
-            "log_k_tvc": log_k,
-        }
-
-    # At each epoch boundary: resample the data lifetime, reset the damping, and
-    # early-stop on the fresh lifetime's loss (an out-of-sample check).
-    def epoch_callback(ctx):
-        def next_epoch(_):
-            key, draw = jax.random.split(ctx.args.key)
-            fresh = ctx.args.replace(
-                exo=simulate_exo(
-                    draw, exo_0_train, ctx.p.rho, L_shock, data_set.train_T
-                ),
-                key=key,
-                epoch=ctx.args.epoch + 1,
-            )
-            r = residual_fn(ctx.x, fresh, ctx.p)[0]
-            stop = jnp.sum(r * r) < stop_set.train_loss_threshold
-            status = jnp.where(stop, LMStatus.CONVERGED, LMStatus.RUNNING)
-            return (
-                stop,
-                status,
-                fresh,
-                jnp.asarray(opt_set.init_damping, dtype),
-            )
-
-        def mid_epoch(_):
-            # RUNNING is the no-op status: solve only reads it when stop fires.
-            return (
-                jnp.asarray(False),
-                jnp.asarray(LMStatus.RUNNING),
-                ctx.args,
-                ctx.lm_state.damping,
-            )
-
-        stop, status, cb_args, damping = jax.lax.cond(
-            ctx.step % stop_set.steps_per_epoch == 0, next_epoch, mid_epoch, None
-        )
-        return LMSolveAction(
-            stop=stop,
-            status=status,
-            args=cb_args,
-            lm_state=replace(ctx.lm_state, damping=damping),
-        )
 
     # First-attempt weights and args; draw_ic re-inits the net and resamples
     # exo/key/epoch for each MultiStart retry.
@@ -612,27 +664,20 @@ def mv2020_rbc_continuous(
         exo=simulate_exo(exo_key, exo_0_train, p.rho, L_shock, data_set.train_T),
         key=loop_key,
         epoch=jnp.asarray(0, dtype=jnp.int32),
+        rho_for_draw=p.rho,
+        shock_cholesky_matrix=L_shock,
+        train_loss_threshold=jnp.asarray(stop_set.train_loss_threshold, dtype=dtype),
+        test_euler_threshold=jnp.asarray(
+            stop_set.test_euler_mean_abs_threshold, dtype=dtype
+        ),
+        init_damping=jnp.asarray(opt_set.init_damping, dtype=dtype),
+        hc_set=hc_set,
+        steps_per_epoch=stop_set.steps_per_epoch,
+        num_test_trajectories=data_set.num_test_trajectories,
+        train_T=data_set.train_T,
+        test_T=data_set.test_T,
+        tvc_T=data_set.tvc_T,
     )
-
-    def draw_ic(key, x_old, args_old):
-        hc_key, exo_key, loop_key = jax.random.split(key, 3)
-        _, theta = nnx.split(
-            PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(hc_key)), nnx.Param
-        )
-        return theta, args_old.replace(
-            exo=simulate_exo(exo_key, exo_0_train, p.rho, L_shock, data_set.train_T),
-            key=loop_key,
-            epoch=jnp.asarray(0, dtype=jnp.int32),
-        )
-
-    # Accept on a fresh-test-draw Euler bar.
-    def accept_euler(key, result):
-        test_key, tvc_key = jax.random.split(key)
-        policy = nnx.merge(graphdef, result.x)
-        test_exo = simulate_exo(test_key, exo_0_test, p.rho, L_shock, data_set.test_T)
-        tvc_exo = simulate_exo(tvc_key, exo_0_test, p.rho, L_shock, data_set.tvc_T)
-        m = trajectory_metrics(state_0_test, test_exo, tvc_exo, policy, p)
-        return m["euler_mean_abs"] < stop_set.test_euler_mean_abs_threshold
 
     start_time = time.perf_counter()
     result = solver.solve(
@@ -753,6 +798,7 @@ def mv2020_rbc_continuous(
         "hc_set": asdict(hc_set),
         "data_set": asdict(data_set),
         "stop_set": asdict(stop_set),
+        "opt_set": asdict(opt_set),
         "initial_conditions": {"k_0": k_0, "b_0": b_0},
     }
     return results, {

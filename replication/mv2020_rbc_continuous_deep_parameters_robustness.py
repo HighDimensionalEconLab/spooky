@@ -2,10 +2,10 @@
 
 The editor's core revision demand: solve the Mendoza-Villalvazo model across ~10
 ex-ante reasonable parameter sets with the same method and hyperparameters, no
-per-set tuning. See mv2020_continuous_robustness_calibrations.md for the table
-and rationale. Every run uses the shipping configuration (k_0 = 630, b_0 = -100,
-float64, 128 test trajectories, TVC as confirmation only); only the structural
-parameters listed per set change.
+per-set tuning. The ten calibrations and the opt-in boundary probe are defined
+in CALIBRATIONS below. Every run uses the shipping configuration (k_0 = 630,
+b_0 = -100, float64, 128 test trajectories, TVC as confirmation only); only the
+structural parameters listed per set change.
 
 Run as a module: `uv run python -m replication.mv2020_rbc_continuous_deep_parameters_robustness`
 Outputs per set: the standard parquet/JSON bundle under
@@ -28,9 +28,12 @@ from replication.utilities import enable_compilation_cache, ensemble, save_exper
 
 enable_compilation_cache()
 
-BASE_VOLS = dict(sigma_A=0.0134, sigma_R=0.0194, sigma_p=0.0345)
+BASE_VOLS = dict(sigma_A=0.0134, sigma_R=0.0196, sigma_p=0.0335)
 
-# The ten calibrations (see mv2020_continuous_robustness_calibrations.md).
+# The ten calibrations. Patient/impatient move the ergodic location along the
+# beta*R_bar = 1 manifold; the vol, persistence, and adjustment-cost sets move the
+# spread; risk aversion shifts the bond distribution via precautionary savings;
+# compound_stress stacks the stressors at once.
 # Each entry: name -> structural-parameter overrides relative to the MV 2020 baseline.
 CALIBRATIONS = {
     "baseline": {},

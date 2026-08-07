@@ -33,7 +33,7 @@ import imageio_ffmpeg
 from IPython.display import HTML
 from flax import nnx
 from dataclasses import replace
-from nlls_gram import LMSolveAction, LMStatus, UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt, LMAction, LMStatus
 
 matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -194,7 +194,7 @@ Two features make this model distinctive. First, $\beta\bar R = 1$ by calibratio
 the bond Euler collapses to $\lambda = \mathbb{E}[\lambda']$ — the marginal utility of
 wealth is a martingale, the bond has a **unit root**, and net foreign assets are
 **history-dependent** (there is no deterministic steady-state $b$). The transversality
-condition $\beta^T \lambda_T |b_T| \to 0$ is what selects the non-explosive saddle path;
+condition $\beta^T \lambda_T |b_{T+1}| \to 0$ is what selects the non-explosive saddle path;
 without it the unit root admits bubble solutions. Parameterizing the policy in
 $(k',b')$ gives a useful inductive bias: the near-flat initialization $b'=b$ is
 the zero-drift bond plan and, under $\beta\bar R=1$, also the saddle-path slope.
@@ -341,8 +341,8 @@ least-squares solver needs.
 
 ```{python}
 # AR(1) shock parameters for (A, R, p) in log-deviations (Mendoza AER 2010 SOE calibration).
-rho_A, rho_R, rho_p = 0.572, 0.537, 0.737
-sigma_A, sigma_R, sigma_p = 0.0134, 0.0194, 0.0345
+rho_A, rho_R, rho_p = 0.537, 0.572, 0.737
+sigma_A, sigma_R, sigma_p = 0.0134, 0.0196, 0.0335
 corr_AR, corr_Ap, corr_Rp = -0.67, 0.0, 0.0
 
 rho_vec = np.array([rho_A, rho_R, rho_p])
@@ -636,7 +636,7 @@ Here we use the Levenberg–Marquardt where we solve for the overparameterized v
 
 ```{python}
 # See the production code for more tuned solver parameters
-solver = UnderdeterminedLevenbergMarquardt(
+solver = LevenbergMarquardt(
     residual_fn,
     has_aux=True,
     init_damping=2.0e-6,
@@ -651,7 +651,7 @@ solver = UnderdeterminedLevenbergMarquardt(
 
 Two no-bubble diagnostics for the final report: the discounted bond and capital
 transversality residuals in logs, max over the batch of final states. Transversality
-drives $\beta^T \lambda_T |b_T| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$,
+drives $\beta^T \lambda_T |b_{T+1}| \to 0$ and $\beta^T \lambda_T q_T |k_{T+1}| \to 0$,
 i.e. these terms to $-\infty$, so a converged solution sits well below zero. The
 terminal $\lambda_T$ and $q_T$ are read from the allocation at the final states.
 
@@ -661,7 +661,7 @@ def max_log_tvcs(T, final, policy):
         final, jax.vmap(policy)(final)
     )
     discounted_lam = T * jnp.log(beta) + jnp.log(jnp.maximum(alloc.lam, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(alloc.x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(alloc.q, 1e-6))
@@ -696,8 +696,8 @@ def epoch_callback(ctx):
 
     stop, status, cb_args, damping = jax.lax.cond(
         ctx.step % STEPS_PER_EPOCH == 0, next_epoch, mid_epoch, None)
-    return LMSolveAction(stop=stop, status=status, args=cb_args,
-                         lm_state=replace(ctx.lm_state, damping=damping))
+    return LMAction(stop=stop, status=status, args=cb_args,
+                    lm_state=replace(ctx.lm_state, damping=damping))
 
 result = solver.solve(theta, args, max_steps=MAX_EPOCHS * STEPS_PER_EPOCH,
                       callback=epoch_callback, save_steps=SAVE_VIDEO)

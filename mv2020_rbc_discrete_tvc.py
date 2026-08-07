@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 
 from utilities import ACTIVATIONS, OptimizerSettings, long_df, unit_softplus
 
@@ -31,7 +31,9 @@ MATLAB_REFERENCE_FILE = str(
     / "mv2020_rbc_reference.npz"
 )
 
-# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (mainFiPItNew.m lines
+# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (Table2a2bCol1/
+# mainFiPIt_RBC_2.m lines 59-71 in the current journal zip; identical in every
+# per-table copy and in the older zips' mainFiPItNew.m lines
 # 60-76): the paper's transition matrix verbatim and the matching (eps_A, eps_R, eps_p)
 # log-deviations from the anchors, in the SAME exo-state ordering (row i of both tables
 # is the same state). Rows are renormalized in the solver to wash out the rounding.
@@ -324,15 +326,15 @@ def simulate(state0, exo_next, policy, p):
 def max_log_tvcs(T, final, policy, p):
     policy_T = jax.vmap(policy)(final)
     q_T, lam_T = policy_T[:, 0], policy_T[:, 1]
-    k_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
+    x_next = jax.vmap(calculate_allocations, in_axes=(0, 0, None))(
         final, policy_T, p
-    ).x_next[:, 0]
+    ).x_next
     discounted_lam = T * jnp.log(p.beta) + jnp.log(jnp.maximum(lam_T, 1e-30))
-    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(final[:, 1]), 1e-30))
+    log_b = discounted_lam + jnp.log(jnp.maximum(jnp.abs(x_next[:, 1]), 1e-30))
     log_k = (
         discounted_lam
         + jnp.log(jnp.maximum(q_T, 1e-6))
-        + jnp.log(jnp.maximum(jnp.abs(k_next), 1e-30))
+        + jnp.log(jnp.maximum(jnp.abs(x_next[:, 0]), 1e-30))
     )
     return (
         jnp.max(log_b),
@@ -510,8 +512,7 @@ def stop_reason(val_metrics, diverged, elapsed, validate, stop_set):
     return None
 
 
-# jit-friendly arguments for the residual calculations; exo/exo_tvc are resampled at
-# each epoch boundary via args.replace (treedef-stable, so nothing recompiles).
+# Residual data, including exogenous paths resampled at each epoch boundary.
 @struct.dataclass
 class ResidualArgs:
     graphdef: nnx.GraphDef
@@ -575,7 +576,7 @@ def mv2020_rbc_discrete_tvc(
     # perfect-foresight limit). Otherwise use the supplied chain above.
     deterministic: bool = False,
     use_float64: bool = True,  # jax x64 flag (one setting per process)
-    matmul_highest: bool = False,  # force real float32 matmuls (no-op on CPU)
+    matmul_highest: bool = True,  # force real float32 matmuls (no-op on CPU)
     hc_set: PolicyMLPSettings = PolicyMLPSettings(),
     data_set: DataSettings = DataSettings(),
     stop_set: StoppingCriteria = StoppingCriteria(),
@@ -687,11 +688,9 @@ def mv2020_rbc_discrete_tvc(
     # Fixed policy architecture as a graphdef later for merge with theta.
     graphdef, _ = nnx.split(PolicyMLP(hc_set, dtype=dtype, rngs=nnx.Rngs(0)), nnx.Param)
 
-    # Levenberg-Marquardt solving linear sub-steps with the gram-form cholesky.
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
         has_aux=True,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,

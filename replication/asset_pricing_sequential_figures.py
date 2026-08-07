@@ -21,6 +21,10 @@ from replication.utilities import (
 PRICE_TITLE = r"Prices: $p_\theta(t)$"
 ERROR_TITLE = r"Relative errors: $\varepsilon_p(t)$"
 
+# Closed-form baseline: thick, light, and dotted, drawn under the median so both
+# stay visible where the approximation sits on top of it.
+BASELINE_KW = dict(color="0.6", linestyle="dotted", linewidth=2.4, zorder=1.8)
+
 
 def bands(test_df, cols):
     q = test_df.groupby("t")[cols].quantile(QUANTILES).unstack()
@@ -33,7 +37,7 @@ def fig_single_run(test_df, train_T, path):
     style()
     ax = plt.subplot(121)
     plt.plot(p_t.values, "black", label=r"$p_\theta(t)$")
-    plt.plot(p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
+    plt.plot(p_f.values, label=r"$p_f(t)$", **BASELINE_KW)
     plt.axvline(x=train_T, color="0.0", linestyle="dashed")
     plt.ylim([0.9 * min(p_f.min(), p_t.min()), 1.1 * max(p_f.max(), p_t.max())])
     dedup_legend(ax, prop={"size": plt.rcParams["font.size"]})
@@ -52,7 +56,7 @@ def fig_single_run(test_df, train_T, path):
     win = (t >= x0) & (t <= x1)
     axins = ax.inset_axes([0.7, 0.09, 0.26, 0.2])
     axins.plot(t[win], p_t.values[win], "black")
-    axins.plot(t[win], p_f.values[win], "black", linestyle="dashed")
+    axins.plot(t[win], p_f.values[win], **BASELINE_KW)
     lo = min(p_t.values[win].min(), p_f.values[win].min())
     hi = max(p_t.values[win].max(), p_f.values[win].max())
     pad = 0.25 * (hi - lo)
@@ -98,7 +102,7 @@ def fig_fan(
     style()
     ax = plt.subplot(121)
     plt.plot(t, q["p_t"][0.5], "black", label=r"$p_\theta(t)$: median")
-    plt.plot(t, p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
+    plt.plot(t, p_f.values, label=r"$p_f(t)$", **BASELINE_KW)
     plt.fill_between(
         t, q["p_t"][0.1], q["p_t"][0.9], label="10th--90th percentiles", **fan
     )
@@ -138,7 +142,7 @@ def fig_fan(
             p_f,
             [
                 (mid, dict(color="black")),
-                (p_f, dict(color="black", linestyle="dashed")),
+                (p_f, BASELINE_KW),
             ],
             width_frac=0.02,
             bbox=inset_bbox,
@@ -182,7 +186,7 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
         return handles
 
     ax = plt.subplot(121)
-    (pf_line,) = plt.plot(t, p_f.values, "black", linestyle="dashed")
+    (pf_line,) = plt.plot(t, p_f.values, **BASELINE_KW)
     handles = ensemble_panel("p_t")
     plt.title(PRICE_TITLE)
     ax.legend(
@@ -218,7 +222,7 @@ def fan_panel(t, q, p_f, train_T, title, prices):
         label=r"$p_\theta(t)$: median" if prices else r"$\varepsilon_p(t)$: median",
     )
     if prices:
-        plt.plot(t, p_f.values, "black", linestyle="dashed", label=r"$p_f(t)$")
+        plt.plot(t, p_f.values, label=r"$p_f(t)$", **BASELINE_KW)
     plt.fill_between(
         t,
         q[col][0.1],
@@ -242,7 +246,7 @@ def band_zoom(ax, q, p_f, x0, x1, rect, train_T=None):
     lo, hi = q["p_t"][0.1].loc[x0:x1], q["p_t"][0.9].loc[x0:x1]
     t = lo.index.values
     axins.plot(t, q["p_t"][0.5].loc[x0:x1], "black")
-    axins.plot(t, p_f.loc[x0:x1], "black", linestyle="dashed")
+    axins.plot(t, p_f.loc[x0:x1], **BASELINE_KW)
     axins.fill_between(t, lo, hi, facecolor="gray", alpha=0.5)
     if train_T is not None:
         axins.axvline(x=train_T, color="0.0", linestyle="dashed")

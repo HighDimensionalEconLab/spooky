@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import pathlib
 
+import jax.numpy as jnp
 import jsonargparse
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 from matplotlib.legend_handler import HandlerTuple
 
+from growth_baseline import shooting_baseline_df
+from growth_sequential import StructuralParameters
 from replication.utilities import (
     QUANTILES,
     dedup_legend,
@@ -19,6 +23,14 @@ from replication.utilities import (
 
 FAN = dict(facecolor="gray", alpha=0.5)
 BLUE_FAN = dict(facecolor="b", alpha=0.25)
+
+# Benchmark paths: thick, light, and dotted, drawn under the median so both stay
+# visible where the approximation sits on top of it (same style as asset pricing).
+# The blue variant keeps the capital/consumption color coding in shared panels.
+BASELINE_KW = dict(color="0.6", linestyle="dotted", linewidth=2.4, zorder=1.8)
+BLUE_BASELINE_KW = dict(
+    color="cornflowerblue", linestyle="dotted", linewidth=2.4, zorder=1.8
+)
 
 
 def bands(test_df, cols):
@@ -42,7 +54,7 @@ def fan_panel(
 ):
     plt.plot(t, median, color=line_color, label=label)
     if benchmark is not None:
-        plt.plot(t, benchmark, "black", linestyle="dashed", label=bench_label)
+        plt.plot(t, benchmark, label=bench_label, **BASELINE_KW)
     plt.fill_between(
         t, fan_low, fan_high, label="10th--90th percentiles", **(fan_kw or FAN)
     )
@@ -57,7 +69,7 @@ def end_zoom(ax, t, qcol, benchmark, x0, x1, line_color, fan_kw, rect=None):
     m = (t >= x0) & (t <= x1)
     axins = ax.inset_axes(rect or [0.68, 0.09, 0.28, 0.23])
     axins.plot(t[m], qcol[0.5].values[m], color=line_color)
-    axins.plot(t[m], benchmark[m], "black", linestyle="dashed")
+    axins.plot(t[m], benchmark[m], **BASELINE_KW)
     axins.fill_between(t[m], qcol[0.1].values[m], qcol[0.9].values[m], **fan_kw)
     lo = min(qcol[0.1].values[m].min(), benchmark[m].min())
     hi = max(qcol[0.9].values[m].max(), benchmark[m].max())
@@ -84,8 +96,8 @@ def fig_kc_overview(
         return (band, line)
 
     ax = plt.subplot(121)
-    (bench_k,) = ax.plot(t, bar["k_baseline"].values, "black", linestyle="dashed")
-    (bench_c,) = ax.plot(t, bar["c_baseline"].values, "b", linestyle="dashed")
+    (bench_k,) = ax.plot(t, bar["k_baseline"].values, **BASELINE_KW)
+    (bench_c,) = ax.plot(t, bar["c_baseline"].values, **BLUE_BASELINE_KW)
     hk = series(ax, "k", "black", FAN)
     hc = series(ax, "c", "b", BLUE_FAN)
     ax.axvline(x=train_T, color="0.0", linestyle="dashed")
@@ -232,7 +244,7 @@ def fig_fan_kc(
             kbar,
             [
                 (q["k"][0.5], dict(color="black")),
-                (kbar, dict(color="black", linestyle="dashed")),
+                (kbar, BASELINE_KW),
             ],
             width_frac=0.03,
             bbox=(0.5, 0.7, -0.35, -0.3),
@@ -255,10 +267,10 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
     def panel(ax, col, colors, sym, title, benchmark=None, bench_label=None):
         handles, names = [], []
         if benchmark is not None:
-            (bench,) = ax.plot(t, benchmark, "black", linestyle="dashed")
+            (bench,) = ax.plot(t, benchmark, **BASELINE_KW)
             handles.append(bench)
             names.append(bench_label)
-        for qi, color, name in zip((q1, q2), colors, ("Grid 1", "Grid 2")):
+        for qi, color, name in zip((q1, q2), colors, ("Set 1", "Set 2")):
             (line,) = ax.plot(t, qi[col][0.5], color=color)
             band = ax.fill_between(
                 t, qi[col][0.1], qi[col][0.9], facecolor=color, alpha=0.35
@@ -318,7 +330,7 @@ def fig_grids(g0, grid_1, grid_2, train_T, path):
     x0, x1 = 46, 50
     m = (t >= x0) & (t <= x1)
     axins = ax.inset_axes([0.26, 0.16, 0.26, 0.24])
-    axins.plot(t[m], bar["k_baseline"].values[m], "black", linestyle="dashed")
+    axins.plot(t[m], bar["k_baseline"].values[m], **BASELINE_KW)
     for qi, color in ((q1, "gray"), (q2, "black")):
         axins.plot(t[m], qi["k"][0.5].values[m], color=color)
         axins.fill_between(
@@ -445,6 +457,106 @@ def fig_butterfly_trajectories(test_df, results_df, path, report_failures=True):
     plt.close()
 
 
+# Reference (steady-state) levels: same dotted-light language as the benchmark
+# paths; the max-output level the violating path approaches is a lighter dashed line.
+SS_KW = dict(color="0.6", linestyle="dotted", linewidth=2.0, zorder=1.6)
+SS_MAX_KW = dict(color="0.75", linestyle="dashed", linewidth=1.4, zorder=1.4)
+OPT_KW = dict(color="black", linewidth=1.8)
+VIOLATING_KW = dict(color="b", linewidth=1.8)
+
+
+# Forward-iterate the deterministic Euler equation and resource constraint from a
+# suboptimal initial consumption c0 < c*(k0). With c0 too low the economy
+# over-accumulates capital toward the max-output level while consumption collapses,
+# so the path violates the transversality condition.
+def violating_tvc_path(T, alpha, beta, delta, k0, c0):
+    k = np.zeros(T)
+    c = np.zeros(T)
+    k[0], c[0] = k0, c0
+    for t in range(T - 1):
+        k[t + 1] = k[t] ** alpha + (1.0 - delta) * k[t] - c[t]
+        c[t + 1] = beta * c[t] * (alpha * k[t + 1] ** (alpha - 1.0) + 1.0 - delta)
+    return k, c
+
+
+# Conceptual illustration (no DNN, no ensemble): from a common k0, the optimal
+# shooting path converges to (k*, c*) and satisfies transversality, while the path
+# with a too-low c0 diverges toward the max-output steady state (k*_max, 0). Capital,
+# consumption, and marginal utility u'(c) = 1/c side by side; the marginal-utility
+# panel (log scale) makes the divergence starkest.
+def fig_violating_tvc(path, use_float64=True):
+    import jax
+
+    jax.config.update("jax_enable_x64", use_float64)
+    T = 100
+    alpha, beta, delta, g, sigma = 1.0 / 3.0, 0.9, 0.1, 0.0, 1.0
+    z_0, k0, c0 = 1.0, 0.8, 0.376
+    dtype = jnp.float64 if use_float64 else jnp.float32
+
+    # Plain (non-butterfly) primitives, same construction as growth_sequential.
+    p = StructuralParameters.create(
+        dtype,
+        alpha=alpha,
+        beta=beta,
+        delta=delta,
+        g=g,
+        sigma=sigma,
+        z_0=z_0,
+        k_0=k0,
+        a=1.0,
+        b1=1.0,
+        b2=0.0,
+        kappa_thr=float("inf"),
+    )
+    # Optimal benchmark from the same shooting solver used elsewhere (g=0 => kappa=k).
+    mpk_ss = (1.0 + g) ** sigma / beta - (1.0 - delta)
+    kappa_ss = (mpk_ss / alpha) ** (1.0 / (alpha - 1.0))
+    baseline, _ = shooting_baseline_df(
+        [k0 / z_0], [float(kappa_ss)], z_0, p, T, use_float64
+    )
+    k_opt = baseline["k"].to_numpy()
+    c_opt = baseline["c"].to_numpy()
+
+    k_star = z_0 * float(kappa_ss)
+    c_star = k_star**alpha - delta * k_star  # g=0
+    k_star_max = delta ** (1.0 / (alpha - 1.0))  # f'(k) = delta
+
+    k_tvc, c_tvc = violating_tvc_path(T, alpha, beta, delta, k0, c0)
+
+    style((10, 3.6))
+    t = np.arange(T)
+
+    ax_k = plt.subplot(131)
+    ax_k.plot(t, k_tvc, label=r"$k_{\max}(t)$", **VIOLATING_KW)
+    ax_k.plot(t, k_opt, label=r"$k(t)$", **OPT_KW)
+    ax_k.axhline(k_star_max, label=r"$k^*_{\max}$", **SS_MAX_KW)
+    ax_k.axhline(k_star, label=r"$k^*$", **SS_KW)
+    ax_k.set_title(r"Capital")
+    ax_k.set_xlabel(r"Time($t$)")
+    dedup_legend(ax_k, prop={"size": plt.rcParams["font.size"]})
+
+    ax_c = plt.subplot(132)
+    ax_c.plot(t, c_tvc, label=r"$c_{\max}(t)$", **VIOLATING_KW)
+    ax_c.plot(t, c_opt, label=r"$c(t)$", **OPT_KW)
+    ax_c.axhline(c_star, label=r"$c^*$", **SS_KW)
+    ax_c.set_title(r"Consumption")
+    ax_c.set_xlabel(r"Time($t$)")
+    dedup_legend(ax_c, prop={"size": plt.rcParams["font.size"]})
+
+    ax_u = plt.subplot(133)
+    ax_u.plot(t, 1.0 / c_tvc, label=r"$u'(c_{\max}(t))$", **VIOLATING_KW)
+    ax_u.plot(t, 1.0 / c_opt, label=r"$u'(c(t))$", **OPT_KW)
+    ax_u.axhline(1.0 / c_star, label=r"$u'(c^*)$", **SS_KW)
+    ax_u.set_yscale("log")
+    ax_u.set_title(r"Marginal utility of consumption")
+    ax_u.set_xlabel(r"Time($t$)")
+    dedup_legend(ax_u, prop={"size": plt.rcParams["font.size"]})
+
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close()
+
+
 def figures(output_dir: str = ".results"):
     plt.switch_backend("Agg")
     out = pathlib.Path(output_dir)
@@ -518,6 +630,9 @@ def figures(output_dir: str = ".results"):
                 path(f"{name}_trajectories"),
                 report_failures=report_failures,
             )
+
+    # Conceptual figure: optimal vs transversality-violating paths (no solver inputs).
+    fig_violating_tvc(path("violating_tvc_paths_below"))
 
     write_summary(out, "growth_sequential")
     print(f"wrote figures + growth_sequential_summary.json to {output_dir}/")

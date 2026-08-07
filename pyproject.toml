@@ -13,7 +13,7 @@ dependencies = [
     "jupyter-cache>=1.0.1",
     "jupyterlab>=4.6.0",
     "matplotlib>=3.10,<3.11",
-    "nlls-gram>=1.10.1",
+    "nlls-gram>=2.7.0",
     "numpy>=2.4.6",
     "optax>=0.2.8",
     "pandas>=3.0.3",
@@ -38,6 +38,9 @@ select = ["E4", "E7", "E9", "F", "I"]
 [dependency-groups]
 dev = [
     "ruff>=0.15.17",
+]
+gpu = [
+    "jax[cuda13]>=0.10.1 ; sys_platform == 'linux'",
 ]
 sweep = [
     "wandb>=0.27.2",

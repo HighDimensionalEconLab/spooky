@@ -3,8 +3,9 @@
 # no per-experiment tuning (only max_epochs/num_attempts raised globally so every
 # size gets a fighting chance). float32 only, sized for a GPU run -- the float64
 # CPU path takes hours at the large widths -- so results land in .results_float32/.
-# Standalone: not part of generate_all_results.sh or all_results.json. Run as a
-# module: `python -m replication.mv2020_rbc_continuous_benign_overparameterization`
+# Not part of generate_all_results.sh or all_results.json; generate_extra_results.sh
+# runs it when a GPU backend is present. Run directly as a module:
+# `python -m replication.mv2020_rbc_continuous_benign_overparameterization`
 # Each experiment writes the standard parquet/JSON bundle under
 # `.results_float32/mv2020_rbc_continuous_benign_w<width>_d<depth>_*`; the companion
 # `..._figures` module prints the median summary table and writes the LaTeX table.

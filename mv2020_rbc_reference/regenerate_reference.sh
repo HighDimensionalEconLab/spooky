@@ -30,9 +30,13 @@ ZIP="$WORK/ReplicationFiles.zip"
 [[ -f "$ZIP" ]] || curl -fL -o "$ZIP" "$URL"
 unzip -o -q "$ZIP" -d "$WORK"
 
-# 2. Locate the FiPIT solver dir (the one holding mainFiPItNew.m).
-MAIN=$(find "$WORK" -name mainFiPItNew.m -print -quit)
-[[ -n "$MAIN" ]] || { echo "mainFiPItNew.m not found under $WORK" >&2; exit 1; }
+# 2. Locate the FiPIT solver script. The current journal zip (19-424) ships
+# per-table directories, each with a dedicated RBC solver (mainFiPIt_RBC_2.m);
+# the baseline calibration is Table2a2bCol1. Older zips shipped a single
+# mainFiPItNew.m, accepted as a fallback.
+MAIN=$(find "$WORK" -path '*Table2a2bCol1*' -name mainFiPIt_RBC_2.m -print -quit)
+[[ -n "$MAIN" ]] || MAIN=$(find "$WORK" -name mainFiPItNew.m -print -quit)
+[[ -n "$MAIN" ]] || { echo "no FiPIt RBC solver script found under $WORK" >&2; exit 1; }
 FIPIT_DIR=$(cd "$(dirname "$MAIN")" && pwd)  # absolute, for MATLAB cd
 echo "==> FiPIT dir: $FIPIT_DIR"
 
@@ -61,8 +65,9 @@ PY
 
 # 4. Solve headless. The original script ends by saving the whole workspace to
 #    solFiPIt_RBC.mat in its own directory.
+MAIN_NAME=$(basename "$MAIN")
 "$MATLAB_BIN" -batch \
-    "cd('$FIPIT_DIR'); set(groot,'defaultFigureVisible','off'); run('mainFiPItNew.m');"
+    "cd('$FIPIT_DIR'); set(groot,'defaultFigureVisible','off'); run('$MAIN_NAME');"
 
 # 5. Extract the committed reference .npz from the fresh .mat.
 uv run python -m mv2020_rbc_reference.export \

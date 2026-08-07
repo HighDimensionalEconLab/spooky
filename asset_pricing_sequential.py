@@ -14,9 +14,9 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
     DrawNNXModule,
+    LevenbergMarquardt,
     LMStatus,
     MultiStart,
-    UnderdeterminedLevenbergMarquardt,
 )
 
 from utilities import OptimizerSettings, SequentialMLP, SequentialMLPSettings
@@ -74,14 +74,24 @@ def make_train_t_grid(data_set, dtype):
 
 
 # Deterministic payoff path y(t).
+def linear_payoff_path(operand):
+    t, sp = operand
+    return sp.y_0 + sp.c * t
+
+
+def geometric_payoff_path(operand):
+    t, sp = operand
+    y_bar = -sp.c / sp.g
+    return y_bar + (1.0 + sp.g) ** t * (sp.y_0 - y_bar)
+
+
 def y(t, sp):
     t = jnp.asarray(t)
-    y_bar = -sp.c / sp.g
     return jax.lax.cond(
         jnp.abs(sp.g) < 1e-12,
-        lambda _: sp.y_0 + sp.c * t,
-        lambda _: y_bar + (1.0 + sp.g) ** t * (sp.y_0 - y_bar),
-        None,
+        linear_payoff_path,
+        geometric_payoff_path,
+        (t, sp),
     )
 
 
@@ -190,9 +200,8 @@ def asset_pricing_sequential(
     )
     args = ResidualArgs(graphdef=graphdef, train_states=train_states)
 
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,
@@ -214,6 +223,7 @@ def asset_pricing_sequential(
         args,
         p=sp,
         max_steps=stop_set.max_steps,
+        max_steps_is_success=False,
         atol=atol,
         save_steps=record_snapshots,
         multi_start=MultiStart(

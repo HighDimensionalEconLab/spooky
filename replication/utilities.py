@@ -113,11 +113,16 @@ def write_summary(output_dir, prefix):
     out = pathlib.Path(output_dir)
     summary = {}
     for jf in sorted(out.glob(f"{prefix}_*.json")):
-        if jf.name == f"{prefix}_summary.json" or jf.name.endswith(
+        if jf.name.endswith("_summary.json") or jf.name.endswith(
             "_hyperparameters.json"
         ):
             continue
         d = json.loads(jf.read_text())
+        # Only this prefix's own experiments: a variant model sharing the prefix as a
+        # stem (e.g. mv2020_rbc_discrete_tvc_*) reuses experiment names and would
+        # silently overwrite entries here.
+        if jf.name != f"{prefix}_{d['experiment']}.json":
+            continue
         summary[d["experiment"]] = d
     (out / f"{prefix}_summary.json").write_text(json.dumps(summary, indent=2))
 

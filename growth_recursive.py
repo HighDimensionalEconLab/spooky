@@ -14,9 +14,9 @@ from flax import nnx, struct
 from jax.flatten_util import ravel_pytree
 from nlls_gram import (
     DrawNNXModule,
+    LevenbergMarquardt,
     LMStatus,
     MultiStart,
-    UnderdeterminedLevenbergMarquardt,
 )
 
 from growth_baseline import fhat, shooting_baseline_df
@@ -42,10 +42,6 @@ class StructuralParameters:
     @classmethod
     def create(cls, dtype, **kwargs):
         return cls(**{k: jnp.asarray(v, dtype=dtype) for k, v in kwargs.items()})
-
-    # Hashable by value to key the lru_cache'd shooting_baseline (auto __eq__ stays exact).
-    def __hash__(self):
-        return hash(tuple(float(getattr(self, f)) for f in self.__dataclass_fields__))
 
 
 @dataclass
@@ -196,6 +192,7 @@ def euler_residual(state, policy, p):
 # Simulate the policy forward, vmapped over the leading axis: state0s (n, 2) ->
 # trajectories (n, T, 2) and terminal states (n, 2). policy, p and the horizon T are broadcast.
 @functools.partial(jax.vmap, in_axes=(0, None, None, None))
+@functools.partial(jax.jit, static_argnames=("T",))
 def simulate(state0, T, policy, p):
     def step(state, _):
         k_next = policy(state)
@@ -369,10 +366,9 @@ def growth_recursive(
     tvc_T = data_set.tvc_T  # transversality accept/retry simulation horizon
     args = ResidualArgs(graphdef=graphdef, train_T=train_T, train_ics=train_ics)
 
-    solver = UnderdeterminedLevenbergMarquardt(
+    solver = LevenbergMarquardt(
         residual_fn,
         has_aux=True,
-        linear_solver="cholesky",
         init_damping=opt_set.init_damping,
         damping_decrease=opt_set.damping_decrease,
         damping_increase=opt_set.damping_increase,
@@ -396,6 +392,7 @@ def growth_recursive(
         args,
         p=p,
         max_steps=stop_set.max_steps,
+        max_steps_is_success=False,
         atol=atol,
         save_steps=record_trajectories,
         multi_start=MultiStart(

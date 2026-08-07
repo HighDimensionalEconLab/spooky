@@ -24,7 +24,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
-from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, LevenbergMarquardt, MultiStart
 ```
 
 Structural parameters shared by every experiment ($\sigma = 1$ gives log utility).
@@ -267,7 +267,7 @@ construction — and the transversality (no-bubble) condition is not added as a 
 penalty; we instead check it *after* the solve as a diagnostic (just below). We
 minimize with the Gram-form Levenberg–Marquardt solver
 ([`nlls-gram`](https://pypi.org/project/nlls-gram/)), built as
-`UnderdeterminedLevenbergMarquardt(residual_fn)` with no tuning — it converges on its
+`LevenbergMarquardt(residual_fn)` with no tuning — it converges on its
 defaults.
 
 First, the no-bubble check we **report ex post**: the log transversality term
@@ -307,7 +307,7 @@ def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
         r = euler_residual(traj.reshape(-1, 2), policy, p)
         return r / jnp.sqrt(r.size)
 
-    solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+    solver = LevenbergMarquardt(residual_fn)
     result = solver.solve(
         theta0,
         max_steps=n_steps,
@@ -498,7 +498,7 @@ graphdef, theta0 = nnx.split(
     HomotheticPolicyMLP(rngs=nnx.Rngs(SEED)), nnx.Param
 )
 args = {"graphdef": graphdef}
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta0, args, p=p_base, max_steps=N_STEPS)
 print(f"final loss: {float(result.info.loss):.3e}")
 ```
@@ -541,9 +541,9 @@ $(\kappa,\ \tilde c = c/z,\ R)$ — ratios, because with growth only they are st
 The closed form is a pure steady-state calculation with no horizon anywhere, so
 matching derivatives is a genuine test of the implicit rule. (One subtlety the solver
 handles internally: a settled simulation repeats its steady state, so the residual
-Jacobian has near-duplicate rows and the implicit system is singular; `nlls-gram`'s
-dense implicit rule regularizes this with a tiny default ridge — the
-`implicit_penalty` argument, ≥ 1.9.3.)
+Jacobian has near-duplicate rows and the implicit system is singular. `nlls-gram`'s
+automatic AD solver uses an SVD spectral pseudoinverse to return the minimum-norm
+tangent on the numerically active subspace without adding ridge bias.)
 
 ```{python}
 LONG_T = 200

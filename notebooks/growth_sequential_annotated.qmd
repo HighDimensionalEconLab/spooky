@@ -22,7 +22,7 @@ import functools
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from flax import nnx
-from nlls_gram import UnderdeterminedLevenbergMarquardt
+from nlls_gram import LevenbergMarquardt
 ```
 
 Structural parameters of the economic model. With $\sigma = 1$ the utility is log;
@@ -247,7 +247,7 @@ The solver differentiates `residual_fn` internally, building the Jacobian whose 
 We minimize with the Levenberg–Marquardt solver from [`nlls-gram`](https://pypi.org/project/nlls-gram/) — a faithful implementation of the classic [Levenberg–Marquardt](https://en.wikipedia.org/wiki/Levenberg–Marquardt_algorithm) method as a machine-learning training loop. It solves each internal linear step in the dual (Gram) form, which suits the overparameterized problems in this paper, and usually converges on its default settings with little to no tuning.
 
 ```{python}
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 ```
 
 `solver.solve` runs the whole training loop as one jitted

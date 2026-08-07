@@ -6,7 +6,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from nlls_gram import DrawNNXModule, MultiStart, UnderdeterminedLevenbergMarquardt
+from nlls_gram import DrawNNXModule, LevenbergMarquardt, MultiStart
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -160,7 +160,7 @@ graphdef, theta = nnx.split(
 )
 args = {"graphdef": graphdef}
 
-solver = UnderdeterminedLevenbergMarquardt(residual_fn)
+solver = LevenbergMarquardt(residual_fn)
 result = solver.solve(theta, args, p=p, max_steps=N_STEPS)
 policy = nnx.merge(graphdef, result.x)
 
@@ -263,6 +263,7 @@ result_almost = solver.solve(
     {"graphdef": graphdef_almost},
     p=p,
     max_steps=N_STEPS,
+    max_steps_is_success=False,
     multi_start=MultiStart(
         key=jax.random.key(SEED),
         num_starts=5,

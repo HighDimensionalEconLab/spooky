@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 import mv2020_rbc_discrete
-from replication.utilities import dedup_legend, style
+from replication.utilities import dedup_legend, style, write_summary
 
 CASES = [("creditor", "C0"), ("neutral", "C1"), ("debtor", "C2")]
 
@@ -226,7 +226,8 @@ def figures(output_dir: str = ".results"):
         [((label, color), load(f"det_{label}")) for label, color in CASES],
         str(out / "mv2020_rbc_discrete_deterministic.pdf"),
     )
-    print(f"wrote mv2020_rbc_discrete figures to {output_dir}/")
+    write_summary(out, "mv2020_rbc_discrete")
+    print(f"wrote figures + mv2020_rbc_discrete_summary.json to {output_dir}/")
 
 
 if __name__ == "__main__":
