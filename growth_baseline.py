@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -53,6 +54,10 @@ def shooting_residual(interior, args, p):
     return euler_det(path[:-2], path[1:-1], path[2:], p)
 
 
+# Machine-noise Euler sum-of-squares at which the shooting benchmark stops; cited by
+# the paper (via collect_json), so it lives here as a named constant.
+SHOOTING_EULER_SSQ = 1e-22
+
 shooting_solver = LevenbergMarquardt(
     shooting_residual, init_damping=1e-3, geodesic_acceleration=False
 )
@@ -68,8 +73,10 @@ def shooting_baseline(p_host, kappa_0, kappa_ss, n, use_float64):
         kappa_ss=jnp.array([kappa_ss], dtype=dtype),
     )
     x = jnp.linspace(kappa_0, kappa_ss, n + 1, dtype=dtype)[1:-1]
-    # atol = sqrt(1e-22): stop at a machine-noise Euler SSQ on the path.
-    result = shooting_solver.solve(x, args, p=p, max_steps=400, atol=1e-11)
+    # atol = sqrt(SHOOTING_EULER_SSQ): stop at a machine-noise Euler SSQ on the path.
+    result = shooting_solver.solve(
+        x, args, p=p, max_steps=400, atol=math.sqrt(SHOOTING_EULER_SSQ)
+    )
     path = jnp.concatenate([args.kappa_0, result.x, args.kappa_ss])
     return np.asarray(path), float(result.info.loss)
 

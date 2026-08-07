@@ -11,6 +11,7 @@ import subprocess
 import jsonargparse
 import pandas as pd
 
+from growth_baseline import SHOOTING_EULER_SSQ
 from replication.utilities import QUANTILES
 
 # Collect every number embedded in the paper into a single authoritative JSON,
@@ -52,6 +53,26 @@ def med(block):
     return block["median"] if isinstance(block, dict) else block
 
 
+# sci() for clean-power thresholds: a unit mantissa is dropped so 1e-14 renders as
+# "10^{-14}" (the paper never prints "1 \times 10^{-14}").
+def sci_threshold(x, n=3):
+    s = sci(x, n)
+    if isinstance(s, str) and s.startswith("1 \\times "):
+        return s[len("1 \\times ") :]
+    return s
+
+
+# A natural-log magnitude as a base-10 exponent rounded TOWARD ZERO (one decimal),
+# so a printed power of ten is a true upper bound for a negative exponent: the paper
+# says "the largest values are approximately 10^{x}", and truncation guarantees
+# 10^{x} >= the actual value (-8.577 -> -8.5, never -8.6).
+def log10_trunc(ln_x, decimals=1):
+    if ln_x is None or not math.isfinite(ln_x):
+        return None
+    scale = 10**decimals
+    return math.trunc(ln_x / math.log(10) * scale) / scale
+
+
 # Cross-seed median of a test_df column at chosen times t. A requested t missing from
 # the data would silently yield NaN (pruned), so fail loudly.
 def at_t(df, col, ts, n=3):
@@ -59,6 +80,27 @@ def at_t(df, col, ts, n=3):
     if missing:
         raise ValueError(f"t values {missing} not present in test_df")
     return {str(t): sci(df.loc[df["t"] == t, col].median(), n) for t in ts}
+
+
+# Prose-cited summaries of a relative-error column, in PERCENT: the per-date
+# cross-seed median and 90th percentile, reduced to the max over a date range.
+# Backs "the median error is below X% from t >= a" style sentences with exact
+# numbers (the strict literal-JSON rule for figure-adjacent prose is an open
+# author decision; these entries make either resolution possible).
+def rel_error_pct_stats(df, col, t_from=None, t_to=None):
+    g = df.groupby("t")[col]
+    med_pct = g.median() * 100
+    q90_pct = g.quantile(0.9) * 100
+    window = med_pct.index >= 0
+    if t_from is not None:
+        window &= med_pct.index >= t_from
+    if t_to is not None:
+        window &= med_pct.index <= t_to
+    return {
+        "median_pct_max": sig(float(med_pct[window].max()), 2),
+        "q90_pct_max": sig(float(q90_pct[window].max()), 2),
+    }
+
 
 
 # Butterfly basin outcome counts over the k_0 grid (one row per IC), mirroring
@@ -180,6 +222,19 @@ def asset_pricing_sequential(out):
                 g0["total_params"] / g0["num_train_t"], 2
             ),
             **errors(g0, "g0", ts=(29, 49)),
+            "prose_stats": {
+                # "median relative errors up to t = 10 are below ..." and
+                # "the 90th percentile remains below ... over the entire horizon".
+                "to_t10": rel_error_pct_stats(
+                    pd.read_parquet(out / f"{prefix}_g0_test_df.parquet"),
+                    "p_abs_rel_error",
+                    t_to=10,
+                ),
+                "full_horizon": rel_error_pct_stats(
+                    pd.read_parquet(out / f"{prefix}_g0_test_df.parquet"),
+                    "p_abs_rel_error",
+                ),
+            },
             "bubble_mse_median": sci(med(g0["bubble_mse"])),
             "train_time_median": sig(med(g0["train_time"])),
             "steps_median": sig(med(g0["steps"])),
@@ -218,6 +273,18 @@ def asset_pricing_sequential(out):
             "parameters": {"g": gp["g"], "c": gp["c"]},
             "learned_g_median": sig(med(gp["learned_g"]), 4),
             **errors(gp, "g_positive", ts=(29, 49)),
+            "prose_stats": {
+                # "the 90th percentile is roughly ... at t = 30" and "... at the end".
+                "to_t30": rel_error_pct_stats(
+                    pd.read_parquet(out / f"{prefix}_g_positive_test_df.parquet"),
+                    "p_abs_rel_error",
+                    t_to=30,
+                ),
+                "full_horizon": rel_error_pct_stats(
+                    pd.read_parquet(out / f"{prefix}_g_positive_test_df.parquet"),
+                    "p_abs_rel_error",
+                ),
+            },
         },
         "g_positive_linear_scaling": {
             **errors(gp_lin, "g_positive_linear_scaling", ts=(29, 49)),
@@ -300,10 +367,24 @@ def growth_sequential(out):
                 "train_T": int(g0["train_T"]),
                 "test_T": int(g0["test_T"]),
             },
+            # The shooting comparator: horizon and the Euler SSQ at which it stops.
+            "benchmark": {
+                "shooting_T": hp["data_set"]["baseline_T"],
+                "shooting_euler_ssq": sci_threshold(SHOOTING_EULER_SSQ),
+            },
             "overparameterization_ratio": sig(
                 g0["total_params"] / g0["num_train_t"], 2
             ),
             **errors(g0, "g0", ts=(29, 50)),
+            "prose_stats": {
+                # "for t >= 30, the relative error grows slowly, with a median
+                # error below ...%" and the extrapolation 90th-percentile bound.
+                "from_t30": rel_error_pct_stats(
+                    pd.read_parquet(out / f"{prefix}_g0_test_df.parquet"),
+                    "k_abs_rel_error",
+                    t_from=30,
+                ),
+            },
             "train_time_median": sig(med(g0["train_time"])),
             "steps_median": sig(med(g0["steps"])),
         },
@@ -346,6 +427,29 @@ def growth_sequential(out):
             "steady_state": steady_state(gp),
             "learned_g_median": sig(med(gp["learned_g"]), 4),
             **errors(gp, "g_positive", ts=(29, 50)),
+            "prose_stats": {
+                # BGP medians at t = 50, in percent (the text's "~0.03% capital,
+                # ~0.001% consumption").
+                "k_median_pct_at_t50": sig(
+                    float(
+                        pd.read_parquet(out / f"{prefix}_g_positive_test_df.parquet")
+                        .pipe(lambda d: d.loc[d["t"] == 50, "k_abs_rel_error"])
+                        .median()
+                    )
+                    * 100,
+                    2,
+                ),
+                "c_median_pct_at_t50": sig(
+                    float(
+                        pd.read_parquet(out / f"{prefix}_g_positive_test_df.parquet")
+                        .pipe(lambda d: d.loc[d["t"] == 50, "c_abs_rel_error"])
+                        .median()
+                    )
+                    * 100,
+                    2,
+                ),
+            },
+            "train_time_median": sig(med(gp["train_time"])),
         },
         "g_positive_linear_scaling": {
             **errors(gp_lin, "g_positive_linear_scaling", ts=(29, 50)),
@@ -355,6 +459,7 @@ def growth_sequential(out):
     def butterfly(name):
         j = load(out, f"{prefix}_{name}")
         return {
+            "train_time_median": sig(med(j["train_time"])),
             "steady_states": {
                 "kappa_ss_low": sig(j["kappa_ss_low"], 4),
                 "kappa_ss_high": sig(j["kappa_ss_high"], 4),
@@ -399,6 +504,10 @@ def growth_recursive(out):
             ),
             "test_euler_mean_abs_median": sci(med(j["test_euler_mean_abs"])),
             "max_log_tvc_residual_median": sig(med(j["max_log_tvc_residual"]), 4),
+            # Base-10 display sibling: the paper prints powers of ten, not nats.
+            "max_log10_tvc_residual_median": log10_trunc(
+                med(j["max_log_tvc_residual"])
+            ),
         }
 
     gp = load(out, f"{prefix}_g_positive")
@@ -420,7 +529,12 @@ def growth_recursive(out):
                 "kappa_ss": sig(g0["kappa_ss"], 4),
                 "c_tilde_ss": sig(g0["c_tilde_ss"], 4),
             },
-            "data": {"train_T": int(g0["train_T"]), "test_T": int(g0["test_T"])},
+            "data": {
+                "train_T": int(g0["train_T"]),
+                "test_T": int(g0["test_T"]),
+                "tvc_T": hp["data_set"]["tvc_T"],
+            },
+            "benchmark": {"shooting_T": hp["data_set"]["baseline_T"]},
             **errors(g0),
             "train_time_median": sig(med(g0["train_time"])),
             "steps_median": sig(med(g0["steps"])),
@@ -461,6 +575,32 @@ def mv2020_rbc_discrete(out):
     hp = load(out, f"{prefix}_stochastic_hyperparameters")
     stoch = load(out, f"{prefix}_stochastic")
 
+    # Worst-date accuracy vs the FiPIt reference: at each date, the median across
+    # trajectories of the absolute RELATIVE error (the text's eps_lambda / eps_q --
+    # distinct from the absolute-error matlab_q_abs_* stats), then the max over
+    # dates. Out-of-grid dates (NaN reference) are excluded, as in the text.
+    td = pd.read_parquet(out / f"{prefix}_stochastic_test_df.parquet")
+    td = td.dropna(subset=["q_matlab", "lam_matlab"])
+    rel = td.assign(
+        lam_rel=((td["lam"] - td["lam_matlab"]) / td["lam_matlab"]).abs(),
+        q_rel=((td["q"] - td["q_matlab"]) / td["q_matlab"]).abs(),
+    ).groupby("t")
+    lambda_rel_median_max = rel["lam_rel"].median().max()
+    q_rel_median_max = rel["q_rel"].median().max()
+
+    # Per-date share of trajectories on which the DNN attains a smaller absolute
+    # Euler residual than the reference policy; the text says the share "stays
+    # above one half at nearly every date for both assets", so store the fraction
+    # of dates clearing one half.
+    beats = td.assign(
+        beats_b=td["euler_b"].abs() < td["euler_b_matlab"].abs(),
+        beats_k=td["euler_k"].abs() < td["euler_k_matlab"].abs(),
+    ).groupby("t")[["beats_b", "beats_k"]].mean()
+    frac_dates_beating_ref = {
+        "bond": sig(float((beats["beats_b"] > 0.5).mean()), 3),
+        "capital": sig(float((beats["beats_k"] > 0.5).mean()), 3),
+    }
+
     def det(name):
         j = load(out, f"{prefix}_{name}")
         return {
@@ -472,6 +612,8 @@ def mv2020_rbc_discrete(out):
             "test_euler_mean_abs": sci(j["test_euler_mean_abs"]),
             "log_b_tvc": sig(j["log_b_tvc"], 4),
             "log_k_tvc": sig(j["log_k_tvc"], 4),
+            "log10_b_tvc": log10_trunc(j["log_b_tvc"]),
+            "log10_k_tvc": log10_trunc(j["log_k_tvc"]),
         }
 
     # Annuity check across the three deterministic bond ICs: the observed terminal
@@ -484,7 +626,35 @@ def mv2020_rbc_discrete(out):
         "theory_creditor": sig(cred["c_tilde_annuity_diff"], 4),
         "debtor_minus_neutral": sig(debt["c_tilde_T"] - neut["c_tilde_T"], 4),
         "theory_debtor": sig(debt["c_tilde_annuity_diff"], 4),
+        # Absolute measurement-vs-theory gaps at full precision (the text's
+        # "agree to within 10^{-5} before rounding").
+        "creditor_gap_error": sci(
+            abs(
+                (cred["c_tilde_T"] - neut["c_tilde_T"])
+                - cred["c_tilde_annuity_diff"]
+            ),
+            2,
+        ),
+        "debtor_gap_error": sci(
+            abs(
+                (debt["c_tilde_T"] - neut["c_tilde_T"]) - debt["c_tilde_annuity_diff"]
+            ),
+            2,
+        ),
     }
+
+    # Deterministic transition facts the text cites: the common financing shift
+    # b_T - b_0 (uniform 2 dp so the equality is visible) and the worst deviation
+    # of terminal capital from the closed-form steady state, in percent.
+    b_shift = {
+        name: round(j["b_T"] - j["b_0"], 2)
+        for name, j in (("creditor", cred), ("neutral", neut), ("debtor", debt))
+    }
+    k_T_max_pct_dev = sig(
+        max(abs(j["k_T"] - stoch["k_ss"]) / stoch["k_ss"] for j in (cred, neut, debt))
+        * 100,
+        2,
+    )
 
     return {
         "parameters": {**hp["parameters"], "k_0": hp["initial_conditions"]["k_0"]},
@@ -503,12 +673,30 @@ def mv2020_rbc_discrete(out):
             "tvc_T": hp["data_set"]["tvc_T"],
             "num_train_trajectories": hp["data_set"]["num_train_trajectories"],
             "test_T": hp["data_set"]["test_T"],
+            # Two Euler residuals (capital and bonds) per trajectory-period.
+            "num_train_residuals": 2
+            * hp["data_set"]["num_train_trajectories"]
+            * hp["data_set"]["train_T"],
+            # The paper counts chain states from 1; s_idx0 is 0-based.
+            "chain_start_state": hp["data_set"]["s_idx0"] + 1,
+        },
+        "algorithm": {
+            "steps_per_epoch": hp["stop_set"]["steps_per_epoch"],
+            "max_epochs": hp["stop_set"]["max_epochs"],
+            "num_attempts": hp["stop_set"]["num_attempts"],
         },
         "stopping": {
             "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],
+            # LaTeX-ready display siblings for the prose.
+            "train_loss_threshold_display": sci_threshold(
+                hp["stop_set"]["train_loss_threshold"]
+            ),
+            "test_euler_mean_abs_threshold_display": sci_threshold(
+                hp["stop_set"]["test_euler_mean_abs_threshold"]
+            ),
         },
         "stochastic": {
             "b_0": stoch["b_0"],
@@ -516,6 +704,8 @@ def mv2020_rbc_discrete(out):
             "test_euler_mean_abs": sci(stoch["test_euler_mean_abs"]),
             "log_b_tvc": sig(stoch["log_b_tvc"], 4),
             "log_k_tvc": sig(stoch["log_k_tvc"], 4),
+            "log10_b_tvc": log10_trunc(stoch["log_b_tvc"]),
+            "log10_k_tvc": log10_trunc(stoch["log_k_tvc"]),
             "train_time": sig(stoch["train_time"]),
             "epochs": sig(stoch["epochs"]),
             "matlab": {
@@ -527,16 +717,30 @@ def mv2020_rbc_discrete(out):
                 "resid_mean_ours": sci(stoch["matlab_resid_mean_ours"]),
                 "resid_mean_ref": sci(stoch["matlab_resid_mean_ref"]),
                 "ref_ratio": sig(stoch["matlab_ref_ratio"]),
+                # Two significant digits to match the printed prose ("2.4 x 10^-4").
+                "lambda_rel_median_max": sci(lambda_rel_median_max, 2),
+                "q_rel_median_max": sci(q_rel_median_max, 2),
+                "frac_dates_beating_ref": frac_dates_beating_ref,
             },
         },
         "deterministic": {
+            "num_train_trajectories": load(
+                out, f"{prefix}_det_neutral_hyperparameters"
+            )["data_set"]["num_train_trajectories"],
             "train_loss_threshold": load(out, f"{prefix}_det_neutral_hyperparameters")[
                 "stop_set"
             ]["train_loss_threshold"],
+            "train_loss_threshold_display": sci_threshold(
+                load(out, f"{prefix}_det_neutral_hyperparameters")["stop_set"][
+                    "train_loss_threshold"
+                ]
+            ),
             "creditor": det("det_creditor"),
             "neutral": det("det_neutral"),
             "debtor": det("det_debtor"),
             "annuity_check": annuity_check,
+            "b_shift": b_shift,
+            "k_T_max_pct_dev": k_T_max_pct_dev,
         },
     }
 
@@ -545,27 +749,100 @@ def mv2020_rbc_continuous(out):
     prefix = "mv2020_rbc_continuous"
     hp = load(out, f"{prefix}_stochastic_hyperparameters")
     stoch = load(out, f"{prefix}_stochastic")
+    p = hp["parameters"]
     return {
-        "parameters": {**hp["parameters"], "k_0": hp["initial_conditions"]["k_0"]},
+        "parameters": {**p, "k_0": hp["initial_conditions"]["k_0"]},
+        # Calibration-table display roundings (full precision stays in "parameters"):
+        # the table prints these six at fewer digits than the underlying MV2020 values.
+        "parameters_display": {
+            "delta": sig(p["delta"], 2),
+            "gamma": sig(p["gamma"], 4),
+            "alpha": sig(p["alpha"], 4),
+            "eta": sig(p["eta"], 4),
+            "tau": sig(p["tau"], 4),
+            "R_bar": sig(p["R_bar"], 4),
+        },
         "architecture": {
             "mlp_depth": hp["hc_set"]["mlp_depth"],
             "mlp_width": hp["hc_set"]["mlp_width"],
             "hidden_activation": hp["hc_set"]["hidden_activation"],
             "total_params": int(stoch["total_params"]),
         },
+        "data": {
+            "train_T": hp["data_set"]["train_T"],
+            "tvc_T": hp["data_set"]["tvc_T"],
+            "num_train_trajectories": hp["data_set"]["num_train_trajectories"],
+            "test_T": hp["data_set"]["test_T"],
+            "num_test_trajectories": hp["data_set"]["num_test_trajectories"],
+        },
+        "algorithm": {
+            "steps_per_epoch": hp["stop_set"]["steps_per_epoch"],
+            "max_epochs": hp["stop_set"]["max_epochs"],
+            "num_attempts": hp["stop_set"]["num_attempts"],
+        },
         "stopping": {
             "train_loss_threshold": hp["stop_set"]["train_loss_threshold"],
             "test_euler_mean_abs_threshold": hp["stop_set"][
                 "test_euler_mean_abs_threshold"
             ],
+            "train_loss_threshold_display": sci_threshold(
+                hp["stop_set"]["train_loss_threshold"]
+            ),
+            "test_euler_mean_abs_threshold_display": sci_threshold(
+                hp["stop_set"]["test_euler_mean_abs_threshold"]
+            ),
         },
         "stochastic": {
             "b_0": stoch["b_0"],
             "test_euler_mean_abs": sci(stoch["test_euler_mean_abs"]),
             "log_b_tvc": sig(stoch["log_b_tvc"], 4),
             "log_k_tvc": sig(stoch["log_k_tvc"], 4),
+            "log10_b_tvc": log10_trunc(stoch["log_b_tvc"]),
+            "log10_k_tvc": log10_trunc(stoch["log_k_tvc"]),
             "train_time": sig(stoch["train_time"]),
             "epochs": sig(stoch["epochs"]),
+        },
+        # Alternative initial bond positions (supplementary): only the starting
+        # positions are cited in the text.
+        "stochastic_neutral": {
+            "b_0": load(out, f"{prefix}_stochastic_neutral")["b_0"],
+        },
+        "stochastic_creditor": {
+            "b_0": load(out, f"{prefix}_stochastic_creditor")["b_0"],
+        },
+        "robustness": robustness_sweep(out, prefix),
+    }
+
+
+# The deep-parameter robustness sweep: the ten robust_* bundles behind the
+# supplementary table. The text cites the calibration count, the per-calibration
+# test paths, whether every calibration passed the acceptance criteria, and the
+# nearest-integer steady-state capital of the three calibrations named in prose.
+def robustness_sweep(out, prefix):
+    names = sorted(
+        p.stem[len(f"{prefix}_robust_") :]
+        for p in out.glob(f"{prefix}_robust_*.json")
+        if not p.stem.endswith("_hyperparameters")
+    )
+    if not names:
+        raise FileNotFoundError(f"no {prefix}_robust_* bundles in {out}")
+    runs = {n: load(out, f"{prefix}_robust_{n}") for n in names}
+    num_test = {
+        load(out, f"{prefix}_robust_{n}_hyperparameters")["data_set"][
+            "num_test_trajectories"
+        ]
+        for n in names
+    }
+    if len(num_test) != 1:
+        raise ValueError(f"num_test_trajectories differs across bundles: {num_test}")
+    return {
+        "n_calibrations": len(names),
+        "num_test_trajectories": num_test.pop(),
+        "all_accepted": all(runs[n]["frac_accepted"] == 1.0 for n in names),
+        "k_ss": {
+            "baseline": round(runs["baseline"]["k_ss"]),
+            "patient": round(runs["patient"]["k_ss"]),
+            "impatient": round(runs["impatient"]["k_ss"]),
         },
     }
 
