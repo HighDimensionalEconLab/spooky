@@ -31,7 +31,9 @@ MATLAB_REFERENCE_FILE = str(
     / "mv2020_rbc_reference.npz"
 )
 
-# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (mainFiPItNew.m lines
+# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (Table2a2bCol1/
+# mainFiPIt_RBC_2.m lines 59-71 in the current journal zip; identical in every
+# per-table copy and in the older zips' mainFiPItNew.m lines
 # 60-76): the paper's transition matrix verbatim and the matching (eps_A, eps_R, eps_p)
 # log-deviations from the anchors, in the SAME exo-state ordering (row i of both tables
 # is the same state). Rows are renormalized in the solver to wash out the rounding.

@@ -148,6 +148,7 @@ class PolicyMLPSettings:
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
     b_scale: float | None = None  # None -> output y_0 at the IC
+    head_init_scale: float = 1e-3  # sd of the near-zero head kernel init
     exo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)  # inverse AR(1) ergodic sd
 
 
@@ -184,7 +185,7 @@ class PolicyMLP(nnx.Module):
         self.head = nnx.Linear(
             settings.mlp_width,
             2,
-            kernel_init=nnx.initializers.normal(1e-3),
+            kernel_init=nnx.initializers.normal(settings.head_init_scale),
             dtype=dtype,
             param_dtype=dtype,
             rngs=rngs,
@@ -797,6 +798,7 @@ def mv2020_rbc_continuous(
         "hc_set": asdict(hc_set),
         "data_set": asdict(data_set),
         "stop_set": asdict(stop_set),
+        "opt_set": asdict(opt_set),
         "initial_conditions": {"k_0": k_0, "b_0": b_0},
     }
     return results, {

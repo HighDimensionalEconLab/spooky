@@ -34,7 +34,9 @@ MATLAB_REFERENCE_FILE = str(
     / "mv2020_rbc_reference.npz"
 )
 
-# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (mainFiPItNew.m lines
+# 8-state Markov chain from Mendoza & Villalvazo, RED 2020 (Table2a2bCol1/
+# mainFiPIt_RBC_2.m lines 59-71 in the current journal zip; identical in every
+# per-table copy and in the older zips' mainFiPItNew.m lines
 # 60-76): the paper's transition matrix verbatim and the matching (eps_A, eps_R, eps_p)
 # log-deviations from the anchors, in the SAME exo-state ordering (row i of both tables
 # is the same state). Rows are renormalized in the solver to wash out the rounding.
@@ -128,6 +130,7 @@ class PolicyMLPSettings:
     k_scale: float | None = None  # None -> k_0
     b_center: float | None = None  # None -> b_0
     b_scale: float | None = None  # None -> output y_0 at the IC
+    head_init_scale: float = 1e-4  # sd of the near-zero head kernel init
     exo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)  # inverse exo-state sd
 
 
@@ -164,7 +167,7 @@ class PolicyMLP(nnx.Module):
         self.head = nnx.Linear(
             settings.mlp_width,
             2,
-            kernel_init=nnx.initializers.normal(1e-4),
+            kernel_init=nnx.initializers.normal(settings.head_init_scale),
             dtype=dtype,
             param_dtype=dtype,
             rngs=rngs,
@@ -957,6 +960,7 @@ def mv2020_rbc_discrete(
         "hc_set": asdict(hc_set),
         "data_set": asdict(data_set),
         "stop_set": asdict(stop_set),
+        "opt_set": asdict(opt_set),
         "initial_conditions": {"k_0": k_0, "b_0": b_0},
     }
     return results, {
