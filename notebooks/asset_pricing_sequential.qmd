@@ -37,7 +37,7 @@ matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 
 Two helpers reused across the runs below.
 
-`plot_run` — a 1×2 figure with the learned price $\hat{p}(t)$ against the
+`plot_run` — a 1×2 figure with the learned price $p_\theta(t)$ against the
 fundamental $p_f(t)$ on the left and the relative price error on the right. A
 dotted vertical line marks the maximum training horizon, so everything to its
 right is pure extrapolation.
@@ -46,7 +46,7 @@ right is pure extrapolation.
 def plot_run(test_df, train_T, title):
     fig, (ax_p, ax_e) = plt.subplots(1, 2, figsize=(10, 4))
     ax_p.plot(test_df["t"], test_df["p_f"], "k--", label=r"$p_f(t)$ fundamental")
-    ax_p.plot(test_df["t"], test_df["p_t"], "C0", label=r"$\hat{p}(t)$ NN")
+    ax_p.plot(test_df["t"], test_df["p_t"], "C0", label=r"$p_\theta(t)$ NN")
     ax_p.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
     ax_p.set(xlabel="t", ylabel="price", title="prices")
     ax_p.legend(fontsize=8)
@@ -136,7 +136,7 @@ plot_run(frames["test_df"], results["train_T"], "Baseline (g=-0.1, defaults, tes
 plt.show()
 ```
 
-Two diagnostics not covered by `plot_run`: the price bubble $\hat{p}(t) - p_f(t)$
+Two diagnostics not covered by `plot_run`: the price bubble $p_\theta(t) - p_f(t)$
 and the Euler (pricing) residual, both of which should sit on zero where the
 solution is accurate.
 
@@ -147,7 +147,7 @@ fig, (ax_b, ax_r) = plt.subplots(1, 2, figsize=(10, 4))
 ax_b.plot(test_df["t"], test_df["p_bubble"], "C0")
 ax_b.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
 ax_b.axvline(train_T, color="0.3", linestyle=":")
-ax_b.set(xlabel="t", ylabel="bubble", title=r"bubble $\hat{p}(t) - p_f(t)$")
+ax_b.set(xlabel="t", ylabel="bubble", title=r"bubble $p_\theta(t) - p_f(t)$")
 ax_r.plot(test_df["t"], test_df["euler_residual"], "C0")
 ax_r.axhline(0.0, color="k", linestyle="--", linewidth=0.8)
 ax_r.axvline(train_T, color="0.3", linestyle=":")

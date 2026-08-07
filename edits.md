@@ -1,43 +1,14 @@
 # Edits
 
-Running list of planned/flagged edits from the figure review.
+Changes on this branch affecting the paper and its replication.
 
-1. **Paper text: recursive BGP hypothesis class changed** — the working-paper draft
-   (spooky-boundaries.pdf, BGP recursive section) describes the policy network as
-
-   $$k'_\theta(k, z) \equiv z \cdot \mathrm{NN}\!\left(\tfrac{k}{z},\, z;\, \theta\right),$$
-
-   i.e. two inputs, with $z$ retained so homogeneity is only encouraged. The code
-   now implements the exactly homothetic (univariate) variant flagged in the
-   draft's footnote:
-
-   $$k'_\theta(k, z) \equiv z \cdot k_{\mathrm{scale}} \cdot
-   \mathrm{softplus}\!\left(\mathrm{NN}\!\left(\tfrac{\kappa - \kappa_0}{\kappa_0};\,
-   \theta\right)\right), \qquad \kappa = \tfrac{k}{z},\quad
-   \kappa_0 = \tfrac{k_0}{z_0},$$
-
-   so the single input is the detrended state normalized by the initial condition
-   only (no steady-state or solution information), and homogeneity of degree one in
-   $(z, k)$ holds exactly by construction. The revised text needs to replace the
-   two-input description with this one.
-2. **Fix the asset-pricing notebooks** — TODO: the three notebooks
-   (`notebooks/asset_pricing_sequential.qmd`, `_annotated.qmd`, `_lm_annotated.qmd`)
-   still mention transversality/TVC, which was removed from the solver and results
-   on 2026-07-08 (they may break on render if they read `transversality_residual`),
-   and still use the old `\hat{p}` notation instead of `p_theta`. Re-render after
-   fixing (`uv run quarto render notebooks`).
-3. **Hard initial conditions (R1)** — TODO: add deliberately challenging ICs to the
-   IC figure(s), including cases where the method degrades; show failures honestly
-   rather than only successes.
-4. **Network-size comparison (R2)** — TODO: systematic width/depth sweep
-   (e.g. 3×8 → 4×128): accuracy, convergence, stability by size, to quantify the
-   marginal benefit of overparameterization. Partial pieces exist (3×32 vs 4×128
-   equivalence; the two-input ablation).
-5. **Minimum-norm quantification (R2)** — TODO/consider: report solution norms and
-   contrast against TVC-violating solutions (e.g. from the weak-inductive-bias
-   two-input variant) to make the minimum-norm mechanism measurable.
-6. **`mv2020_rbc_discrete_tvc.py`** — keep for now (decided 2026-07-11): the
-   TVC-enforcing variant of the discrete MV solver (no-Ponzi penalty row in the
-   loss + exact-TVC acceptance gate), counterpart to the main solver where TVC
-   holds without enforcement. Revisit whether the paper needs it before
-   submission.
+- `mv2020_rbc_reference/regenerate_reference.sh` now wipes the work dir and requires
+  the journal's baseline RBC solver `Table2a2bCol1/mainFiPIt_RBC_2.m`, so a fresh
+  download is the only source of files and a missing solver fails loudly.
+- Regenerated `mv2020_rbc_reference.npz` on that solver's 60-point capital grid. The
+  reference Euler residual mean falls to 2.77e-5 from 3.17e-5 and `matlab.ref_ratio`
+  moves 0.157 -> 0.179; the discrete solve itself is unchanged.
+- Top-level README: full replication is ~10 minutes cold / ~7 warm, not ~8 / ~5.
+- `replication/README.md` no longer lists the non-core extras run by
+  `generate_extra_results.sh`.
+- Updated notebooks to match the current solvers and replication settings.

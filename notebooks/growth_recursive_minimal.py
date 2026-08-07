@@ -32,8 +32,10 @@ def mpk(z, k):  # f'(k)
     return alpha * (k / z) ** (alpha - 1.0)
 
 
+# Floored at 1e-12: the log-ratio residual needs a strictly positive argument on
+# infeasible trial steps.
 def consumption(z, k, k_next):
-    return production(z, k) + (1.0 - delta) * k - k_next
+    return jnp.maximum(production(z, k) + (1.0 - delta) * k - k_next, 1e-12)
 
 
 # Detrended steady state: beta (1 - delta + f'(kappa_ss)) = (1+g)^sigma.

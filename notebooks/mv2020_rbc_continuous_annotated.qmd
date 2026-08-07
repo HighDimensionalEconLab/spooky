@@ -4,15 +4,10 @@ title: "MV (RED 2020) RBC — Continuous — Annotated"
 
 ## Setup
 
-[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
-
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
-2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
-3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
-
+[JAX](https://jax.readthedocs.io) supplies three composable program transformations on Python code — [compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via `jax.jit`, forward- and reverse-mode [auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and friends, and [vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap` — and all three appear below.
 The policy network is built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
 
-Unlike the [recursive-growth notebook](growth_recursive_annotated.qmd), this model converges reliably in **single precision** — `float32` is the production default here and is much faster than 64-bit — so we do *not* switch on `jax_enable_x64`. We still force the highest-precision matmul *before* creating any array, then import everything we need.
+This model converges reliably in **single precision**: `float32` is the production default here and is much faster than 64-bit, so we do *not* switch on `jax_enable_x64`. We still force the highest-precision matmul *before* creating any array, then import everything we need.
 
 This notebook also assumes you have installed `ffmpeg` for the training video. For example, on macOS use [Homebrew](https://brew.sh): `brew install ffmpeg`. The `SAVE_VIDEO` switch below records a per-step training snapshot and renders the animation; set it to `False` to skip both while iterating.
 
@@ -207,7 +202,7 @@ closed form as a reference line.
 
 ```{python}
 # Initial condition and structural scalars (MATLAB FiPIT mv2020_rbc reference; note beta * R_bar = 1).
-k_0 = 731.0          # initial capital
+k_0 = 630.0          # initial capital
 b_0 = 0.0            # initial net foreign bonds
 sigma = 2.0          # CRRA curvature
 omega = 1.8461       # GHH labor-supply curvature
@@ -331,7 +326,9 @@ tensor-product **Gauss–Hermite** cubature: a one-dimensional Gauss–Hermite r
 rescaled to the standard normal (nodes $\times\sqrt2$, weights $/\sqrt\pi$), taken as a
 Cartesian product over the three dimensions ($3^3 = 27$ nodes), then **correlated** by
 $\varepsilon = \mathrm{chol}\cdot u$ with $u \sim N(0, I_3)$ at the base nodes. The same
-Cholesky factor correlates the simulator's innovation draws.
+Cholesky factor correlates the simulator's innovation draws. Gauss–Hermite is the
+transparent choice here; the production driver defaults instead to the 19-node Stroud
+degree-5 rule (`--quadrature_rule`), which is what the paper reports.
 
 This $\varepsilon = u\,\mathrm{chol}^{\top}$ map is the **reparameterization trick**:
 the correlated nodes (and the simulated shock path) are a deterministic, *differentiable*
@@ -540,14 +537,11 @@ class PolicyMLP(nnx.Module):
 
 ## Splitting weights from structure
 
-A Flax NNX `Module` bundles the trainable parameters $\theta$ (the affine weights and
-biases) with everything static (layer sizes, the `silu` forward pass). To hand the
-solver just the weights,
+A Flax NNX `Module` bundles the trainable parameters $\theta$ with everything static —
+layer sizes and the `silu` forward pass.
 [`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
-separates the module into a static **`graphdef`** and the **`theta`** pytree it
-optimizes;
-[`nnx.merge`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
-rebuilds an identical, callable policy. The round-trip is exact:
+peels off the **`theta`** pytree the solver optimizes, leaving a static **`graphdef`**;
+`nnx.merge` rebuilds an identical, callable policy from the pair.
 
 The `nnx.Rngs` stream is reserved for the network initialization; one explicit PRNG
 key chain (`sampler_key`, split off the same stream) covers every data draw below —
@@ -563,6 +557,35 @@ merged = nnx.merge(graphdef, theta)
 ic_state = jnp.concatenate([jnp.array([k_0, b_0]), exo_0])
 bool(jnp.allclose(policy_net(ic_state), merged(ic_state)))
 ```
+
+## What the least squares is estimating
+
+Write the model as residuals $\ell(x; f_\theta)$ that vanish at a solution — here
+$x=(k,b,z_A,z_R,z_p)$ and $f_\theta$ the policy $(k',b')$. Rather than fix a grid on
+the state space, we draw the *initial* state from $\mu_0$ and the innovations from
+$\mu_\epsilon$, and let the policy generate the states it is scored on:
+
+$$
+\min_{\theta}\ \mathbb{E}_{x_0\sim\mu_0,\ \epsilon_{1:T}\overset{\mathrm{iid}}{\sim}\mu_\epsilon}
+\!\left[\frac{1}{T}\sum_{t=0}^{T-1}\left\|\ell\!\left(x_t^{\theta}; f_\theta\right)\right\|_2^2\right],
+\qquad x_{t+1}^{\theta}=h\!\left(x_t^{\theta},\epsilon_{t+1}; f_\theta\right),
+$$
+
+with the empirical counterpart over
+$\mathcal{D}=\{(x_{m,0},\epsilon_{m,1:T})\}_{m=1}^{M}$,
+
+$$
+\min_{\theta}\ \frac{1}{MT}\sum_{m=1}^{M}\sum_{t=0}^{T-1}
+\left\|\ell\!\left(x_{m,t}^{\theta}; f_\theta\right)\right\|_2^2 .
+$$
+
+Here $M=8$, $T=40$, each $\epsilon_{m,t}\in\mathbb{R}^3$ is a correlated innovation
+vector, and $\mu_0$ is a point mass at $(k_0,b_0)$. $\mathcal{D}$ is fixed independently
+of $\theta$ while the states $x_{m,t}^{\theta}$ move with it, so the solver
+differentiates through `simulate` — which is what the `chol` reparameterization above
+makes possible. Each epoch redraws $\mathcal{D}$: the objective the solver sees is a
+fresh Monte Carlo estimate of the same population problem, which is why early-stopping
+on a newly drawn lifetime is an out-of-sample check rather than a training statistic.
 
 ## The optimizer
 
@@ -635,14 +658,14 @@ Here we use the Levenberg–Marquardt where we solve for the overparameterized v
 
 
 ```{python}
-# See the production code for more tuned solver parameters
 solver = LevenbergMarquardt(
     residual_fn,
     has_aux=True,
-    init_damping=2.0e-6,
+    init_damping=2.2e-6,
     geodesic_acceleration=True,
-    damping_decrease=0.3,
-    damping_increase=8.0,
+    geodesic_acceptance_ratio=0.897,
+    damping_decrease=0.352,
+    damping_increase=9.57,
 )
 ```
 

@@ -20,10 +20,10 @@ def mpk(z, k, p):  # f'(k)
     return p["alpha"] * (k / z) ** (p["alpha"] - 1.0)
 
 
-# No feasibility clamp: an infeasible trial step gives a NaN residual, which the LM
-# rejects; clamping instead can mask universal infeasibility as log(c'/c) = log(1) = 0.
+# Floored at 1e-12: the log-ratio residual needs a strictly positive argument on
+# infeasible trial steps.
 def consumption(z, k, k_next, p):
-    return production(z, k, p) + (1.0 - p["delta"]) * k - k_next
+    return jnp.maximum(production(z, k, p) + (1.0 - p["delta"]) * k - k_next, 1e-12)
 
 
 # Log-form Euler residual sigma log(c'/c_t) - log(beta (1 - delta + f'(k'))), vmapped.

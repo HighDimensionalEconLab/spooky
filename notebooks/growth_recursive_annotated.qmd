@@ -3,12 +3,7 @@ title: "Growth Recursive — Annotated"
 ---
 
 ## Setup
-[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
-
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
-2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
-3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
-
+[JAX](https://jax.readthedocs.io) supplies three composable program transformations on Python code — [compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via `jax.jit`, forward- and reverse-mode [auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and friends, and [vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap` — and all three appear below.
 The neural networks and function approximations are built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
 
 First, JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul *before* creating any array, then import everything we need.
@@ -44,7 +39,7 @@ optimizer, which exploits the nonlinear-least-squares structure to converge quic
 with little to no tuning.
 
 ```{python}
-WIDTH = 16          # hidden width of the policy network
+WIDTH = 32          # hidden width of the policy network
 SEED = 0
 TRAIN_T = 40        # horizon the Euler equation is collocated on
 TEST_T = 50         # horizon for evaluation / plotting
@@ -136,10 +131,10 @@ def mpk(z, k, p):  # f'(k), kinked at kappa = kappa_thr
     base = p.a * p.alpha * (k / z) ** (p.alpha - 1.0)
     return jnp.where(k / z > p.kappa_thr, p.b1 * base, base)
 
-# No feasibility clamp: an infeasible trial step gives a NaN residual, which the LM
-# rejects; clamping instead can mask universal infeasibility as log(c'/c) = log(1) = 0.
+# Floored at 1e-12: the log-ratio residual needs a strictly positive argument on
+# infeasible trial steps.
 def consumption(z, k, k_next, p):
-    return production(z, k, p) + (1.0 - p.delta) * k - k_next
+    return jnp.maximum(production(z, k, p) + (1.0 - p.delta) * k - k_next, 1e-12)
 
 @functools.partial(jax.vmap, in_axes=(0, None, None))
 def euler_residual(state, policy, p):
@@ -181,16 +176,11 @@ def simulate(state0, T, policy, p):
 
 ## The hypothesis class $k'_\theta$
 
-Good numerical parameterizations separate internal NN coordinates from economic
-units. Inputs should be centered near zero with roughly order-one dispersion whenever
-possible; this keeps activations, derivatives, and the least-squares Jacobian better
-conditioned. The output should then be rescaled only after the network so the raw
-network scale cannot distort the economic magnitude. An anchored output map also
-makes a small final layer represent a simple, nearly flat initial function.
-
-We approximate the policy with a network that is **homothetic by construction**. It
-reads the scale-free state $\log\kappa=\log(k/z)$ and multiplies a normalized positive
-output by $z$,
+The generic recipe — hand the network coordinates that are already near zero with
+order-one dispersion, and restore economic units only after it — has an exact form
+here. We approximate the policy with a network that is **homothetic by construction**:
+it reads the scale-free state $\log\kappa=\log(k/z)$ and multiplies a normalized
+positive output by $z$,
 
 $$
 k'_\theta(z,k)=z\,U\!\left(r_\theta(\log(k/z))\right),
@@ -198,17 +188,14 @@ k'_\theta(z,k)=z\,U\!\left(r_\theta(\log(k/z))\right),
 U(r)=\frac{\operatorname{softplus}(2\log(2)r)}{\log(2)}.
 $$
 
-The transform has domain $r\in\mathbb R$, range $U(r)\in(0,\infty)$, and satisfies
-$U(0)=U'(0)=1$. Thus a near-zero head initializes at the flat positive policy $k'=z$
-with unit local sensitivity. The log ratio removes units, is zero at $k/z=1$, and
-keeps the relevant state variation order one without a data-derived normalization.
-Multiplication by $z$ restores the economic level only after the network. No $g$,
-initial condition, calculated normalization, or steady state enters the approximator.
-Since $U'(0)=1=O(1)$, raw-head perturbations also translate into order-one relative
-changes in $k'/z$ near initialization rather than vanishing or exploding through the
-output transform.
-Moreover, scaling both state variables by $\lambda>0$ leaves $\log(k/z)$ unchanged
-and scales the output by $\lambda$, so
+The log ratio removes units, is zero at $k/z=1$, and keeps the state variation order
+one without a data-derived normalization; multiplying by $z$ restores the economic
+level only after the network. The transform $U$ has domain $r\in\mathbb R$, range
+$(0,\infty)$, and $U(0)=U'(0)=1$, so a near-zero head initializes at the flat positive
+policy $k'=z$ and raw-head perturbations translate into order-one relative changes in
+$k'/z$ rather than vanishing or exploding. No $g$, initial condition, calculated
+normalization, or steady state enters the approximator. Scaling both state variables by
+$\lambda>0$ leaves $\log(k/z)$ unchanged and scales the output by $\lambda$, so
 $k'_\theta(\lambda z,\lambda k)=\lambda k'_\theta(z,k)$. Activations are `silu`
 (smooth, like `tanh` but unsaturating on one side).
 
@@ -236,14 +223,11 @@ class HomotheticPolicyMLP(nnx.Module):
 
 ## Splitting weights from structure
 
-A Flax NNX `Module` bundles the trainable parameters $\theta$ (the affine weights and
-biases) with everything static (layer sizes, the `silu`/`softplus` forward pass). To
-hand the solver just the weights,
+A Flax NNX `Module` bundles the trainable parameters $\theta$ with everything static —
+layer sizes and the `silu`/`softplus` forward pass.
 [`nnx.split`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
-separates the module into a static **`graphdef`** and the **`theta`** pytree it
-optimizes;
-[`nnx.merge`](https://flax.readthedocs.io/en/latest/nnx_basics.html#splitting-and-merging)
-rebuilds an identical, callable policy. The round-trip is exact:
+peels off the **`theta`** pytree the solver optimizes, leaving a static **`graphdef`**;
+`nnx.merge` rebuilds an identical, callable policy from the pair:
 
 ```{python}
 demo = HomotheticPolicyMLP(rngs=nnx.Rngs(SEED))
@@ -251,6 +235,35 @@ graphdef, theta = nnx.split(demo, nnx.Param)
 demo2 = nnx.merge(graphdef, theta)
 bool(demo(jnp.array([z_0, 0.4])) == demo2(jnp.array([z_0, 0.4])))
 ```
+
+## What the least squares is estimating
+
+Write the model as residuals $\ell(x; f_\theta)$ that vanish at a solution — here
+$x=(z,k)$ and $f_\theta = k'_\theta$. Rather than fix a grid on the state space, we draw
+the *initial* state from $\mu_0$ and let the policy generate the states it is scored on:
+
+$$
+\min_{\theta}\ \mathbb{E}_{x_0\sim\mu_0}\!\left[\frac{1}{T}\sum_{t=0}^{T-1}
+\ell\!\left(x_t^{\theta}; f_\theta\right)^2\right],
+$$
+
+$$
+x_0^{\theta}=x_0,\qquad x_{t+1}^{\theta}=h\!\left(x_t^{\theta}; f_\theta\right).
+$$
+
+Drawing $M$ initial conditions gives the training set
+$\mathcal{D}=\{x_{m,0}\}_{m=1}^{M}$ and the empirical problem the solver actually
+minimizes,
+
+$$
+\min_{\theta}\ \frac{1}{MT}\sum_{m=1}^{M}\sum_{t=0}^{T-1}
+\ell\!\left(x_{m,t}^{\theta}; f_\theta\right)^2 .
+$$
+
+$\mathcal{D}$ is fixed independently of $\theta$, but the states $x_{m,t}^{\theta}$ move
+with it, so the solver differentiates through `simulate`. The baseline below is $M=1$,
+$\mu_0$ a point mass at $(z_0,k_0)$. Note what is *absent*: no terminal condition, no
+steady state, no transversality condition enters the objective.
 
 ## The optimizer
 
@@ -286,14 +299,13 @@ def log_tvc_residual(state0, T, policy, p):
 
 `train_policy` builds a fresh homothetic net with no economic or initial-condition
 normalization, splits out $\theta$, and runs the LM solve under
-[`MultiStart`](https://highdimensionaleconlab.github.io/nlls_gram/multi_start/), which
-retries from a fresh initialization whenever the Euler loss fails to converge. It
-follows a good general pattern for these ML solvers: **let the method solve fast, then
-check the economics ex post.** The smooth net's inductive bias almost always selects the
-stable saddle path, but the same tiny Euler residual can occasionally be met by a
-*bubble* — a path that satisfies the Euler equation while capital runs away — so we
-report the transversality term after the solve as a diagnostic (below). The first solve
-starts from `nnx.Rngs(seed)`, and `accept` gates on the Euler loss.
+[`MultiStart`](https://highdimensionaleconlab.github.io/nlls_gram/multi_start/) — the
+first attempt from `nnx.Rngs(seed)`, retrying from a fresh initialization whenever
+`accept`'s Euler-loss gate fails. The smooth net's inductive bias almost always selects
+the stable saddle path, but the same tiny Euler residual can occasionally be met by a
+*bubble* — a path that satisfies the Euler equation while capital runs away — which is
+what the diagnostic above catches: **let the method solve fast, then check the economics
+ex post.**
 
 ```{python}
 def train_policy(p, train_ics, seed, n_steps=N_STEPS, n_attempts=3):
