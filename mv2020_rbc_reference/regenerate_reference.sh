@@ -24,18 +24,15 @@ if [[ -z "$MATLAB_BIN" ]]; then
     fi
 fi
 
-# 1. Download + unzip (cached: skip the download if the zip is already present).
+# 1. Download + unzip into a fresh work dir, the only source of files here.
+rm -rf "$WORK"
 mkdir -p "$WORK"
 ZIP="$WORK/ReplicationFiles.zip"
-[[ -f "$ZIP" ]] || curl -fL -o "$ZIP" "$URL"
+curl -fL -o "$ZIP" "$URL"
 unzip -o -q "$ZIP" -d "$WORK"
 
-# 2. Locate the FiPIT solver script. The current journal zip (19-424) ships
-# per-table directories, each with a dedicated RBC solver (mainFiPIt_RBC_2.m);
-# the baseline calibration is Table2a2bCol1. Older zips shipped a single
-# mainFiPItNew.m, accepted as a fallback.
+# 2. Locate the RBC solver for the baseline calibration, Table2a2bCol1.
 MAIN=$(find "$WORK" -path '*Table2a2bCol1*' -name mainFiPIt_RBC_2.m -print -quit)
-[[ -n "$MAIN" ]] || MAIN=$(find "$WORK" -name mainFiPItNew.m -print -quit)
 [[ -n "$MAIN" ]] || { echo "no FiPIt RBC solver script found under $WORK" >&2; exit 1; }
 FIPIT_DIR=$(cd "$(dirname "$MAIN")" && pwd)  # absolute, for MATLAB cd
 echo "==> FiPIT dir: $FIPIT_DIR"

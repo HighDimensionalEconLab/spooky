@@ -3,12 +3,7 @@ title: "Growth Sequential — Annotated"
 ---
 
 ## Setup
-[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
-
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
-2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
-3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
-
+[JAX](https://jax.readthedocs.io) supplies three composable program transformations on Python code — [compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via `jax.jit`, forward- and reverse-mode [auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and friends, and [vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap` — and all three appear below.
 The neural networks and function approximations are built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
 
 First, JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul *before* creating any array, then import everything we need.
@@ -112,17 +107,12 @@ flat path $k_0$ when the final layer starts near zero. A Flax NNX
 weights, $\theta$, as attributes — much like an ordinary Python class — and
 `__call__` defines the forward pass for a single scalar $t$.
 
-There are two separate conditioning goals in an ML approximation. Inputs should be
-centered near zero and have roughly unit variance so the hidden activations and the
-Jacobian seen by the optimizer stay on comparable scales. The raw output should then
-be mapped back into economic units *after* the network, so changing the network's
-internal scale does not change the scale of capital. This example implements the
-output side with $k_0U(\cdot)$; it leaves the short scalar time grid unscaled for
-transparency. On a longer or irregular grid, centering and scaling $t$ would be the
-natural additional step. The anchored output and small head kernel together make the
-initial function nearly flat at $k_0$. Moreover, $U'(0)=1=O(1)$ means an order-one
-raw-head change produces an order-one *relative* change in capital near initialization,
-so the output transform neither suppresses nor magnifies the optimizer's Jacobian.
+Economic units are restored *after* the network, as $k_0U(\cdot)$: the network's
+internal scale therefore cannot set the scale of capital, and together with a small
+head kernel this makes the initial function nearly flat at $k_0$. Because
+$U'(0)=1=O(1)$, an order-one raw-head change produces an order-one *relative* change
+in capital, so the output transform neither suppresses nor magnifies the optimizer's
+Jacobian. The short scalar time grid is left in calendar units for transparency.
 
 ```{python}
 # Normalized positive transform: U(0) = U'(0) = 1 and U(x) in (0, inf).
@@ -192,11 +182,15 @@ Collocating the Euler equation on the training grid turns solving into nonlinear
 least squares over the weights $\theta$. The Euler equation is second order — it
 links $k_t, k_{t+1}, k_{t+2}$ — so a path needs **two** boundary conditions. We
 impose the initial condition $k_\theta(0) = k_0$ as one extra residual row and let
-the smooth network's inductive bias, together with the positivity floor on
-consumption that penalizes explosive paths, supply the second one by selecting the
-stable saddle path — transversality is then verified after the fact in the results
-rather than enforced. The objective stacks the Euler residual at each training time
-together with the initial-condition residual $k_\theta(0) - k_0$,
+the smooth network's inductive bias supply the second one. The feasible paths that
+transversality rules out over-accumulate toward the maximal sustainable capital
+$k^{*}_{\max}\gg k_{ss}$, where output only offsets depreciation and consumption
+vanishes; starting from the same $k_0$ they must climb far higher over the same
+horizon, so they are *steeper* than the saddle path. A hypothesis class biased toward
+flat interpolants therefore selects the saddle path on its own — transversality is
+verified after the fact in the results rather than enforced. The objective stacks the
+Euler residual at each training time together with the initial-condition residual
+$k_\theta(0) - k_0$,
 
 $$
 \min_{\theta}\ \sum_{i} r_i(\theta)^2, \qquad

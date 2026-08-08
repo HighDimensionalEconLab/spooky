@@ -320,7 +320,10 @@ opposite steady states.
 
 ```{python}
 butterfly = dict(
-    a=0.5, b_1=3.0, b_2=2.5, hc_set=HomotheticPolicyMLPSettings(mlp_depth=4),
+    a=0.5, b_1=3.0, b_2=2.5,
+    hc_set=HomotheticPolicyMLPSettings(
+        mlp_width=32, mlp_depth=4, hidden_activation="silu",
+    ),
     data_set=DataSettings(settle_T=400),
     stop_set=StoppingCriteria(
         num_attempts=8, max_steps=1280,

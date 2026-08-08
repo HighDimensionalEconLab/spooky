@@ -26,8 +26,9 @@ Economic Dynamics* 37.
 bash mv2020_rbc_reference/regenerate_reference.sh
 ```
 
-It downloads the RED package, applies two edits to the downloaded `mainFiPItNew.m`
-(a portable MFiles path, and `pKappa = 1.1` for the RBC case), runs it headless in
-MATLAB, and rebuilds `mv2020_rbc_reference.npz`. Set `MATLAB_BIN` to override the
+It downloads the RED package into a fresh work dir, applies two edits to the
+baseline RBC solver `Table2a2bCol1/mainFiPIt_RBC_2.m` (a portable MFiles path, and
+`pKappa = 1.1` for the RBC case), runs it headless in MATLAB, and rebuilds
+`mv2020_rbc_reference.npz`. Set `MATLAB_BIN` to override the
 MATLAB executable (default: `/Applications/MATLAB_R2026a.app/bin/matlab`, else
 `matlab` on `PATH`).

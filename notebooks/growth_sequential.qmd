@@ -38,8 +38,8 @@ matplotlib.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
 
 Two helpers reused across the runs below.
 
-`plot_run` — a 2×2 figure: the learned capital $\hat{k}(t)$ and consumption
-$\hat{c}(t)$ against their shooting-method baselines $\bar{k}(t)$, $\bar{c}(t)$ on
+`plot_run` — a 2×2 figure: the learned capital $k_\theta(t)$ and consumption
+$c_\theta(t)$ against their shooting-method baselines $\bar{k}(t)$, $\bar{c}(t)$ on
 the top row, and the corresponding relative errors on the bottom. A dotted
 vertical line marks the maximum training horizon, so everything to its right is
 pure extrapolation.
@@ -49,12 +49,12 @@ def plot_run(test_df, train_T, title):
     fig, axes = plt.subplots(2, 2, figsize=(10, 7))
     ax_k, ax_c, ax_ke, ax_ce = axes.ravel()
     ax_k.plot(test_df["t"], test_df["k_baseline"], "k--", label=r"$\bar{k}(t)$ baseline")
-    ax_k.plot(test_df["t"], test_df["k"], "C0", label=r"$\hat{k}(t)$ NN")
+    ax_k.plot(test_df["t"], test_df["k"], "C0", label=r"$k_\theta(t)$ NN")
     ax_k.axvline(train_T, color="0.3", linestyle=":", label="train horizon")
     ax_k.set(xlabel="t", ylabel="capital", title="capital")
     ax_k.legend(fontsize=8)
     ax_c.plot(test_df["t"], test_df["c_baseline"], "k--", label=r"$\bar{c}(t)$ baseline")
-    ax_c.plot(test_df["t"], test_df["c"], "C0", label=r"$\hat{c}(t)$ NN")
+    ax_c.plot(test_df["t"], test_df["c"], "C0", label=r"$c_\theta(t)$ NN")
     ax_c.axvline(train_T, color="0.3", linestyle=":")
     ax_c.set(xlabel="t", ylabel="consumption", title="consumption")
     ax_c.legend(fontsize=8)
@@ -212,7 +212,7 @@ The butterfly production function $f(\kappa) = a\,\max(\kappa^\alpha,\,b_1
 creating **two** stable steady states — a low one below the kink and a high one
 above it. Which steady state the economy reaches depends on which side of the
 threshold the initial capital starts: this is the "butterfly" (sensitive
-dependence on the starting capital). Here the policy is the time path $\hat{k}(t)$
+dependence on the starting capital). Here the policy is the time path $k_\theta(t)$
 itself, trained only on the Euler equation and the initial condition — it is never
 told which steady state to aim for. We pick two interior initial conditions that
 bracket the threshold — one just below it, one just above — and watch them fall to
@@ -220,7 +220,11 @@ opposite steady states.
 
 ```{python}
 butterfly = dict(
-    a=0.5, b_1=3.0, b_2=2.5, hc_set=SequentialMLPSettings(mlp_depth=4),
+    a=0.5, b_1=3.0, b_2=2.5,
+    hc_set=SequentialMLPSettings(
+        mlp_width=32, mlp_depth=4,
+        hidden_activation="tanh", last_activation="unit_softplus",
+    ),
     data_set=DataSettings(train_t_min=0, train_t_max=29, test_T=50, settle_T=50),
     stop_set=StoppingCriteria(
         num_attempts=6,

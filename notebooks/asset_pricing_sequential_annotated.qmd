@@ -3,12 +3,7 @@ title: "Asset Pricing Sequential — Annotated"
 ---
 
 ## Setup
-[JAX](https://jax.readthedocs.io) is a package providing three composable program transformations on Python code:
-
-1. [Compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via the `jax.jit` command
-2. [Auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and related functions for forward and reverse-mode auto-differentiation
-3. [Vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap`
-
+[JAX](https://jax.readthedocs.io) supplies three composable program transformations on Python code — [compilation](https://docs.jax.dev/en/latest/jit-compilation.html) via `jax.jit`, forward- and reverse-mode [auto-differentiation](https://docs.jax.dev/en/latest/automatic-differentiation.html) via `jax.grad` and friends, and [vectorization](https://docs.jax.dev/en/latest/automatic-vectorization.html) via `jax.vmap` — and all three appear below.
 The neural networks and function approximations are built with [Flax NNX](https://flax.readthedocs.io/en/latest/nnx_basics.html).
 
 First, JAX defaults to 32-bit floats; we switch on 64-bit and the most accurate matmul *before* creating any array, then import everything we need.
@@ -83,17 +78,12 @@ p_f_test = H[0] + H[1] * y_test
 
 We approximate the price function $p_\theta(t)$, where $\theta \in \Theta$ are the parameters of the approximation class. In the baseline below, we use a "neural network" with nested affine maps using `tanh` as the source of nonlinearity (i.e. the activation function) and end with a `softplus`, $\operatorname{softplus}(x) = \log(1 + e^x)$ — a smooth, always-positive map — at the "head" so the price stays positive. A Flax NNX [`nnx.Module`](https://flax.readthedocs.io/en/latest/nnx_basics.html) holds its weights, $\theta$, as attributes — much like an ordinary Python class — and `__call__` defines the forward pass for a single scalar $t$.
 
-In a larger ML approximation, we would usually center and scale the inputs so their
-typical values are near zero with order-one dispersion, then restore the economic
-units after the network with a separate output scale or structural transform. This
-keeps hidden activations and the residual Jacobian better conditioned, prevents the
-network's arbitrary raw scale from setting the scale of prices, and makes a small
-final layer initialize a nearly flat function. This deliberately minimal example
-leaves $t$ in calendar units and uses `softplus` only for positivity: no external
-price anchor is available here, so `unit_softplus` would merely choose the arbitrary
-normalization $p_\theta\approx1$. Ordinary `softplus` nevertheless has
-$\operatorname{softplus}'(0)=1/2=O(1)$, so the output map does not choke or amplify
-the initial Jacobian even though its level $\log 2$ has no economic interpretation.
+This example deliberately leaves $t$ in calendar units and uses `softplus` only for
+positivity: with no external price anchor available, a unit-normalized head would
+merely impose the arbitrary normalization $p_\theta\approx1$. That costs nothing in
+conditioning, because $\operatorname{softplus}'(0)=1/2=O(1)$ — the output map neither
+chokes nor amplifies the optimizer's initial Jacobian, even though its level $\log 2$
+carries no economic meaning.
 
 ```{python}
 # Minimal exception: raw t is unscaled and softplus only enforces positivity.
@@ -200,7 +190,7 @@ The network tracks the fundamental closely inside the trained region (left of th
 ```{python}
 fig, (ax_p, ax_r) = plt.subplots(1, 2, figsize=(10, 4))
 ax_p.plot(t_test, p_f_test, "k--", label=r"$p_f(t)$ fundamental")
-ax_p.plot(t_test, p_test, "C0", label=r"$\hat{p}(t)$ network")
+ax_p.plot(t_test, p_test, "C0", label=r"$p_\theta(t)$ network")
 ax_p.axvline(TRAIN_T_MAX, color="0.3", linestyle=":", label="train horizon")
 ax_p.set(xlabel="t", ylabel="price", title="price vs. fundamental")
 ax_p.legend(fontsize=8)
